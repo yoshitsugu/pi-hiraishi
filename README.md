@@ -44,7 +44,7 @@ The session working directory is readable and writable, including deletion. Ever
 | `maxNetworkMode` | The highest mode that can be reached while running. Defaults to `http-all`, so a person can always raise the mode. |
 | `maxReadOnly`<br>`maxReadWrite` | Path ceilings for requests that need no confirmation (next paragraph). |
 
-`maxReadOnly` and `maxReadWrite` grant nothing by themselves. Paths that `--hiraishi-grants`, `hiraishi_subagent` or a host command's `{cwd}` request are accepted without a dialog only if they are inside one of these ceilings. `maxReadWrite` also counts as a read ceiling.
+`maxReadOnly` and `maxReadWrite` grant nothing by themselves. They widen the path ceiling that `--hiraishi-grants`, `hiraishi_subagent` and a host command's `{cwd}` are checked against before a dialog. The session working directory and the configured `readOnly` and `readWrite` grants are already inside that ceiling, so requests for them need no dialog. Add an entry here to accept, without asking, a request for a path outside them. `maxReadWrite` also counts as a read ceiling.
 
 Paths:
 - Use absolute paths or `~/...`. Globs are rejected.
@@ -169,9 +169,9 @@ Each placeholder fills a whole argv entry.
 
 How `{cwd}` is handled:
 - The session workspace, write grants and anything inside `maxReadWrite` are used without asking.
-- Any other directory asks the user in interactive sessions. The dialog shows the command, operation, resolved `cwd`, the child `{grants}` and the start of `{task}`. Without an interactive UI the request is refused.
+- Any other directory asks the user in interactive sessions; without an interactive UI the request is refused. The dialog names the command and the resolved `cwd`, then shows what the child would hold beyond the session. New read and write paths carry `+`, a dropped or replaced value carries `±`, write paths and `denyRead` paths the session already holds say "same as the session". Reads, network and delegation are compared with the ceiling rather than with the session state: network and delegation say "same as the session ceiling" only when they match it, and reads say "no additions beyond the session ceiling" because the child's read set may be narrower than the ceiling. Every shown path and value is stripped of control, ANSI and bidi characters, so a path cannot forge a line. Read paths are shortened to `~` and folded to three plus a remainder; write destinations, hidden paths and delegable commands are listed in full. The danger level and its reasons come from four deterministic conditions: a write outside the working directory, network enabled, delegation to a child, and a relaxed `denyRead`. The choices are 実行 (run), 拒否 (refuse) and 詳細 (details); a high danger level puts 拒否 first, so the first Enter does not grant it. 詳細 shows every path and the normalized grants, then returns to the same dialog. Only 実行 starts the command. An operation that does not use `{grants}` says so and shows no diff or danger level. The task text appears last, on one line with control and bidi characters removed: it is information for the user, not a permission argument.
 - A child workspace is writable, so a read-only path outside the write ceiling cannot be used.
-- Pass a subdirectory to narrow the child to it. `denyRead` in `{grants}` can hide parts inside it.
+- Pass a subdirectory to narrow the child's working directory and default read/write root. `{cwd}` does not narrow its permissions: the configured `readOnly` and `readWrite` grants inside the session ceiling still pass to the child, and `denyRead` in `{grants}` can hide parts of them, including inside `{cwd}`.
 - A write outside `{cwd}` can be silently discarded. Have the child write deliverables inside `{cwd}`.
 
 ### Operations that start a child
@@ -180,7 +180,7 @@ How `{cwd}` is handled:
 An operation that starts the host `pi` without `{hiraishi}` runs outside Hiraishi; in that case write both placeholders.
 
 The bridge rebuilds the child's permissions every time:
-- Only the intersection of the requested paths and the configuration is passed.
+- The requested paths are passed, together with every configured `readOnly` and `readWrite` grant that stays inside the session ceiling. `{grants}` does not have to request those.
 - The network mode and its ceiling are capped at the session ceiling.
 - The session `denyRead` is added.
 - The expected working directory is pinned (the child verifies it).
