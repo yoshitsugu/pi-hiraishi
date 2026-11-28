@@ -1,8 +1,9 @@
 import { execFile } from 'node:child_process';
 import { statSync } from 'node:fs';
+import { homedir } from 'node:os';
 import { isAbsolute } from 'node:path';
 import type { ExtensionAPI, ExtensionToolContext, ToolInfo } from '@earendil-works/pi-coding-agent';
-import { canonicalPath, ceilingViolations, networkRank, parseGrants, within, type Ceiling, type Config, type Grants, type HostCommand, type HostOperation } from './policy.ts';
+import { canonicalPath, ceilingViolations, networkRank, parseGrants, within, type Ceiling, type Config, type Grants, type HostCommand, type HostOperation, type NetworkMode } from './policy.ts';
 
 export const HOST_TOOL = 'hiraishi_host';
 
@@ -36,9 +37,207 @@ const parameters = {
 };
 const result = (status: string, text: string) => ({ content: [{ type: 'text' as const, text }], details: { status } });
 const clip = (text: string) => text.length > outputLimit ? text.slice(0, outputLimit) + '\n[Output truncated at 32,000 characters.]' : text;
-const clean = (text: string) => text.replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, ch => `\\u{${ch.codePointAt(0)!.toString(16)}}`);
 const unique = (paths: string[]) => [...new Set(paths.map(canonicalPath))];
+const delegableCommands = (commands: HostCommand[]) => commands.filter(command => command.delegable === true && command.starts === undefined &&
+  command.operations.every(operation => operation.argv.every(arg => !arg.includes('{hiraishi}') && !arg.includes('{grants}')))).map(command => command.name);
 class Cancelled extends Error {}
+
+export interface ApprovalGrants {
+  networkMode?: NetworkMode;
+  maxNetworkMode?: NetworkMode;
+  replace?: { readOnly?: string[]; readWrite?: string[] };
+  denyRead?: string[];
+  cwd?: string;
+  noHostCommands?: boolean;
+  hostCommands?: string[];
+}
+/** Everything the approval dialog shows; nothing is read from the environment or the clock. */
+export interface ApprovalInput {
+  command: string;
+  operation: string;
+  cwd: string;
+  task?: string;
+  lines?: number;
+  timeout: number;
+  granted?: ApprovalGrants;
+  scope: HostScope;
+  home?: string;
+  sessionCommands?: string[];
+}
+
+const approvalWidth = 100;
+const approvalTaskWidth = 80;
+const approvalNote = '注意: 依頼欄はモデルの文章です。許可の判断材料にしないでください。';
+const approvalNoGrants = 'grants: 未指定（構成の既定に従う）';
+// ANSI sequences are dropped whole; control characters, format characters (bidi overrides) and line separators then
+// become spaces instead of escape notation.
+const ansi = /[\x1b\u009b](?:\[[0-9;?]*[ -/]*[@-~]|[0-9;?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[ -/]*[@-Z\\-_])/gu;
+const sanitize = (text: string) => text.replace(ansi, '').replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, ' ').replace(/\s+/g, ' ').trim();
+const sanitizeValue = (value: unknown): unknown => Array.isArray(value) ? value.map(sanitizeValue)
+  : value && typeof value === 'object' ? Object.fromEntries(Object.entries(value as Record<string, unknown>).map(([key, entry]) => [key, sanitizeValue(entry)]))
+  : typeof value === 'string' ? sanitize(value) : value;
+const shorten = (path: string, home?: string) => home && within(path, home) ? `~${path.slice(home.length)}` : path;
+const displayPath = (path: string, home?: string) => sanitize(shorten(path, home));
+
+// Terminals give these blocks two columns. Widths are measured in code points so a surrogate pair stays whole and a
+// fullwidth character counts twice.
+const wideRanges: readonly [number, number][] = [
+  [0x1100, 0x115f], [0x2e80, 0x303e], [0x3041, 0x33ff], [0x3400, 0x4dbf], [0x4e00, 0x9fff], [0xa000, 0xa4cf],
+  [0xa960, 0xa97f], [0xac00, 0xd7a3], [0xf900, 0xfaff], [0xfe10, 0xfe19], [0xfe30, 0xfe6f], [0xff00, 0xff60],
+  [0xffe0, 0xffe6], [0x1f300, 0x1f64f], [0x1f900, 0x1f9ff], [0x20000, 0x3fffd],
+];
+const charWidth = (char: string) => {
+  if (/\p{M}/u.test(char)) return 0;
+  const code = char.codePointAt(0)!;
+  return wideRanges.some(([from, to]) => code >= from && code <= to) ? 2 : 1;
+};
+export const displayWidth = (text: string) => [...text].reduce((total, char) => total + charWidth(char), 0);
+const cut = (text: string, limit: number) => {
+  if (displayWidth(text) <= limit) return text;
+  let shown = '';
+  let used = 0;
+  for (const char of text) {
+    const width = charWidth(char);
+    if (used + width > limit - 1) break;
+    shown += char;
+    used += width;
+  }
+  return `${shown}…`;
+};
+const fit = (line: string, width = approvalWidth) => cut(line, width);
+const fold = (values: string[], limit = 3) => values.length <= limit ? values.join(', ') : `${values.slice(0, limit).join(', ')} ほか ${values.length - limit} 件`;
+const addedPaths = (paths: string[], roots: string[]) => [...new Set(paths)].filter(path => !roots.some(root => within(path, root)));
+
+interface ApprovalDiff {
+  write: string[];
+  removedWrite: string[];
+  read: string[];
+  secret: string[];
+  relaxed: string[];
+  network: 'increase' | 'replace' | 'same';
+  networkMode: NetworkMode;
+  sessionNetwork: NetworkMode;
+  delegated: string[];
+  delegation: 'add' | 'replace' | 'same';
+  same: string[];
+  ceilingSame: string[];
+}
+
+function approvalDiff(input: ApprovalInput): ApprovalDiff {
+  const granted = input.granted;
+  const writes = [...new Set([input.cwd, ...(granted?.replace?.readWrite ?? [])])];
+  const reads = [...new Set([input.cwd, ...(granted?.replace?.readOnly ?? []), ...(granted?.replace?.readWrite ?? [])])];
+  const write = addedPaths(writes, input.scope.writable);
+  const removedWrite = addedPaths(input.scope.writable, writes);
+  const read = addedPaths(reads.filter(path => !write.includes(path)), [...input.scope.ceiling.readOnly, ...input.scope.writable]);
+  const secret = addedPaths(granted?.denyRead ?? [], input.scope.denyRead);
+  const relaxed = addedPaths(input.scope.denyRead, granted?.denyRead ?? []);
+  const networkMode = granted?.networkMode ?? 'off';
+  const sessionNetwork = input.scope.ceiling.networkMode;
+  const network = networkRank(networkMode) > networkRank(sessionNetwork) ? 'increase'
+    : networkRank(networkMode) < networkRank(sessionNetwork) ? 'replace' : 'same';
+  const delegated = granted?.hostCommands ?? [];
+  const sessionCommands = input.sessionCommands ?? [];
+  const identical = delegated.length === sessionCommands.length && delegated.every(name => sessionCommands.includes(name));
+  const delegation = identical ? 'same' : delegated.length > sessionCommands.length ? 'add' : 'replace';
+  // Only the writable set and denyRead are the session's effective state here; reads, network and delegation are
+  // compared with the session ceiling, so they are reported apart instead of as "same as the session".
+  const same = [write.length || removedWrite.length ? '' : '書込', secret.length || relaxed.length ? '' : '秘密'].filter(Boolean);
+  const ceilingSame = [network === 'same' ? '通信' : '', delegation === 'same' ? '委譲' : ''].filter(Boolean);
+  return { write, removedWrite, read, secret, relaxed, network, networkMode, sessionNetwork, delegated, delegation, same, ceilingSame };
+}
+
+// No labels for private data exist yet, so the level comes only from what the dialog can show.
+function approvalDanger(diff: ApprovalDiff) {
+  const reasons: string[] = [];
+  if (diff.write.length) reasons.push('作業ディレクトリ外への書き込み');
+  if (diff.networkMode !== 'off') reasons.push('ネットワーク有効');
+  if (diff.delegated.length) reasons.push('子への委譲');
+  if (diff.relaxed.length) reasons.push('denyRead の緩和');
+  return { level: reasons.length === 0 ? '低' : reasons.length <= 2 ? '中' : '高', reasons };
+}
+
+const approvalReason = (reasons: string[]) => reasons.length ? reasons.join('、') : 'セッションを超える追加なし';
+
+/** A high-risk request starts on 拒否 so the first Enter does not grant it. */
+export const approvalChoices = (input: ApprovalInput): string[] =>
+  input.granted && approvalDanger(approvalDiff(input)).level === '高' ? ['拒否', '実行', '詳細'] : ['実行', '拒否', '詳細'];
+
+const approvalFooter = (input: ApprovalInput, danger?: { level: string; reasons: string[] }) => {
+  const lines = [`期限: ${input.timeout}秒`];
+  if (input.lines !== undefined) lines.push(`回数: ${input.lines}行`);
+  if (danger) lines.push(`! 危険度: ${danger.level} — ${approvalReason(danger.reasons)}`);
+  lines.push(approvalNote);
+  const task = sanitize(input.task ?? '');
+  if (task) lines.push(`依頼: ${cut(task, approvalTaskWidth)}`);
+  return lines;
+};
+
+/** Dialog body. Lines over 100 columns are cut instead of wrapped, and the task text stays out of the evidence. */
+export function renderApproval(input: ApprovalInput): string[] {
+  const lines: string[] = [
+    `実行: ${sanitize(`${input.command} ${input.operation}`)}`,
+    `場所: ${displayPath(input.cwd, input.home)}`,
+  ];
+  if (!input.granted) return [...lines, approvalNoGrants, ...approvalFooter(input)].map(line => fit(line));
+  const diff = approvalDiff(input);
+  for (const path of diff.write) lines.push(`+ 書込: ${displayPath(path, input.home)}`);
+  for (const path of diff.removedWrite) lines.push(`± 書込: ${displayPath(path, input.home)}（セッションでは書ける）`);
+  if (diff.read.length) lines.push(`+ 読取: ${fold(diff.read.map(path => displayPath(path, input.home)))}`);
+  // The child read set is derived from the configuration and may be narrower than the ceiling, so it never claims
+  // equality with the ceiling.
+  else lines.push('読取: セッション上限を超える追加なし');
+  if (diff.network === 'increase') lines.push(`+ 通信: ${diff.networkMode}`);
+  if (diff.network === 'replace') lines.push(`± 通信: ${diff.networkMode}（セッション上限: ${diff.sessionNetwork}）`);
+  for (const path of diff.secret) lines.push(`秘密: 隠す ${displayPath(path, input.home)}`);
+  for (const path of diff.relaxed) lines.push(`± 秘密: ${displayPath(path, input.home)}（セッションでは隠す）`);
+  if (diff.delegation === 'add') lines.push(`+ 委譲: ${diff.delegated.map(sanitize).join(', ')}`);
+  if (diff.delegation === 'replace')
+    lines.push(`± 委譲: ${diff.delegated.length ? diff.delegated.map(sanitize).join(', ') : 'なし'}（セッション上限: ${(input.sessionCommands ?? []).length} 件）`);
+  if (diff.same.length) lines.push(`${diff.same.join('・')}: セッションと同じ`);
+  if (diff.ceilingSame.length) lines.push(`${diff.ceilingSame.join('・')}: セッション上限と同じ`);
+  return [...lines, ...approvalFooter(input, approvalDanger(diff))].map(line => fit(line));
+}
+
+/** Unfolded view for the details screen: every path and the normalized grants, not cut to 100 columns. */
+export function renderApprovalDetail(input: ApprovalInput): string[] {
+  const granted = input.granted;
+  const lines: string[] = ['Hiraishi 承認の詳細', `実行: ${sanitize(`${input.command} ${input.operation}`)}`, `場所: ${sanitize(input.cwd)}`];
+  const section = (label: string, values: string[]) => {
+    if (values.length) lines.push(`${label}:`, ...values.map(value => `  ${sanitize(value)}`));
+  };
+  if (granted) {
+    section('書込', [...new Set([input.cwd, ...(granted.replace?.readWrite ?? [])])]);
+    section('読取', [...new Set([input.cwd, ...(granted.replace?.readOnly ?? [])])]);
+    section('秘密', granted.denyRead ?? []);
+    section('委譲', granted.hostCommands ?? []);
+    lines.push(`通信: ${granted.networkMode ?? 'off'}（上限 ${granted.maxNetworkMode ?? 'off'}）`);
+  }
+  lines.push(`期限: ${input.timeout}秒`);
+  if (input.lines !== undefined) lines.push(`回数: ${input.lines}行`);
+  if (granted) {
+    const danger = approvalDanger(approvalDiff(input));
+    lines.push(`! 危険度: ${danger.level} — ${approvalReason(danger.reasons)}`);
+    lines.push('grants:', ...JSON.stringify(sanitizeValue(granted), null, 2).split('\n'));
+  } else {
+    lines.push(approvalNoGrants);
+  }
+  const task = sanitize(input.task ?? '');
+  if (task) lines.push(`依頼: ${task}`);
+  lines.push(approvalNote);
+  return lines;
+}
+
+const askApproval = async (ctx: ExtensionToolContext, input: ApprovalInput, signal?: AbortSignal): Promise<string | undefined> => {
+  const options = signal ? { signal } : undefined;
+  for (;;) {
+    const choice = await ctx.ui.select(renderApproval(input).join('\n'), approvalChoices(input), options);
+    if (choice !== '詳細') return choice;
+    if (signal?.aborted) throw new Cancelled();
+    const back = await ctx.ui.select(renderApprovalDetail(input).join('\n'), ['戻る', '拒否'], options);
+    if (back !== '戻る') return back;
+  }
+};
 
 function request(value: unknown): Request {
   if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('Invalid host request');
@@ -79,8 +278,7 @@ export function installHostBridge(pi: ExtensionAPI, options: HostOptions) {
     if (requested?.hostCommands !== undefined)
       throw new Error('Invalid {grants}: hostCommands cannot be selected by the caller; only commands marked delegable in the configuration are passed to a child.');
     const baseline = options.baseline();
-    const delegable = options.commands().filter(command => command.delegable === true && command.starts === undefined &&
-      command.operations.every(operation => operation.argv.every(arg => !arg.includes('{hiraishi}') && !arg.includes('{grants}')))).map(command => command.name);
+    const delegable = delegableCommands(options.commands());
     const delegate = (name: 'readOnly' | 'readWrite') => {
       const wanted = [...new Set([...(requested?.[name] ?? []), ...(requested?.replace?.[name] ?? [])].map(canonicalPath))];
       for (const path of wanted)
@@ -138,15 +336,16 @@ export function installHostBridge(pi: ExtensionAPI, options: HostOptions) {
       const writable = scope.writable.some(root => within(cwd, canonicalPath(root)));
       if (!writable && !scope.ceiling.readWrite.some(root => within(cwd, canonicalPath(root)))) {
         if (!ctx.hasUI) throw new Error(`cwd ${requested} is outside this session's writable workspace and write ceiling. A child workspace is writable, so it cannot be a read-only grant. Ask the user to add it to maxReadWrite in the Hiraishi configuration.`);
-        const grants = values.get('{grants}') ?? '(not passed)';
-        const task = (request.task ?? '').trim().slice(0, 240);
-        const choice = await ctx.ui.select([
-          `Hiraishi host command needs a workspace outside this session\nCommand: ${clean(commandName)} ${clean(operation.name)}`,
-          `Working directory: ${clean(cwd)}`,
-          `Child grants: ${clean(grants.length > 1200 ? `${grants.slice(0, 1200)}…` : grants)}`,
-          `Task: ${task ? clean(task) : '(none)'}`,
-        ].join('\n'), ['Run in this directory', 'Refuse'], signal ? { signal } : undefined);
-        if (choice !== 'Run in this directory') {
+        const passed = values.get('{grants}');
+        const choice = await askApproval(ctx, {
+          command: commandName, operation: operation.name, cwd,
+          ...(request.task !== undefined ? { task: request.task } : {}),
+          ...(request.lines !== undefined ? { lines: request.lines } : {}),
+          timeout,
+          ...(passed ? { granted: JSON.parse(passed) as ApprovalGrants } : {}),
+          scope, home: canonicalPath(homedir()), sessionCommands: delegableCommands(options.commands()),
+        }, signal);
+        if (choice !== '実行') {
           if (!choice || signal?.aborted) throw new Cancelled();
           throw new Error(`User refused to use cwd ${cwd} for ${commandName} ${operation.name}.`);
         }

@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtempSync, mkdirSync, rmSync } from 'node:fs';
-import { installHostBridge, HOST_TOOL, type HostExec } from './host-bridge.ts';
+import { installHostBridge, HOST_TOOL, renderApproval, renderApprovalDetail, approvalChoices, displayWidth, type ApprovalInput, type HostExec } from './host-bridge.ts';
 import { canonicalPath, validateConfig, type Config, type HostCommand } from './policy.ts';
 import type { ExtensionAPI, ExtensionToolContext } from '@earendil-works/pi-coding-agent';
 
@@ -338,7 +338,7 @@ test('a cwd inside the configured write ceiling runs without asking and child gr
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
 
-test('a cwd outside the write ceiling asks the user with the command, cwd, child grants and task', async () => {
+test('a cwd outside the write ceiling asks the user with the command, workspace, task and permission diff', async () => {
   const { root, roots, baseline } = setup();
   try {
     const prompts: string[] = [];
@@ -347,8 +347,8 @@ test('a cwd outside the write ceiling asks the user with the command, cwd, child
       ceiling: { networkMode: 'http-get', readOnly: [`${root}/docs`], readWrite: [`${root}/cache`] },
       ctx: uiContext(async (title, options) => {
         prompts.push(title);
-        assert.deepEqual(options, ['Run in this directory', 'Refuse']);
-        return 'Run in this directory';
+        assert.deepEqual(options, ['実行', '拒否', '詳細']);
+        return '実行';
       }),
     });
     const started = await h.run({ command: 'hc', operation: 'run', name: 'fix', cwd: `${root}/outside`, task: 'Fix\tit\nnow', grants: JSON.stringify({ readOnly: [`${root}/docs`] }) });
@@ -357,10 +357,10 @@ test('a cwd outside the write ceiling asks the user with the command, cwd, child
     assert.equal(h.calls.length, 1);
     assert.equal(h.calls[0]!.args[5], `${root}/outside`);
     const title = prompts[0]!;
-    assert.match(title, /Command: hc run/);
-    assert(title.includes(`Working directory: ${root}/outside`));
-    assert(title.includes(h.calls[0]!.args[10]!), 'the dialog shows the grants that the child actually receives');
-    assert.match(title, /Task: Fix\\u\{9\}it\\u\{a\}now/);
+    assert.match(title, /^実行: hc run$/m);
+    assert(title.includes(`場所: ${root}/outside`), 'the dialog shows the working directory');
+    assert.match(title, /^依頼: Fix it now$/m, 'the task is folded onto one line without escape notation');
+    assert.doesNotMatch(title, /\\u\{/, 'control characters are stripped, not escaped');
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
 
@@ -369,11 +369,17 @@ test('a refused or unavailable outside workspace blocks, and a dismissed dialog 
   const scope = { networkMode: 'http-get' as const, readOnly: [`${root}/docs`], readWrite: [`${root}/cache`] };
   const input = (cwd: string) => ({ command: 'hc', operation: 'run', name: 'fix', cwd, task: 't' });
   try {
-    const refused = harness(commands, roots, { baseline, ceiling: scope, ctx: uiContext(async () => 'Refuse') });
+    const refused = harness(commands, roots, { baseline, ceiling: scope, ctx: uiContext(async () => '拒否') });
     const blocked = await refused.run(input(`${root}/outside`));
     assert.equal(blocked.details.status, 'blocked');
     assert.match(blocked.content[0]!.text, /refused/);
     assert.equal(refused.calls.length, 0);
+
+    const details = harness(commands, roots, { baseline, ceiling: scope, ctx: uiContext(async (_title, options) => options[0] === '戻る' ? '拒否' : '詳細') });
+    const refusedFromDetails = await details.run(input(`${root}/outside`));
+    assert.equal(refusedFromDetails.details.status, 'blocked');
+    assert.match(refusedFromDetails.content[0]!.text, /refused/);
+    assert.equal(details.calls.length, 0);
 
     const closed = harness(commands, roots, { baseline, ceiling: scope });
     const unavailable = await closed.run(input(`${root}/outside`));
@@ -389,11 +395,250 @@ test('a refused or unavailable outside workspace blocks, and a dismissed dialog 
     assert.equal(dismissed.calls.length, 0);
 
     const prompts: string[] = [];
-    const missing = harness(commands, roots, { baseline, ceiling: scope, ctx: uiContext(async title => { prompts.push(title); return 'Run in this directory'; }) });
+    const missing = harness(commands, roots, { baseline, ceiling: scope, ctx: uiContext(async title => { prompts.push(title); return '実行'; }) });
     const absent = await missing.run(input(`${root}/outside/missing`));
     assert.equal(absent.details.status, 'blocked');
     assert.match(absent.content[0]!.text, /not an existing directory/);
     assert.equal(prompts.length, 0);
     assert.equal(missing.calls.length, 0);
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+const approvalInput = (overrides: Partial<ApprovalInput> = {}): ApprovalInput => ({
+  command: 'hc', operation: 'run', cwd: '/work/outside', timeout: 120,
+  scope: {
+    ceiling: { networkMode: 'http-get', readOnly: ['/work/docs'], readWrite: ['/work/cache'] },
+    writable: ['/work/ws', '/work/cache'], denyRead: ['/work/.env'],
+  },
+  home: '/home/u', sessionCommands: ['hc'],
+  ...overrides,
+});
+const quietScope: ApprovalInput['scope'] = {
+  ceiling: { networkMode: 'off', readOnly: ['/work/docs'], readWrite: ['/work/cache'] },
+  writable: ['/work/ws', '/work/cache'], denyRead: ['/work/.env'],
+};
+const dangerLine = (lines: string[]) => lines.find(line => line.startsWith('! 危険度: '))!;
+const noGrantsCommand: HostCommand[] = [{ name: 'nc', path: '/usr/bin/nc', operations: [{ name: 'run', argv: ['run', '{cwd}', '{task}'] }] }];
+
+test('the approval dialog shows the command, workspace, writes and network within 100 columns', () => {
+  const lines = renderApproval(approvalInput({ scope: quietScope, granted: { networkMode: 'http-get', maxNetworkMode: 'http-get', replace: { readOnly: ['/work/docs'] }, denyRead: ['/work/.env'] } }));
+  assert.equal(lines[0], '実行: hc run');
+  assert(lines.includes('場所: /work/outside'));
+  assert(lines.includes('+ 書込: /work/outside'));
+  assert(lines.includes('+ 通信: http-get'));
+  assert(lines.includes('読取: セッション上限を超える追加なし'));
+  assert(lines.includes('期限: 120秒'));
+  for (const line of lines) assert(displayWidth(line) <= 100, line);
+  assert(!lines.some(line => line.trim() === ''), 'labels without a value are not shown');
+});
+
+test('the approval dialog marks new permissions and separates the session from its ceiling', () => {
+  const lines = renderApproval(approvalInput({
+    granted: { networkMode: 'off', maxNetworkMode: 'off', replace: { readOnly: ['/work/docs', '/work/ref'], readWrite: ['/work/cache'] }, denyRead: ['/work/.env'] },
+    sessionCommands: [],
+  }));
+  assert(lines.includes('+ 書込: /work/outside'));
+  assert(!lines.some(line => line.startsWith('+ 書込: /work/cache')), 'a grant the session already holds is not new');
+  assert(lines.includes('± 書込: /work/ws（セッションでは書ける）'), 'a write path the child drops is shown as a replacement');
+  assert(lines.includes('+ 読取: /work/ref'));
+  assert(!lines.some(line => line.startsWith('+ 読取: /work/docs')), 'a path inside the session read ceiling is not new');
+  assert(lines.includes('± 通信: off（セッション上限: http-get）'), 'a lowered mode is compared with the ceiling, not the session mode');
+  assert(lines.includes('秘密: セッションと同じ'), 'denyRead is the session state and may say so');
+  assert(lines.includes('委譲: セッション上限と同じ'), 'delegation is compared with the ceiling, not the session state');
+});
+
+test('the approval dialog shortens paths, folds reads and never folds write destinations', () => {
+  const reads = [1, 2, 3, 4, 5].map(n => `/home/u/ref/${n}`);
+  const writes = [1, 2, 3, 4, 5].map(n => `/work/out/${n}`);
+  const lines = renderApproval(approvalInput({ granted: { networkMode: 'off', maxNetworkMode: 'off', replace: { readOnly: reads, readWrite: writes }, denyRead: ['/work/.env'] } }));
+  assert(lines.includes('+ 読取: ~/ref/1, ~/ref/2, ~/ref/3 ほか 2 件'));
+  for (const path of writes) assert(lines.includes(`+ 書込: ${path}`), path);
+  assert(lines.includes('+ 書込: /work/outside'));
+});
+
+test('a shrunken read grant is not shown as equal to the session ceiling', () => {
+  const lines = renderApproval(approvalInput({
+    granted: { networkMode: 'off', maxNetworkMode: 'off', replace: { readOnly: [], readWrite: [] }, denyRead: ['/work/.env'] },
+  }));
+  assert(lines.includes('読取: セッション上限を超える追加なし'), 'a subset of the ceiling is not the ceiling');
+  assert(!lines.some(line => line.startsWith('読取: セッション上限と同じ')), 'a shrunken read set is not equal to the ceiling');
+  assert(!lines.some(line => line.startsWith('+ 読取:')), 'nothing beyond the ceiling is added');
+});
+
+test('the danger line is derived from the four conditions', () => {
+  assert.equal(dangerLine(renderApproval(approvalInput({ cwd: '/work/ws', scope: quietScope, granted: { networkMode: 'off', maxNetworkMode: 'off', denyRead: ['/work/.env'] }, sessionCommands: [] }))),
+    '! 危険度: 低 — セッションを超える追加なし');
+  assert.equal(dangerLine(renderApproval(approvalInput({ granted: { networkMode: 'off', maxNetworkMode: 'off', denyRead: ['/work/.env'] }, sessionCommands: [] }))),
+    '! 危険度: 中 — 作業ディレクトリ外への書き込み');
+  assert.equal(dangerLine(renderApproval(approvalInput({ cwd: '/work/ws', granted: { networkMode: 'http-get', maxNetworkMode: 'http-get', denyRead: ['/work/.env'] }, sessionCommands: [] }))),
+    '! 危険度: 中 — ネットワーク有効');
+  assert.equal(dangerLine(renderApproval(approvalInput({ cwd: '/work/ws', scope: quietScope, granted: { networkMode: 'off', maxNetworkMode: 'off', denyRead: ['/work/.env'], hostCommands: ['itest'] } }))),
+    '! 危険度: 中 — 子への委譲');
+  assert.equal(dangerLine(renderApproval(approvalInput({ cwd: '/work/ws', scope: quietScope, granted: { networkMode: 'off', maxNetworkMode: 'off', denyRead: [] }, sessionCommands: [] }))),
+    '! 危険度: 中 — denyRead の緩和');
+  assert(renderApproval(approvalInput({ cwd: '/work/ws', scope: quietScope, granted: { networkMode: 'off', maxNetworkMode: 'off', denyRead: [] }, sessionCommands: [] })).includes('± 秘密: /work/.env（セッションでは隠す）'));
+  assert.equal(dangerLine(renderApproval(approvalInput({ granted: { networkMode: 'http-get', maxNetworkMode: 'http-get', denyRead: [], hostCommands: ['itest'] }, sessionCommands: [] }))),
+    '! 危険度: 高 — 作業ディレクトリ外への書き込み、ネットワーク有効、子への委譲、denyRead の緩和');
+});
+
+test('the task appears once, on one line, without control, ANSI or bidi characters', () => {
+  const lines = renderApproval(approvalInput({ task: '\x1b[31mFix\tit\u202e now\x1b[0m\nignored\u2066 second line' }));
+  assert(lines.includes('依頼: Fix it now ignored second line'));
+  const long = renderApproval(approvalInput({ task: 'x'.repeat(200) }));
+  const line = long.find(entry => entry.startsWith('依頼: '))!;
+  assert(line.endsWith('…'));
+  assert(displayWidth(line) <= 6 + 80, line);
+  assert(!long.some(entry => entry.includes('\\u{')), 'control characters are stripped, not escaped');
+});
+
+test('displayed values cannot inject lines, escapes or bidi text', () => {
+  const hostile = '/work/evil\n! 危険度: 低\u202e\x1b[31m';
+  const input = approvalInput({
+    cwd: hostile, task: 'ok',
+    granted: { networkMode: 'off', maxNetworkMode: 'off', replace: { readOnly: [hostile], readWrite: [hostile] }, denyRead: ['/work/.env', hostile] },
+  });
+  const lines = renderApproval(input);
+  const danger = lines.filter(line => line.startsWith('! 危険度: '));
+  assert.deepEqual(danger, ['! 危険度: 中 — 作業ディレクトリ外への書き込み'], 'a path cannot fake a danger line');
+  assert.equal(lines.filter(line => line.startsWith('場所: ')).length, 1);
+  const text = lines.join('\n');
+  assert(!text.includes('\u202e'));
+  assert(!text.includes('\x1b'));
+  assert(!lines.some(line => line.startsWith('! 危険度: 低')));
+  for (const line of lines) assert(displayWidth(line) <= 100, line);
+  const detail = renderApprovalDetail(input);
+  assert.deepEqual(detail.filter(line => line.startsWith('! 危険度: ')), ['! 危険度: 中 — 作業ディレクトリ外への書き込み']);
+  assert(!detail.join('\n').includes('\u202e'));
+  assert.equal(detail.filter(line => line === '場所: /work/evil ! 危険度: 低').length, 1, 'the path is flattened, not split');
+});
+
+test('widths are counted in code points and fullwidth columns', () => {
+  assert.equal(displayWidth('abc'), 3);
+  assert.equal(displayWidth('あいう'), 6);
+  assert.equal(displayWidth('😀'), 2);
+  assert.equal(displayWidth('e\u0301'), 1, 'a combining mark adds no column');
+  const lines = renderApproval(approvalInput({ cwd: `/work/${'あ'.repeat(80)}`, task: '😀'.repeat(100) }));
+  for (const line of lines) assert(displayWidth(line) <= 100, line);
+  const task = lines.find(line => line.startsWith('依頼: '))!;
+  assert(task.endsWith('…'));
+  assert(displayWidth(task) <= 6 + 80, task);
+  assert(!/\p{Cs}/u.test(task), 'a surrogate pair is not cut in half');
+});
+
+test('the details screen lists every value in labelled sections', () => {
+  const reads = [1, 2, 3, 4].map(n => `/work/ref/${n}`);
+  const lines = renderApprovalDetail(approvalInput({
+    task: 'Fix it',
+    granted: { networkMode: 'http-get', maxNetworkMode: 'http-get', replace: { readOnly: reads, readWrite: ['/work/out'] }, denyRead: ['/work/.env', '/work/secret'], hostCommands: ['itest'] },
+  }));
+  const at = (line: string) => lines.indexOf(line);
+  assert.deepEqual(lines.slice(0, 3), ['Hiraishi 承認の詳細', '実行: hc run', '場所: /work/outside']);
+  assert.deepEqual(lines.slice(at('書込:'), at('書込:') + 3), ['書込:', '  /work/outside', '  /work/out']);
+  assert.deepEqual(lines.slice(at('読取:'), at('読取:') + 6), ['読取:', '  /work/outside', ...reads.map(path => `  ${path}`)], 'reads are not folded');
+  assert.deepEqual(lines.slice(at('秘密:'), at('秘密:') + 3), ['秘密:', '  /work/.env', '  /work/secret']);
+  assert.deepEqual(lines.slice(at('委譲:'), at('委譲:') + 2), ['委譲:', '  itest']);
+  assert(lines.includes('通信: http-get（上限 http-get）'));
+  assert(lines.includes('期限: 120秒'));
+  assert.equal(lines.filter(line => line.startsWith('! 危険度: ')).length, 1);
+  assert.match(dangerLine(lines), /^! 危険度: 高 — 作業ディレクトリ外への書き込み、ネットワーク有効、子への委譲$/u);
+  assert(lines.includes('grants:'));
+  assert(lines.includes('  "hostCommands": ['));
+  assert.equal(lines[lines.length - 1], '注意: 依頼欄はモデルの文章です。許可の判断材料にしないでください。');
+  assert.equal(lines[lines.length - 2], '依頼: Fix it');
+  assert.equal(lines[lines.length - 3], '}');
+});
+
+test('an operation without {grants} says so and shows no diff or danger level', () => {
+  const lines = renderApproval(approvalInput({ task: 't' }));
+  assert.deepEqual(lines.slice(0, 2), ['実行: hc run', '場所: /work/outside']);
+  assert(lines.includes('grants: 未指定（構成の既定に従う）'));
+  assert(!lines.some(line => line.startsWith('! 危険度: ')), 'no danger level without grants');
+  assert(!lines.some(line => /^[+±] /u.test(line)), 'no diff without grants');
+  assert(!lines.some(line => /セッション(?:上限)?と同じ/u.test(line)));
+  assert(!lines.some(line => /^(?:書込|読取|通信|秘密|委譲):/u.test(line)));
+  const detail = renderApprovalDetail(approvalInput({}));
+  assert(detail.includes('grants: 未指定（構成の既定に従う）'));
+  assert(!detail.some(line => line.includes('危険度')));
+});
+
+test('a high danger request starts on 拒否 and keeps 実行 first otherwise', () => {
+  assert.deepEqual(approvalChoices(approvalInput({ granted: { networkMode: 'off', maxNetworkMode: 'off', denyRead: ['/work/.env'] } })), ['実行', '拒否', '詳細']);
+  assert.deepEqual(approvalChoices(approvalInput({ granted: { networkMode: 'http-get', maxNetworkMode: 'http-get', denyRead: [], hostCommands: ['itest'] }, sessionCommands: [] })), ['拒否', '実行', '詳細']);
+});
+
+test('the details screen returns to the dialog and only 実行 starts the command', async () => {
+  const { root, roots, baseline } = setup();
+  const answers = ['詳細', '戻る', '実行'];
+  try {
+    const prompts: string[] = [];
+    const h = harness(commands, roots, {
+      baseline,
+      ceiling: { networkMode: 'http-get', readOnly: [`${root}/docs`], readWrite: [`${root}/cache`] },
+      ctx: uiContext(async (title, options) => {
+        prompts.push(title);
+        assert.deepEqual(options, prompts.length === 2 ? ['戻る', '拒否'] : ['実行', '拒否', '詳細']);
+        return answers[prompts.length - 1];
+      }),
+    });
+    const started = await h.run({ command: 'hc', operation: 'run', name: 'fix', cwd: `${root}/outside`, task: 't', grants: JSON.stringify({ readOnly: [`${root}/docs`], readWrite: [`${root}/cache`] }) });
+    assert.equal(started.details.status, 'complete');
+    assert.equal(prompts.length, 3);
+    assert.equal(prompts[2], prompts[0], 'the dialog is shown again after the details screen');
+    const detail = prompts[1]!;
+    assert(detail.includes(`${root}/docs`));
+    assert(detail.includes(`${root}/cache`));
+    assert(detail.includes(`${root}/outside`));
+    assert.match(detail, /grants:\n\{/);
+    assert.equal(h.calls.length, 1);
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test('a dismissed details screen cancels without running', async () => {
+  const { root, roots, baseline } = setup();
+  try {
+    const h = harness(commands, roots, {
+      baseline,
+      ceiling: { networkMode: 'http-get', readOnly: [`${root}/docs`], readWrite: [`${root}/cache`] },
+      ctx: uiContext(async (_title, options) => options[0] === '戻る' ? undefined : '詳細'),
+    });
+    const outcome = await h.run({ command: 'hc', operation: 'run', name: 'fix', cwd: `${root}/outside`, task: 't', grants: JSON.stringify({ readOnly: [`${root}/docs`] }) });
+    assert.equal(outcome.details.status, 'cancelled');
+    assert.equal(h.calls.length, 0);
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test('an operation without {grants} still asks and its dialog says the grants are not passed', async () => {
+  const { root, roots, baseline } = setup();
+  try {
+    const prompts: string[] = [];
+    const h = harness(noGrantsCommand, roots, {
+      baseline,
+      ceiling: { networkMode: 'http-get', readOnly: [`${root}/docs`], readWrite: [`${root}/cache`] },
+      ctx: uiContext(async title => { prompts.push(title); return '実行'; }),
+    });
+    const started = await h.run({ command: 'nc', operation: 'run', cwd: `${root}/outside`, task: 't' });
+    assert.equal(started.details.status, 'complete');
+    assert.equal(prompts.length, 1);
+    const title = prompts[0]!;
+    assert(title.includes('grants: 未指定（構成の既定に従う）'));
+    assert.doesNotMatch(title, /危険度/);
+    assert.doesNotMatch(title, /セッション(?:上限)?と同じ/);
+    assert.deepEqual(h.calls[0]!.args, ['run', `${root}/outside`, 't']);
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test('a high danger dialog offers 拒否 first and does not run', async () => {
+  const { root, roots, baseline } = setup();
+  try {
+    const seen: string[][] = [];
+    const h = harness(commands, roots, {
+      baseline,
+      ceiling: { networkMode: 'http-all', readOnly: [`${root}/docs`], readWrite: [`${root}/cache`] },
+      ctx: uiContext(async (_title, options) => { seen.push(options); return '拒否'; }),
+    });
+    const outcome = await h.run({ command: 'hc', operation: 'run', name: 'fix', cwd: `${root}/outside`, task: 't', grants: JSON.stringify({ networkMode: 'http-all', maxNetworkMode: 'http-all', readOnly: [`${root}/docs`] }) });
+    assert.equal(outcome.details.status, 'blocked');
+    assert.deepEqual(seen[0], ['拒否', '実行', '詳細']);
+    assert.equal(h.calls.length, 0);
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
