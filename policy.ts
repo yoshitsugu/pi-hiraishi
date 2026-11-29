@@ -1,4 +1,3 @@
-import { newInstanceId } from './capability-proc.ts';
 import { existsSync, lstatSync, readdirSync, readFileSync, realpathSync, statSync, type Dirent } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, dirname, isAbsolute, join, resolve, sep } from 'node:path';
@@ -11,15 +10,6 @@ export type HostPlaceholder = '{name}' | '{cwd}' | '{task}' | '{grants}' | '{lin
 export const hostPlaceholders: readonly HostPlaceholder[] = ['{name}', '{cwd}', '{task}', '{grants}', '{lines}', '{timeout}', '{hiraishi}'];
 export interface HostOperation { name: string; argv: string[]; timeoutSeconds?: number }
 export interface HostCommand { name: string; path: string; starts?: string; env?: string[]; delegable?: boolean; operations: HostOperation[] }
-export interface AuthzLimits { copyFiles: number; copyBytes: number; maxAuthorizationsPerTask: number }
-export interface AuthzConfig {
-  enabled: boolean;
-  // Absent while the section is disabled: an inert section must not invent a directory that the session then denies.
-  stateDir?: string;
-  auditPath?: string;
-  copyWriteRoot?: string;
-  limits: AuthzLimits;
-}
 export interface Config {
   networkMode: NetworkMode;
   maxNetworkMode: NetworkMode;
@@ -30,7 +20,6 @@ export interface Config {
   denyRead: string[];
   socatPath?: string;
   hostCommands?: HostCommand[];
-  authz?: AuthzConfig;
   // Present (and true) only when the operator opted in: the session working directory's own repository stays writable
   // so git can commit inside the sandbox. Every other repository stays read-only.
   allowCwdGitWrite?: true;
@@ -69,7 +58,7 @@ export function parseJsonc(text: string): unknown {
 export function validateConfig(value: unknown): Config {
   if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('Invalid Hiraishi configuration');
   const c = value as Record<string, unknown>;
-  const unknown = Object.keys(c).filter(k => !['networkMode', 'maxNetworkMode', 'readOnly', 'readWrite', 'maxReadOnly', 'maxReadWrite', 'denyRead', 'socatPath', 'hostCommands', 'authz', 'allowCwdGitWrite'].includes(k));
+  const unknown = Object.keys(c).filter(k => !['networkMode', 'maxNetworkMode', 'readOnly', 'readWrite', 'maxReadOnly', 'maxReadWrite', 'denyRead', 'socatPath', 'hostCommands', 'allowCwdGitWrite'].includes(k));
   if (unknown.length) throw new Error(`Invalid Hiraishi configuration: unknown setting ${unknown.join(', ')}`);
   if (c.networkMode !== undefined && !isNetworkMode(c.networkMode) || c.maxNetworkMode !== undefined && !isNetworkMode(c.maxNetworkMode))
     throw new Error('Invalid Hiraishi configuration: networkMode and maxNetworkMode take off, http-get or http-all');
@@ -86,66 +75,9 @@ export function validateConfig(value: unknown): Config {
     result.socatPath = existsSync(c.socatPath) ? realpathSync(c.socatPath) : c.socatPath;
   }
   if (c.hostCommands !== undefined) result.hostCommands = validateHostCommands(c.hostCommands);
-  if (c.authz !== undefined) result.authz = validateAuthz(c.authz);
   if (c.allowCwdGitWrite !== undefined && typeof c.allowCwdGitWrite !== 'boolean') throw new Error('Invalid allowCwdGitWrite: use a boolean');
   if (c.allowCwdGitWrite === true) result.allowCwdGitWrite = true;
   return result;
-}
-
-function authzLimit(value: unknown, name: string, max: number): number {
-  if (!Number.isSafeInteger(value) || (value as number) < 1 || (value as number) > max)
-    throw new Error(`Invalid authz.limits.${name}: use 1-${max}`);
-  return value as number;
-}
-// The section is optional and does not change how existing keys are accepted. A missing section means the feature is
-// off, and an invalid one is refused instead of being silently disabled.
-export function validateAuthz(value: unknown): AuthzConfig {
-  if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('Invalid authz: expected an object');
-  const a = value as Record<string, unknown>;
-  const allowed = ['enabled', 'stateDir', 'auditPath', 'copyWriteRoot', 'limits'];
-  const unknown = Object.keys(a).filter(key => !allowed.includes(key));
-  if (unknown.length) throw new Error(`Invalid authz: unknown setting ${unknown.join(', ')}`);
-  if (typeof a.enabled !== 'boolean') throw new Error('Invalid authz.enabled: use a boolean');
-  const enabled = a.enabled;
-  // Disabled sections are validated with the same rules as enabled ones: an inert section that would be rejected when
-  // enabled is a trap, so only the presence of stateDir/limits is relaxed.
-  if (a.stateDir !== undefined && (typeof a.stateDir !== 'string' || !isAbsolute(a.stateDir) || a.stateDir === '/' || a.stateDir.length > 4096 || /[\x00-\x1f\x7f*?[\]{}]/.test(a.stateDir)))
-    throw new Error('Invalid authz.stateDir: use a literal absolute directory');
-  if (enabled && a.stateDir === undefined) throw new Error('Invalid authz.stateDir: required when authz is enabled');
-  const stateDir = typeof a.stateDir === 'string' ? canonicalPath(a.stateDir) : undefined;
-  let auditPath: string | undefined;
-  if (a.auditPath !== undefined) {
-    if (typeof a.auditPath !== 'string' || !isAbsolute(a.auditPath) || a.auditPath.length > 4096 || /[\x00-\x1f\x7f]/.test(a.auditPath))
-      throw new Error('Invalid authz.auditPath: use an absolute path');
-    auditPath = canonicalPath(a.auditPath);
-  }
-  let copyWriteRoot: string | undefined;
-  if (a.copyWriteRoot !== undefined) {
-    if (typeof a.copyWriteRoot !== 'string' || !isAbsolute(a.copyWriteRoot) || a.copyWriteRoot === '/' || /[\x00-\x1f\x7f]/.test(a.copyWriteRoot))
-      throw new Error('Invalid authz.copyWriteRoot: use an absolute directory');
-    copyWriteRoot = canonicalPath(a.copyWriteRoot);
-  }
-  const limitKeys = ['copyFiles', 'copyBytes', 'maxAuthorizationsPerTask'];
-  const fallbackLimits = { copyFiles: 2048, copyBytes: 64 * 1024 * 1024, maxAuthorizationsPerTask: 1000 };
-  let l: Record<string, unknown> = fallbackLimits;
-  if (a.limits !== undefined) {
-    if (!a.limits || typeof a.limits !== 'object' || Array.isArray(a.limits)) throw new Error('Invalid authz.limits');
-    l = a.limits as Record<string, unknown>;
-    const unknownLimits = Object.keys(l).filter(key => !limitKeys.includes(key));
-    if (unknownLimits.length) throw new Error(`Invalid authz.limits: unknown setting ${unknownLimits.join(', ')}`);
-    if (limitKeys.some(key => !(key in l))) throw new Error('Invalid authz.limits: copyFiles, copyBytes and maxAuthorizationsPerTask are required');
-  }
-  return {
-    enabled,
-    ...(stateDir ? { stateDir } : {}),
-    ...(auditPath ? { auditPath } : {}),
-    ...(copyWriteRoot ? { copyWriteRoot } : {}),
-    limits: {
-      copyFiles: authzLimit(l.copyFiles, 'copyFiles', 65536),
-      copyBytes: authzLimit(l.copyBytes, 'copyBytes', 2 * 1024 * 1024 * 1024),
-      maxAuthorizationsPerTask: authzLimit(l.maxAuthorizationsPerTask, 'maxAuthorizationsPerTask', 100000),
-    },
-  };
 }
 
 const hostName = /^[a-z0-9][a-z0-9_-]{0,63}$/;
@@ -214,10 +146,8 @@ export type Grants = Partial<Pick<Config, 'networkMode' | 'maxNetworkMode' | 're
 // What a session started by another session's host bridge learns about the session that started it. It travels inside
 // the {grants} JSON, which every operation that starts a child must pass and which the bridge always rewrites, so it
 // reaches the child whatever shape the operator's template has (a wrapper script, env -S, positional arguments).
-// Its presence alone says the session is a delegated child. `gate` is present when the parent's authz gate authorized
-// the start: the child runs without a gate of its own, denies the parent's state, and appends one line to the parent's
-// log naming the authorization it was started under.
-export interface ParentSession { gate?: { auditPath: string; stateDir: string; authorizationId: string } }
+// Its presence alone says the session is a delegated child.
+export interface ParentSession {}
 export interface Ceiling { networkMode: NetworkMode; readOnly: string[]; readWrite: string[] }
 export const networkRank = (mode: NetworkMode) => mode === 'off' ? 0 : mode === 'http-get' ? 1 : 2;
 export const ceilingOf = (config: Config, cwd?: string): Ceiling => ({
@@ -229,46 +159,8 @@ export const ceilingOf = (config: Config, cwd?: string): Ceiling => ({
 function parseParent(value: unknown): ParentSession {
   if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('Invalid --hiraishi-grants: parent must be an object');
   const record = value as Record<string, unknown>;
-  if (Object.keys(record).some(key => key !== 'gate')) throw new Error('Invalid --hiraishi-grants: parent accepts gate');
-  if (record.gate === undefined) return {};
-  const gate = record.gate as Record<string, unknown>;
-  const path = (field: unknown) => typeof field === 'string' && isAbsolute(field) && !/[\x00-\x1f\x7f]/.test(field);
-  if (!gate || typeof gate !== 'object' || Array.isArray(gate) || Object.keys(gate).sort().join() !== 'auditPath,authorizationId,stateDir' ||
-      !path(gate.auditPath) || !path(gate.stateDir) || typeof gate.authorizationId !== 'string' || !/^auth-[0-9a-f]{16}$/.test(gate.authorizationId))
-    throw new Error('Invalid --hiraishi-grants: parent.gate needs auditPath, stateDir and authorizationId');
-  return { gate: { auditPath: gate.auditPath as string, stateDir: canonicalPath(gate.stateDir as string), authorizationId: gate.authorizationId } };
-}
-
-// The one spelling of where a gate instance keeps its state. Every piece has its own lifetime, so every piece gets its
-// own place:
-//   <stateDir>/instances/<instance>/   ledger, lock and owner lease -- the life of one process
-//   <stateDir>/audit/<instance>.jsonl  the append-only log -- longer than the session, never removed by adoption
-//   <stateDir>/patches/               patch sets, journals and blobs -- shared by every instance, because a set outlives
-//                                     the task; each set names the instance that owns it
-//   <stateDir>/copies/<instance>/     copy manifests, next to the tree they describe
-// An explicit auditPath keeps its configured spelling (an operator may already collect those files).
-export interface AuthzLayout {
-  stateDir: string; instance: string; instances: string; directory: string; auditPath: string;
-  patches: string; copies: string;
-}
-// The instance id is fixed once per process: every call site must name the same directory, and it must not be a bare
-// pid (a pid is reused, and containers can share pid numbers).
-const processInstance = newInstanceId();
-export const authzInstance = (): string => processInstance;
-export function authzDirectories(config: Config, instance = processInstance): AuthzLayout {
-  const authz = config.authz;
-  if (!authz?.enabled || !authz.stateDir) throw new Error('Hiraishi authz is not enabled');
-  const stateDir = authz.stateDir;
-  const instances = join(stateDir, 'instances');
-  return {
-    stateDir,
-    instance,
-    instances,
-    directory: join(instances, instance),
-    auditPath: authz.auditPath ?? join(stateDir, 'audit', `${instance}.jsonl`),
-    patches: join(stateDir, 'patches'),
-    copies: join(stateDir, 'copies'),
-  };
+  if (Object.keys(record).length) throw new Error('Invalid --hiraishi-grants: parent takes no fields');
+  return {};
 }
 
 const pathList = (value: unknown, name: string) => {
@@ -290,9 +182,6 @@ export function parseGrants(json: string): Grants {
   if (noHostCommands !== undefined && typeof noHostCommands !== 'boolean') throw new Error('Invalid --hiraishi-grants: noHostCommands must be a boolean');
   if (hostCommands !== undefined && (!Array.isArray(hostCommands) || hostCommands.length > 16 || hostCommands.some(name => typeof name !== 'string' || !hostName.test(name))))
     throw new Error('Invalid --hiraishi-grants: hostCommands must be an array of configured command names');
-  // authz is a session switch, not a delegation grant: accepting it here would silently do nothing on the child and
-  // would make an enabled gate look configured when it is not.
-  if ('authz' in rest) throw new Error('Invalid --hiraishi-grants: authz cannot be passed as a grant');
   // Leaving a repository writable is the operator's decision about the host, like the configured ceilings: a caller
   // (a model asking for a child, a parent session) cannot turn it on.
   if ('allowCwdGitWrite' in rest) throw new Error('Invalid --hiraishi-grants: allowCwdGitWrite is configuration-only');
@@ -384,9 +273,6 @@ export function mergeGrants(baseline: Config, grants: Grants): Config {
     denyRead: unique([...baseline.denyRead, ...(grants.denyRead ?? [])]),
     socatPath: baseline.socatPath,
     ...(hostCommands ? { hostCommands } : {}),
-    // authz is a session feature, not a grant: a resolved-grants config must keep the same switch the session was
-    // started with, otherwise the gate and the execution would disagree about whether it is enabled.
-    ...(baseline.authz ? { authz: baseline.authz } : {}),
   };
 }
 // "Start with baseline" keeps every restriction the request asked for while dropping its additions.
@@ -425,7 +311,7 @@ export function hostDecision(mode: NetworkMode, host: string, delegated = false)
   return allowsHost(mode, host) ? true : { allow: false, reason: `Hiraishi network mode ${mode}: ${mode === 'off' ? 'external network is disabled' : 'a public DNS hostname is required; literal IPs, localhost and single-label names are not permitted'}. ${networkDenialGuidance(delegated)}` };
 }
 export interface PolicyInput { cwd: string; configPath: string; runtimeRoot: string; srtRoot: string; temp: string; home: string; mode: NetworkMode; config: Config; agentDir?: string; delegated?: boolean; paths: SandboxPathSets }
-export interface SandboxPathInput { cwd: string; config: Config; temp: string; home: string; agentDir?: string; srtRoot: string; runtimeRoot: string; configPath: string; authzState?: { stateDir: string; auditPath: string } }
+export interface SandboxPathInput { cwd: string; config: Config; temp: string; home: string; agentDir?: string; srtRoot: string; runtimeRoot: string; configPath: string }
 export type SandboxPathField = 'cwd' | 'config' | 'temp' | 'home' | 'agentDir' | 'srtRoot' | 'runtimeRoot' | 'configPath';
 // A missing input must be refused here: realpathSync(undefined) resolves the literal name "undefined" against the
 // process cwd, so an unset field used to surface as an ENOENT for a path nobody asked for and hide the session
@@ -447,17 +333,13 @@ function requireSandboxPathInput(input: SandboxPathInput): void {
   }
   if (input.agentDir !== undefined && (typeof input.agentDir !== 'string' || !input.agentDir)) throw new SandboxPathError('agentDir');
 }
-// Two different questions, answered once: which roots the session is allowed to touch (the gate's ceiling, before any
-// bind is expanded) and which bind list SRT is given (expansion may split a read grant into its writable siblings
-// excluded children). Using the bind list as the ceiling made a plain workspace un-authorizable when it had many
-// siblings or a bracket in a name.
+// What SRT is given for one session: the read, write and deny sets, built once by the host and handed to the runner
+// through the IPC init message.
 export interface SandboxPathSets {
-    roots: { read: string[]; write: string[] };
     binds: { read: string[]; write: string[]; denyRead: string[]; denyWrite: string[]; credentials: string[] };
 }
 
-// The one spelling of where the SRT package lives. The host side and the runner both use it, so the gate and the
-// execution cannot disagree about whether SRT's own files are readable.
+// The one spelling of where the SRT package lives, used by both the host and the runner.
 const requireFromHere = createRequire(import.meta.url);
 export const srtPackageRoot = dirname(dirname(requireFromHere.resolve('@anthropic-ai/sandbox-runtime')));
 // Grants are canonicalized when validated, so a path that resolves elsewhere now was swapped after the fact.
@@ -471,7 +353,7 @@ function strictPath(path: string): string {
 // .git/modules and each worktree's under .git/worktrees the same way. No list of dangerous names inside it is complete
 // (commondir cannot even be stubbed while git itself must still read the directory), so the directory as a whole is the
 // unit that is kept out of reach: everything below it is read-only to the sandbox. The same spelling of "repository
-// metadata" refuses grants and patch targets.
+// metadata" refuses grants inside it.
 export const gitMetadataSegment = (segment: string): boolean => segment.toLowerCase() === '.git';
 export const isGitMetadataPath = (path: string): boolean => path.split(sep).some(gitMetadataSegment);
 // The git directories of the repositories found in or below the writable roots, down to three levels (the root itself
@@ -556,9 +438,8 @@ function expandReadGrant(dir: string, writableRoots: string[]): string[] {
     return descendants.some(root => within(root, child)) ? expandReadGrant(child, descendants) : [child];
   });
 }
-// The read and write sets a sandbox is actually given, in one place: the policy that SRT receives and the authz gate's
-// ceiling are derived from the same function, so a path the execution accepts can never be refused by the gate (and a
-// host-state directory can never be granted by either).
+// The read, write and deny bind sets SRT is actually given. The ceiling the approval dialog shows is computed
+// separately by ceilingOf from the configuration and the session cwd; this function builds the binds SRT receives.
 export function sandboxPaths(input: SandboxPathInput): SandboxPathSets {
   requireSandboxPathInput(input);
   const { config, temp, home } = input;
@@ -594,16 +475,7 @@ export function sandboxPaths(input: SandboxPathInput): SandboxPathSets {
   const denyRead = [...config.denyRead.map(canonicalPath), ...agentDirs.flatMap(dir => [join(dir, 'auth.json'), join(dir, 'models.json'), join(dir, 'sessions')]), join(hostHome, '.ssh'), join(hostHome, '.aws'), join(hostHome, '.gnupg'), join(hostHome, '.netrc'), canonicalPath(input.configPath), '/tmp/claude', '/private/tmp/claude'];
   const denyWrite = [...agentDirs, input.runtimeRoot, input.srtRoot, input.configPath, process.execPath, '/tmp/claude', '/private/tmp/claude',
     ...repositoryControlPaths(userWrites, config.allowCwdGitWrite ? cwd : undefined)];
-  // The gate's ledger and audit log are host state as well as its own: a child that a user widened to the session state
-  // directory must not be able to rewrite the records of what it did.
-  if (input.authzState) {
-    for (const path of [input.authzState.stateDir, input.authzState.auditPath].map(canonicalPath)) {
-      denyRead.push(path);
-      denyWrite.push(path);
-    }
-  }
   return {
-    roots: { read: [...new Set([...userReads, ...systemRoots, ...writes])], write: [...new Set(writes)] },
     binds: { read, write: writes, denyRead, denyWrite, credentials: denyRead },
   };
 }
@@ -611,8 +483,8 @@ export function runtimePolicy(input: PolicyInput): SandboxRuntimeConfig {
   requireSandboxPathInput(input);
   const { config, mode } = input;
   const cwd = strictPath(input.cwd);
-  // The host builds the sets once and hands them to the runner, so the bind list and the gate's ceiling are the same
-  // object, and what the sandbox denies for the gate's state was decided by the session that owns that state.
+  // The host builds the sets once and hands them to the runner, so the policy SRT receives and the write roots the
+  // host already checked cannot disagree.
   const sets = input.paths;
   return {
     filesystem: { denyRead: [literal('/'), ...sets.binds.denyRead.map(literal)], allowRead: sets.binds.read.map(literal), allowWrite: sets.binds.write.map(literal),

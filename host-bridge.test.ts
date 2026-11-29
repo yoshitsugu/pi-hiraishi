@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtempSync, mkdirSync, rmSync } from 'node:fs';
-import { type HostHandle, installHostBridge, HOST_TOOL, renderApproval, renderApprovalDetail, approvalChoices, displayWidth, type ApprovalInput, type HostExec } from './host-bridge.ts';
+import { installHostBridge, HOST_TOOL, renderApproval, renderApprovalDetail, approvalChoices, displayWidth, type ApprovalInput, type HostExec } from './host-bridge.ts';
 import { canonicalPath, validateConfig, type Config, type HostCommand } from './policy.ts';
 import type { ExtensionAPI, ExtensionToolContext } from '@earendil-works/pi-coding-agent';
 
@@ -27,7 +27,7 @@ interface Harness {
   run(input: Record<string, unknown>, signal?: AbortSignal): Promise<{ details: { status: string }; content: { text: string }[] }>;
 }
 
-function harness(configured: HostCommand[], roots: string[], options: { baseline?: Config; denyRead?: string[]; ceiling?: { networkMode: 'off' | 'http-get' | 'http-all'; readOnly: string[]; readWrite: string[] }; ctx?: ExtensionToolContext; real?: boolean; gate?: (input: { command: string; operation: string; name?: string; cwd?: string; grants?: boolean; child?: boolean }) => Promise<HostHandle | undefined> } = {}): Harness {
+function harness(configured: HostCommand[], roots: string[], options: { baseline?: Config; denyRead?: string[]; ceiling?: { networkMode: 'off' | 'http-get' | 'http-all'; readOnly: string[]; readWrite: string[] }; ctx?: ExtensionToolContext; real?: boolean } = {}): Harness {
   const tools = new Map<string, any>();
   const calls: { bin: string; args: string[]; timeout: number; env?: string[] }[] = [];
   let failed = false;
@@ -51,7 +51,6 @@ function harness(configured: HostCommand[], roots: string[], options: { baseline
     commands: () => configured,
     baseline: () => baseline,
     scope: () => ({ ceiling, writable: roots, denyRead: options.denyRead ?? [] }),
-    ...(options.gate ? { gate: options.gate } : {}),
     ...(options.real ? {} : { exec }),
   });
   loading = false;
@@ -645,64 +644,30 @@ test('a high danger dialog offers 拒否 first and does not run', async () => {
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
 
-const parentGate = (root: string) => ({ auditPath: `${root}/audit.jsonl`, stateDir: root, authorizationId: 'auth-' + 'a'.repeat(16) });
 const grantsOf = (call: { args: string[] }) => JSON.parse(call.args[call.args.indexOf('--hiraishi-grants') + 1]!);
 
-test('the gate runs before substitution and only a started child carries a delegation', async () => {
+test('a request for a child this bridge never started is refused before spawn', async () => {
   const { root, roots, baseline } = setup();
   try {
-    const gateCalls: { operation: string; child?: boolean; cwd?: string }[] = [];
-    const delegated: string[] = [];
-    const h = harness(commands, roots, {
-      baseline,
-      gate: async input => {
-        gateCalls.push({ operation: input.operation, child: input.child, cwd: input.cwd });
-        return { settle: async () => undefined, delegate: async child => { delegated.push(child); }, ...(input.child ? { parentGate: parentGate(root) } : {}) };
-      },
-    });
-    const started = await h.run({ command: 'hc', operation: 'run', name: 'fix', cwd: `${root}/workspace`, task: 'Fix the test' });
-    assert.equal(started.details.status, 'complete', JSON.stringify(started.content));
-    assert.deepEqual(gateCalls, [{ operation: 'run', child: true, cwd: `${root}/workspace` }]);
-    assert.deepEqual(delegated, [`hc run fix cwd=${root}/workspace`]);
-    // The child learns which gate covers it from its grants, not from an extra argument or an inherited variable.
-    assert.deepEqual(grantsOf(h.calls[0]!).parent, { gate: parentGate(root) });
-    const sent = await h.run({ command: 'hc', operation: 'send', name: 'fix', task: 'Next' });
-    assert.equal(sent.details.status, 'complete');
-    assert.deepEqual(gateCalls[1], { operation: 'send', child: false, cwd: undefined });
-    assert.deepEqual(delegated, [`hc run fix cwd=${root}/workspace`]);
-  } finally { rmSync(root, { recursive: true, force: true }); }
-});
-
-test('a request that never starts the child leaves no delegation behind', async () => {
-  const { root, roots, baseline } = setup();
-  try {
-    const delegated: string[] = [];
-    const h = harness(commands, roots, {
-      baseline,
-      gate: async () => ({ settle: async () => undefined, delegate: async child => { delegated.push(child); }, parentGate: parentGate(root) }),
-    });
-    // The name was never started by this bridge, so the request fails after the gate was entered and before spawn.
+    const h = harness(commands, roots, { baseline });
+    // The name was never started by this bridge, so the request fails before spawn.
     const outcome = await h.run({ command: 'hc', operation: 'send', name: 'unknown', task: 'Next' });
     assert.equal(outcome.details.status, 'blocked');
-    assert.deepEqual(delegated, []);
     assert.equal(h.calls.length, 0);
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
 
-test('every child is marked as one, and carries the gate only when this session\'s gate authorized it', async () => {
+test('every child is marked as one', async () => {
   const { root, roots } = setup();
   try {
-    const off = harness(commands, roots);
-    await off.run({ command: 'hc', operation: 'run', name: 'fix', cwd: `${root}/workspace`, task: 'work' });
-    assert.deepEqual(grantsOf(off.calls[0]!).parent, {});
-    const on = harness(commands, roots, { gate: async () => ({ settle: async () => undefined, parentGate: parentGate(root) }) });
-    await on.run({ command: 'hc', operation: 'run', name: 'fix', cwd: `${root}/workspace`, task: 'work' });
-    assert.deepEqual(grantsOf(on.calls[0]!).parent, { gate: parentGate(root) });
+    const h = harness(commands, roots);
+    await h.run({ command: 'hc', operation: 'run', name: 'fix', cwd: `${root}/workspace`, task: 'work' });
+    assert.deepEqual(grantsOf(h.calls[0]!).parent, {});
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
 
 // A template's shape cannot change what the child learns: a wrapper script that receives the extension path and the
-// grants as positional arguments passes the same values as a direct call, whether or not the gate is on.
+// grants as positional arguments passes the same values as a direct call.
 test('{hiraishi} and {grants} are one argv element each, whatever the template around them', async () => {
   const { root, roots, baseline } = setup();
   try {
@@ -711,51 +676,26 @@ test('{hiraishi} and {grants} are one argv element each, whatever the template a
         { name: 'run', argv: ['-c', 'exec pi -e "$1" --hiraishi-grants "$2" -p "$3"', 'sh', '{hiraishi}', '{grants}', '{task}'] },
       ],
     }] }).hostCommands!;
-    for (const gate of [undefined, async () => ({ settle: async () => undefined, parentGate: parentGate(root) })]) {
-      const h = harness(wrapper, roots, { baseline, ...(gate ? { gate } : {}) });
-      const outcome = await h.run({ command: 'hc', operation: 'run', task: 'Fix the test' });
-      assert.equal(outcome.details.status, 'complete', JSON.stringify(outcome.content));
-      const args = h.calls[0]!.args;
-      assert.equal(args.length, 6);
-      assert.deepEqual(args.slice(0, 4), ['-c', 'exec pi -e "$1" --hiraishi-grants "$2" -p "$3"', 'sh', '/opt/hiraishi/hiraishi.ts']);
-      assert.deepEqual(JSON.parse(args[4]!).parent, gate ? { gate: parentGate(root) } : {});
-      assert.equal(args[5], 'Fix the test');
-    }
+    const h = harness(wrapper, roots, { baseline });
+    const outcome = await h.run({ command: 'hc', operation: 'run', task: 'Fix the test' });
+    assert.equal(outcome.details.status, 'complete', JSON.stringify(outcome.content));
+    const args = h.calls[0]!.args;
+    assert.equal(args.length, 6);
+    assert.deepEqual(args.slice(0, 4), ['-c', 'exec pi -e "$1" --hiraishi-grants "$2" -p "$3"', 'sh', '/opt/hiraishi/hiraishi.ts']);
+    assert.deepEqual(JSON.parse(args[4]!).parent, {});
+    assert.equal(args[5], 'Fix the test');
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
 
-test('a delegation that cannot be recorded settles the authorization instead of leaving it reserved', async () => {
-  const { root, roots, baseline } = setup();
-  try {
-    const settled: boolean[] = [];
-    const h = harness(commands, roots, {
-      baseline,
-      gate: async () => ({
-        settle: async (ok: boolean) => { settled.push(ok); },
-        delegate: async () => { throw new Error('audit is unavailable'); },
-      }),
-    });
-    const outcome = await h.run({ command: 'hc', operation: 'run', name: 'fix', cwd: `${root}/workspace`, task: 'Fix the test' });
-    assert.equal(outcome.details.status, 'blocked');
-    assert.match(outcome.content[0]!.text, /audit is unavailable/);
-    // The child never started, so the parent's record must not stay reserved.
-    assert.deepEqual(settled, [false]);
-    assert.equal(h.calls.length, 0);
-  } finally { rmSync(root, { recursive: true, force: true }); }
-});
-
-// An operation is one that starts a child when it passes {grants}, whether or not it names the extension through
-// {hiraishi}: a template that writes the path itself must still be recorded as a delegation and tell its child.
-test('an operation that passes {grants} starts a child even without {hiraishi}', async () => {
+// A template that writes the extension path itself still passes the grants as one argv element.
+test('an operation that passes {grants} works without {hiraishi}', async () => {
   const { root, roots, baseline } = setup();
   try {
     const fixed = validateConfig({ hostCommands: [{
       name: 'hc', path: '/bin/sh', starts: 'run', operations: [{ name: 'run', argv: ['-c', 'exec pi -e /opt/hiraishi/hiraishi.ts --hiraishi-grants "$1"', 'sh', '{grants}'] }],
     }] }).hostCommands!;
-    const delegated: string[] = [];
-    const h = harness(fixed, roots, { baseline, gate: async input => ({ settle: async () => undefined, delegate: async child => { delegated.push(child); }, ...(input.child ? { parentGate: parentGate(root) } : {}) }) });
+    const h = harness(fixed, roots, { baseline });
     assert.equal((await h.run({ command: 'hc', operation: 'run' })).details.status, 'complete');
-    assert.deepEqual(delegated, ['hc run']);
-    assert.deepEqual(JSON.parse(h.calls[0]!.args[3]!).parent, { gate: parentGate(root) });
+    assert.deepEqual(JSON.parse(h.calls[0]!.args[3]!).parent, {});
   } finally { rmSync(root, { recursive: true, force: true }); }
 });

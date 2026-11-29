@@ -3,7 +3,7 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "test": "node --test policy.test.ts session.test.ts sandbox.test.ts extension.test.ts subagent.test.ts subagent-sandbox.test.ts host-bridge.test.ts footer.test.ts host/hiraishi-publish.test.ts capability-proc.test.ts capability.test.ts capability-state.test.ts capability-audit.test.ts capability-ledger.test.ts capability-executor.test.ts capability-runtime.test.ts capability-workspace.test.ts capability-patch.test.ts authz.test.ts capability-adversarial.test.ts authz-integration.test.ts",
+    "test": "node --test policy.test.ts session.test.ts sandbox.test.ts extension.test.ts subagent.test.ts subagent-sandbox.test.ts host-bridge.test.ts footer.test.ts host/hiraishi-publish.test.ts",
     "typecheck": "node node_modules/typescript/bin/tsc --noEmit"
   },
   "pi": {
@@ -34,21 +34,10 @@
     "subagent.ts",
     "subagent-sandbox.ts",
     "host-bridge.ts",
-    "capability-runtime.ts",
-    "capability-executor.ts",
-    "capability-profile.ts",
-    "capability-ledger.ts",
-    "capability-audit.ts",
-    "capability.ts",
-    "capability-state.ts",
-    "capability-proc.ts",
     "config.sample.json",
     "README.md",
     "SECURITY.md",
-    "LICENSE",
-    "capability-workspace.ts",
-    "capability-patch.ts",
-    "authz.ts"
+    "LICENSE"
   ],
   "version": "0.2.0",
   "keywords": [

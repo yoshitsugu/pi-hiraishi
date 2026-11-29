@@ -1,11 +1,11 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { chmodSync, mkdtempSync, mkdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
-import { runtimePolicy as buildRuntimePolicy, allowsHost, hostDecision, validateConfig, parseJsonc, parseGrants, ceilingViolations, ceilingOf, mergeGrants, networkRank, expand, restrictGrants, validateWorkspace, sandboxPaths, authzDirectories, SandboxPathError } from './policy.ts';
+import { runtimePolicy as buildRuntimePolicy, allowsHost, hostDecision, validateConfig, parseJsonc, parseGrants, ceilingViolations, ceilingOf, mergeGrants, networkRank, expand, restrictGrants, validateWorkspace, sandboxPaths, SandboxPathError } from './policy.ts';
 
 // The runner always hands runtimePolicy the sets the session built; a policy test builds them the same way, from the same
 // input, so what is asserted about the SRT policy is what a session would launch.
-const runtimePolicy = (input: Omit<Parameters<typeof buildRuntimePolicy>[0], 'paths'> & { authzState?: { stateDir: string; auditPath: string } }) =>
+const runtimePolicy = (input: Omit<Parameters<typeof buildRuntimePolicy>[0], 'paths'>) =>
   buildRuntimePolicy({ ...input, paths: sandboxPaths(input) });
 
 // The runner used to pass its first message (a shutdown request) to runtimePolicy as if it were the session input, so
@@ -20,7 +20,7 @@ test('sandbox paths refuse a missing input with a typed error instead of resolvi
         assert.throws(build, (error: any) => error instanceof SandboxPathError && error.field === field && !/undefined'/.test(error.message) && !/lstat/.test(error.message), field);
       }
     }
-    assert.deepEqual(sandboxPaths(input).roots.write, [input.cwd, input.temp, input.home]);
+    assert.deepEqual(sandboxPaths(input).binds.write, [input.cwd, input.temp, input.home]);
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
 
@@ -300,6 +300,15 @@ test('host commands are validated and command-line keep-lists name configured co
 
 
 
+test('an operation that starts {hiraishi} must pass {grants}, even for a command without starts', () => {
+  const command = { name: 'hc', path: '/usr/bin/hc', operations: [{ name: 'run', argv: ['run', 'pi', '{hiraishi}', '{task}'] }] };
+  assert.throws(() => validateConfig({ hostCommands: [command] }), /must pass \{grants\}/);
+  const passing = { ...command, operations: [{ name: 'run', argv: ['run', 'pi', '{hiraishi}', '--hiraishi-grants', '{grants}', '{task}'] }] };
+  assert.equal(validateConfig({ hostCommands: [passing] }).hostCommands?.[0]?.name, 'hc');
+  // A command with starts is refused by the rule for starts, which does not look at {hiraishi} at all.
+  assert.throws(() => validateConfig({ hostCommands: [{ ...command, starts: 'run' }] }), /hostCommands starts must pass \{grants\}/);
+});
+
 test('delegable host commands are explicit and never start another child', () => {
   const command = { name: 'itest', path: '/usr/bin/itest', operations: [{ name: 'run', argv: ['run', '{cwd}', '{task}'] }] };
   assert.equal(validateConfig({ hostCommands: [{ ...command, delegable: true }] }).hostCommands?.[0]?.delegable, true);
@@ -390,45 +399,14 @@ test('configured path ceilings accept grants without granting them to the sessio
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
 
-test('the authz state directory and audit log are denied by the sandbox when the gate is on', () => {
-  const root = mkdtempSync('/tmp/hiraishi-authz-policy-');
-  for (const d of ['project', 'session', 'session/temp', 'session/home', 'state']) mkdirSync(`${root}/${d}`, { recursive: true });
-  try {
-    const input = {
-      cwd: `${root}/project`, temp: `${root}/session/temp`, home: `${root}/session/home`, configPath: `${root}/config`,
-      runtimeRoot: '/opt/hiraishi', srtRoot: '/usr/lib/srt',
-    };
-    const off = runtimePolicy({ ...input, mode: 'off', config: validateConfig({ readWrite: [`${root}/project`] }) });
-    const state = `${root}/state`;
-    const authzConfig = validateConfig({
-      readWrite: [`${root}/project`],
-      authz: { enabled: true, stateDir: state, limits: { copyFiles: 1, copyBytes: 1, maxAuthorizationsPerTask: 1 } },
-    });
-    const on = runtimePolicy({ ...input, mode: 'off', config: authzConfig, authzState: authzDirectories(authzConfig) });
-    const pathOf = (entry: string | { path: string }) => typeof entry === 'string' ? entry : entry.path;
-    assert.equal(off.filesystem.denyRead.some(entry => pathOf(entry) === state), false);
-    // The gate's own records are host state: a child that a user widened to the state directory must not rewrite them.
-    assert.equal(on.filesystem.denyRead.some(entry => pathOf(entry) === state), true);
-    assert.equal(on.filesystem.denyWrite.some(entry => pathOf(entry) === state), true);
-    // The per-process instance directory is what actually holds the log; the state directory above it is denied too.
-    assert.equal(on.filesystem.denyRead.some(entry => pathOf(entry) === authzDirectories(authzConfig).auditPath), true);
-  } finally { rmSync(root, { recursive: true, force: true }); }
-});
-
-test('a child learns which session started it from its grants, and the gate fields come together or not at all', () => {
-  const gate = { auditPath: '/tmp/audit.jsonl', stateDir: '/tmp', authorizationId: 'auth-' + 'a'.repeat(16) };
+test('a child learns which session started it from its grants', () => {
   assert.equal(parseGrants('{}').parent, undefined);
   assert.deepEqual(parseGrants(JSON.stringify({ parent: {} })).parent, {});
-  assert.deepEqual(parseGrants(JSON.stringify({ parent: { gate } })).parent, { gate });
-  for (const value of [
-    { parent: true }, { parent: { other: 1 } }, { parent: { gate: { auditPath: '/tmp/a.jsonl' } } },
-    { parent: { gate: { ...gate, auditPath: 'relative' } } }, { parent: { gate: { ...gate, authorizationId: 'x' } } },
-    { parent: { gate: { ...gate, extra: 1 } } },
-  ]) assert.throws(() => parseGrants(JSON.stringify(value)), /parent/, JSON.stringify(value));
+  for (const value of [{ parent: true }, { parent: { other: 1 } }, { parent: { gate: { auditPath: '/tmp/a.jsonl' } } }])
+    assert.throws(() => parseGrants(JSON.stringify(value)), /parent/, JSON.stringify(value));
   // A child that the user starts with baseline permissions is still a child: the operator's opt-in stays its parent's.
   assert.equal(restrictGrants(validateConfig({ allowCwdGitWrite: true }), parseGrants(JSON.stringify({ parent: {} }))).allowCwdGitWrite, undefined);
 });
-
 
 test('a writable root inside repository metadata is refused, and every git directory below a writable root is denied whole', () => {
   const root = mkdtempSync('/tmp/hiraishi-git-roots-');
@@ -438,8 +416,8 @@ test('a writable root inside repository metadata is refused, and every git direc
     assert.throws(() => sandboxPaths({ ...input, config: validateConfig({ readWrite: [`${root}/project/.git/hooks`] }) }), /repository metadata/);
     const paths = sandboxPaths({ ...input, config: validateConfig({ readWrite: [`${root}/extra`] }) });
     for (const path of [`${root}/project/.git`, `${root}/extra/.Git`, `${root}/extra/sub/.git`]) assert.equal(paths.binds.denyWrite.includes(path), true, path);
-    // The roots themselves stay writable: the denies are inside them.
-    assert.deepEqual(paths.roots.write.slice(0, 2), [`${root}/project`, `${root}/extra`]);
+    // The writable roots stay writable: the denies are inside them.
+    assert.deepEqual(paths.binds.write.slice(0, 2), [`${root}/project`, `${root}/extra`]);
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
 

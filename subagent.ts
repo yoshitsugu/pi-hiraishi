@@ -1,5 +1,5 @@
 import type { ExtensionAPI, ExtensionToolContext, ToolInfo } from '@earendil-works/pi-coding-agent';
-import { ceilingViolations, isWorkspacePath, type Ceiling, type SandboxPathSets, validateConfig, validateWorkspace } from './policy.ts';
+import { ceilingViolations, isWorkspacePath, type Ceiling, validateConfig, validateWorkspace } from './policy.ts';
 import type { OpenSubagentSandbox, SubagentPermissions } from './subagent-sandbox.ts';
 
 export const SUBAGENT_TOOL = 'hiraishi_subagent';
@@ -70,23 +70,12 @@ async function abortable<T>(work: Promise<T>, signal: AbortSignal): Promise<T> {
   } finally { if (listener) signal.removeEventListener('abort', listener); }
 }
 
-// The gate and the settle live inside the subagent call: the gate is entered before any work starts, and the record is
-// settled with whether the child was started (consumed) or never existed (revoked), as for every entry that starts
-// something. With authz disabled (`gate` undefined) nothing about this path changes.
 export async function runSubagent(input: unknown, ctx: ExtensionToolContext, current: () => boolean, signal: AbortSignal | undefined,
-    open: OpenSubagentSandbox | undefined, ceiling: () => Ceiling,
-    gate?: (input: unknown, session: SubagentSession) => Promise<SubagentHandle | undefined>, session?: SubagentSession) {
-    const handle = gate && session ? await gate(input, session) : undefined;
-    const child = { started: false };
-    try {
-        return await runSubagentBody(input, ctx, current, signal, open, ceiling, handle, child);
-    } finally {
-        if (handle) await handle.settle(child.started).catch(() => undefined);
-    }
+    open: OpenSubagentSandbox | undefined, ceiling: () => Ceiling) {
+    return runSubagentBody(input, ctx, current, signal, open, ceiling);
 }
 
-async function runSubagentBody(input: unknown, ctx: ExtensionToolContext, current: () => boolean, signal: AbortSignal | undefined, open: OpenSubagentSandbox | undefined, ceiling: () => Ceiling,
-  handle: SubagentHandle | undefined, child: { started: boolean }) {
+async function runSubagentBody(input: unknown, ctx: ExtensionToolContext, current: () => boolean, signal: AbortSignal | undefined, open: OpenSubagentSandbox | undefined, ceiling: () => Ceiling) {
   const p = request(input);
   const model = p.model ? ctx.modelRegistry.find(p.model.provider, p.model.id) : ctx.model;
   if (!model) return result('unavailable', p.model ? `Model not registered: ${p.model.provider}/${p.model.id}` : 'No parent model is selected.');
@@ -143,15 +132,8 @@ async function runSubagentBody(input: unknown, ctx: ExtensionToolContext, curren
       if (approved) permissions = { ...requested, ...restrictions };
     }
     if (combined.aborted || !current()) return result('cancelled', 'Subagent cancelled or parent authorization changed.');
-    // The child is now known to start: the request passed validation and the user's choice. A delegation that cannot be
-    // recorded stops it here, before any sandbox exists.
-    if (handle?.delegate) {
-      try { await handle.delegate(workspace ?? ctx.cwd); }
-      catch (error) { return result('blocked', `The delegation could not be recorded, so the subagent was not started: ${String((error as Error).message).slice(0, 2000)}`); }
-    }
     timer = setTimeout(() => controller.abort(), (p.timeoutSeconds ?? 120) * 1000);
     sandbox = await open(ctx, permissions, combined, workspace);
-    child.started = true;
     for (let turn = 0; turn < 16; turn++) {
       if (combined.aborted || !current()) return result('cancelled', 'Subagent cancelled, timed out, or parent instructions/configuration changed.');
       if (JSON.stringify(messages).length > 256000) return result('limit', 'Subagent context limit reached; task may be incomplete.');
@@ -196,19 +178,8 @@ async function runSubagentBody(input: unknown, ctx: ExtensionToolContext, curren
   }
 }
 
-export interface SubagentHandle {
-  // Written immediately before the child sandbox opens: a request that was refused or cancelled never ran.
-  delegate?(workspace: string): Promise<void>;
-  settle(ok: boolean): Promise<void>;
-}
-
-// What the gate needs from the session the tool call is running in: the gate's ceiling is that session's own sandbox
-// set, not the child's and not the outermost session's.
-export interface SubagentSession { cwd: string; paths(): SandboxPathSets }
-
 export function installSubagent(pi: ExtensionAPI, snapshot: (ctx: ExtensionToolContext) => () => boolean, open: OpenSubagentSandbox,
-  ceiling: (ctx: ExtensionToolContext) => Ceiling,
-  options: { gate?: (input: unknown, session: SubagentSession) => Promise<SubagentHandle | undefined>; session?: (ctx: ExtensionToolContext) => SubagentSession } = {}) {
+  ceiling: (ctx: ExtensionToolContext) => Ceiling) {
   const owns = (info: ToolInfo | undefined) => !!info && info.name === SUBAGENT_TOOL && info.parameters === parameters &&
     info.sourceInfo.source !== 'builtin' && info.sourceInfo.path === pi.getAllTools().find(tool => tool.name === 'read')?.sourceInfo.path;
   pi.registerTool({
@@ -218,7 +189,7 @@ export function installSubagent(pi: ExtensionAPI, snapshot: (ctx: ExtensionToolC
     reachesTools: input => input.mode === 'work' ? modes.work : ['read', 'bash'],
     async execute(_id, input, signal, _onUpdate, ctx) {
       if (!owns(pi.getAllTools().find(tool => tool.name === SUBAGENT_TOOL))) throw new Error('Hiraishi subagent tool was replaced; execution refused');
-      return runSubagent(input, ctx, snapshot(ctx), signal, open, () => ceiling(ctx), options.gate, options.session?.(ctx));
+      return runSubagent(input, ctx, snapshot(ctx), signal, open, () => ceiling(ctx));
     },
   });
   return { owns };

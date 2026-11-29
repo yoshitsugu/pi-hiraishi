@@ -185,26 +185,6 @@ integration('a writable directory whose contents cannot be inspected is not left
     rmSync(root, { recursive: true, force: true });
   }
 });
-// The gate's ledger and audit log are host state: a session started with them as its authz state cannot read or write
-// them, whatever its write grant covers.
-integration('a session denies the gate state it was started with', async () => {
-  const root = mkdtempSync('/tmp/hiraishi-authz-state-');
-  const project = `${root}/project`, state = `${root}/state`;
-  mkdirSync(project); mkdirSync(`${state}/audit`, { recursive: true, mode: 0o700 }); chmodSync(state, 0o700);
-  writeFileSync(`${state}/audit/log.jsonl`, 'original');
-  const session = new SandboxSession(project, `${root}/config.json`, validateConfig({ ...(socatPath ? { socatPath } : {}), readOnly: [root] }),
-    undefined, false, undefined, { stateDir: state, auditPath: `${state}/audit/log.jsonl` });
-  try {
-    await session.start();
-    const op = createOperations(session);
-    let output = '';
-    const read = await op.bash.exec(`cat ${state}/audit/log.jsonl`, project, { onData: d => { output += d; }, timeout: 10 });
-    assert.notEqual(read.exitCode, 0, output);
-    assert.doesNotMatch(output, /original/);
-    await assert.rejects(op.read.readFile(`${state}/audit/log.jsonl`));
-    assert.equal(readFileSync(`${state}/audit/log.jsonl`, 'utf8'), 'original');
-  } finally { await session.stop(); rmSync(root, { recursive: true, force: true }); }
-});
 integration('SRT confines read/write/edit/bash, child processes, secrets, and shared temporary files', async () => {
   const previousSecret = process.env.HIRAISHI_FIXTURE_SECRET; process.env.HIRAISHI_FIXTURE_SECRET = 'synthetic-only';
   const f = await fixture();

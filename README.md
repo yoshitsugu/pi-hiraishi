@@ -171,7 +171,7 @@ Each placeholder fills a whole argv entry.
 | `{timeout}` | The time limit of this call, in seconds. |
 | `{hiraishi}` | The path of the running Hiraishi extension. Put it where the started `pi` loads an extension (after `-e`). |
 
-What the child needs to know about the session that started it travels inside `{grants}`, which the bridge always rewrites: that it is a delegated child and, when this session runs the authz gate, which gate and which authorization cover it. Every placeholder is one argv entry, so a template means the same whether or not the gate is on, and a wrapper script that receives the values as positional arguments passes the same information.
+What the child needs to know about the session that started it travels inside `{grants}`, which the bridge always rewrites: that it is a delegated child. Every placeholder is one argv entry, so a template means the same whatever program it runs, and a wrapper script that receives the values as positional arguments passes the same information.
 A `{hiraishi}` placed where `pi` does not load an extension (after `--`, or as the value of another option) starts a child without Hiraishi; because `{grants}` is required with it and is passed as `--hiraishi-grants`, such a `pi` normally stops on the unknown option, but write templates so that `{hiraishi}` follows `-e`.
 
 How `{cwd}` is handled:
