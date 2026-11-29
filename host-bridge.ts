@@ -3,14 +3,23 @@ import { statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { isAbsolute } from 'node:path';
 import type { ExtensionAPI, ExtensionToolContext, ToolInfo } from '@earendil-works/pi-coding-agent';
-import { canonicalPath, ceilingViolations, networkRank, parseGrants, within, type Ceiling, type Config, type Grants, type HostCommand, type HostOperation, type NetworkMode } from './policy.ts';
+import { canonicalPath, ceilingViolations, networkRank, parseGrants, within, type Ceiling, type Config, type Grants, type HostCommand, type HostOperation, type NetworkMode, type ParentSession } from './policy.ts';
 
 export const HOST_TOOL = 'hiraishi_host';
 
 export interface HostScope { ceiling: Ceiling; writable: string[]; denyRead: string[] }
 export interface HostExec { (bin: string, args: string[], options: { timeout: number; cwd: string; env?: string[]; signal?: AbortSignal }): Promise<{ output: string; failed: boolean; aborted?: boolean }> }
+export interface HostHandle {
+  settle(ok: boolean): Promise<void>;
+  // Written after the request has been validated and immediately before the child starts. A delegation that never ran
+  // must not appear as one the parent authorized.
+  delegate?(child: string): Promise<void>;
+  // Present when this session's gate authorized the call: the child is told, inside {grants}, which gate covers it.
+  parentGate?: NonNullable<ParentSession['gate']>;
+}
 export interface HostOptions {
   hiraishiPath: string;
+  gate?: (input: { command: string; operation: string; name?: string; cwd?: string; grants?: boolean; child?: boolean }, ctx: ExtensionToolContext) => Promise<HostHandle | undefined>;
   scope: (ctx: ExtensionToolContext) => HostScope;
   baseline: () => Config;
   commands: () => HostCommand[];
@@ -256,7 +265,7 @@ function request(value: unknown): Request {
 
 const defaultExec: HostExec = (bin, args, options) => new Promise(resolve => {
   const keys = [...new Set([...envKeys, ...(options.env ?? [])])];
-  const env = Object.fromEntries(keys.filter(key => process.env[key] !== undefined).map(key => [key, process.env[key]!]));
+  const env: NodeJS.ProcessEnv = Object.fromEntries(keys.filter(key => process.env[key] !== undefined).map(key => [key, process.env[key]!]));
   execFile(bin, args, { timeout: options.timeout * 1000, cwd: options.cwd, env, signal: options.signal, maxBuffer: 4 * 1024 * 1024 },
     (error, stdout, stderr) => resolve({
       output: `${stdout}${stderr}`.trim(),
@@ -274,7 +283,7 @@ export function installHostBridge(pi: ExtensionAPI, options: HostOptions) {
 
   // The child reads its own config baseline, so every delegated grant is intersected with it and rewritten as an exact
   // set. That keeps the child inside this session even when the caller used replace, and it never widens the ceiling.
-  const childGrants = (requested: Grants | undefined, scope: HostScope, request: Request) => {
+  const childGrants = (requested: Grants | undefined, scope: HostScope, request: Request, parent: ParentSession) => {
     if (requested?.hostCommands !== undefined)
       throw new Error('Invalid {grants}: hostCommands cannot be selected by the caller; only commands marked delegable in the configuration are passed to a child.');
     const baseline = options.baseline();
@@ -298,25 +307,27 @@ export function installHostBridge(pi: ExtensionAPI, options: HostOptions) {
       cwd: canonicalPath(request.cwd ?? scope.writable[0]!),
       noHostCommands: true,
       ...(delegable.length ? { hostCommands: delegable } : {}),
+      parent,
     });
   };
 
-  const substitute = async (template: string[], request: Request, operation: HostOperation, commandName: string, scope: HostScope, timeout: number, signal: AbortSignal | undefined, ctx: ExtensionToolContext, check: () => void) => {
+  const substitute = async (template: string[], request: Request, operation: HostOperation, commandName: string, scope: HostScope, timeout: number, signal: AbortSignal | undefined, ctx: ExtensionToolContext, parent: ParentSession, check: () => void) => {
     const used = new Set(template.flatMap(entry => entry.match(/\{[a-z]+\}/g) ?? []));
-    const values = new Map<string, string>();
+    // Every placeholder is exactly one argv element, so a template means the same whatever this session's gate does.
+    const values = new Map<string, string[]>();
     if (used.has('{name}')) {
       if (!request.name) throw new Error(`${operation.name} requires name`);
-      values.set('{name}', request.name);
+      values.set('{name}', [request.name]);
     }
     if (used.has('{task}')) {
       if (!request.task?.trim()) throw new Error(`${operation.name} requires task`);
       // A leading - or @ would be parsed by the started program as an option or a file argument.
       if (/^[-@]/.test(request.task.trimStart())) throw new Error('task must not begin with - or @');
-      values.set('{task}', request.task);
+      values.set('{task}', [request.task]);
     }
-    if (used.has('{lines}')) values.set('{lines}', String(request.lines ?? 0));
-    if (used.has('{timeout}')) values.set('{timeout}', String(timeout));
-    if (used.has('{hiraishi}')) values.set('{hiraishi}', options.hiraishiPath);
+    if (used.has('{lines}')) values.set('{lines}', [String(request.lines ?? 0)]);
+    if (used.has('{timeout}')) values.set('{timeout}', [String(timeout)]);
+    if (used.has('{hiraishi}')) values.set('{hiraishi}', [options.hiraishiPath]);
     if (used.has('{grants}')) {
       let requested: Grants | undefined;
       if (request.grants) {
@@ -324,7 +335,7 @@ export function installHostBridge(pi: ExtensionAPI, options: HostOptions) {
         const violations = ceilingViolations(requested, scope.ceiling);
         if (violations.length) throw new Error(JSON.stringify({ reason: 'Requested child permissions exceed this session ceiling.', violations, nextStep: 'Request only permissions within the ceiling, or ask the user to widen the configuration.' }));
       }
-      values.set('{grants}', childGrants(requested, scope, request));
+      values.set('{grants}', [childGrants(requested, scope, request, parent)]);
     }
     check();
     if (used.has('{cwd}')) {
@@ -336,7 +347,7 @@ export function installHostBridge(pi: ExtensionAPI, options: HostOptions) {
       const writable = scope.writable.some(root => within(cwd, canonicalPath(root)));
       if (!writable && !scope.ceiling.readWrite.some(root => within(cwd, canonicalPath(root)))) {
         if (!ctx.hasUI) throw new Error(`cwd ${requested} is outside this session's writable workspace and write ceiling. A child workspace is writable, so it cannot be a read-only grant. Ask the user to add it to maxReadWrite in the Hiraishi configuration.`);
-        const passed = values.get('{grants}');
+        const passed = values.get('{grants}')?.[0];
         const choice = await askApproval(ctx, {
           command: commandName, operation: operation.name, cwd,
           ...(request.task !== undefined ? { task: request.task } : {}),
@@ -350,23 +361,25 @@ export function installHostBridge(pi: ExtensionAPI, options: HostOptions) {
           throw new Error(`User refused to use cwd ${cwd} for ${commandName} ${operation.name}.`);
         }
       }
-      values.set('{cwd}', cwd);
+      values.set('{cwd}', [cwd]);
     }
-    return template.map(entry => {
+    const argv = template.flatMap(entry => {
       const name = entry.match(/^\{([a-z]+)\}$/)?.[1];
-      if (!name) return entry;
+      if (!name) return [entry];
       if (!values.has(`{${name}}`)) throw new Error(`Unsupported placeholder {${name}}`);
       return values.get(`{${name}}`)!;
     });
+    return { argv, cwd: values.get('{cwd}')?.[0] };
   };
 
   const spawn = async (bin: string, argv: string[], timeout: number, cwd: string, env: string[] | undefined, signal?: AbortSignal) => {
-    if (signal?.aborted) return { output: '', failed: false, aborted: true };
+    if (signal?.aborted) return { output: '', failed: false, aborted: true, started: false };
     const controller = new AbortController();
     running.add(controller);
     const abort = () => controller.abort();
     signal?.addEventListener('abort', abort, { once: true });
-    try { return await exec(bin, argv, { timeout, cwd, env, signal: controller.signal }); }
+    // The child's argv is exactly what the template asked for: nothing is appended after it.
+    try { return { ...await exec(bin, argv, { timeout, cwd, env, signal: controller.signal }), started: true }; }
     finally { running.delete(controller); signal?.removeEventListener('abort', abort); }
   };
 
@@ -393,13 +406,48 @@ export function installHostBridge(pi: ExtensionAPI, options: HostOptions) {
         const timeout = Math.min(p.timeoutSeconds ?? operation.timeoutSeconds ?? 120, operation.timeoutSeconds ?? 3600);
         const tracked = started.get(command.name) ?? new Set<string>();
         const usesName = used.has('{name}');
-        const argv = await substitute(operation.argv, p, operation, command.name, scope, timeout, signal, ctx, () => {
+        // The gate decides before the approval dialog: a refused authorization must not show a grant request first. An
+        // operation that passes {grants} is one that starts a child: {grants} is how a child learns its scope and the
+        // session it serves, whatever program the template runs.
+        const startsChild = used.has('{grants}');
+        const handle = options.gate ? await options.gate({
+          command: command.name, operation: operation.name, ...(p.name ? { name: p.name } : {}),
+          ...(p.cwd ? { cwd: p.cwd } : {}), ...(p.grants ? { grants: true } : {}), child: startsChild,
+        }, ctx) : undefined;
+        let argv: string[];
+        let childCwd: string | undefined;
+        try {
+          ({ argv, cwd: childCwd } = await substitute(operation.argv, p, operation, command.name, scope, timeout, signal, ctx,
+            handle?.parentGate ? { gate: handle.parentGate } : {}, () => {
           if (usesName && command.starts && operation.name !== command.starts && (!p.name || !tracked.has(p.name)))
             throw new Error(`Unknown child ${p.name}. This bridge only controls children it started.`);
           if (usesName && command.starts === operation.name && p.name && tracked.has(p.name))
             throw new Error(`A child named ${p.name} already exists for ${command.name}.`);
-        });
-        const outcome = await spawn(bin, argv, timeout, '/', command.env, signal);
+        }));
+        } catch (error) {
+          if (handle) await handle.settle(false).catch(() => undefined);
+          throw error;
+        }
+        // The delegation is recorded only now: the request survived substitution and every validation, and the child is
+        // about to start. A refused or impossible request therefore never leaves a delegation line behind.
+        if (handle?.delegate && startsChild) {
+          try { await handle.delegate(`${command.name} ${operation.name}${p.name ? ` ${p.name}` : ''}${childCwd ? ` cwd=${childCwd}` : ''}`); }
+          catch (error) {
+            // The child never starts, so the authorization must not stay reserved until the task ends.
+            await handle.settle(false).catch(() => undefined);
+            throw error;
+          }
+        }
+        let outcome;
+        try { outcome = await spawn(bin, argv, timeout, '/', command.env, signal); }
+        catch (error) {
+          // A refused authorization without a settle would leak a reserved record; settle before reporting.
+          if (handle) await handle.settle(false).catch(() => undefined);
+          throw error;
+        }
+        // What the record says is whether the command ran, as for every entry that starts something: a command that ran
+        // and failed may still have had its effects.
+        if (handle) await handle.settle(outcome.started);
         const text = outcome.output || `${command.name} ${operation.name} finished without output.`;
         if (outcome.aborted) return result('cancelled', 'Host command cancelled.');
         if (outcome.failed) return result('failed', clip(text));

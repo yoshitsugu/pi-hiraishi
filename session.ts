@@ -4,10 +4,11 @@ import { homedir, tmpdir } from 'node:os';
 import { dirname, isAbsolute, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { once } from 'node:events';
-import { networkRank, within, type Config, type NetworkMode } from './policy.ts';
-import type { FileRequest, Request, Response } from './protocol.ts';
+import { networkRank, sandboxPaths, srtPackageRoot, within, type Config, type NetworkMode, type SandboxPathSets } from './policy.ts';
+import type { FileRequest, Request, Response, RunnerInit } from './protocol.ts';
 
-const root = dirname(fileURLToPath(import.meta.url));
+// The directory this package runs from: the runner entry point and the runtime the sandbox must never write to.
+const runtimeRoot = dirname(fileURLToPath(import.meta.url));
 interface Pending { resolve: (message: Extract<Response, {type: 'result'}>) => void; reject: (error: Error) => void; onData?: (data: Buffer) => void; cleanup: () => void }
 export class SandboxSession {
   private runner?: ChildProcess;
@@ -23,12 +24,20 @@ export class SandboxSession {
   private stopRequested = false;
   private cancelLaunch?: () => void;
   private cleanupFailure?: Error;
+  private runnerInitialized = false;
   mode: NetworkMode = 'off';
   readonly cwd: string; readonly configPath: string; readonly config: Config; readonly agentDir: string; readonly delegated: boolean;
   readonly ceilingMode: NetworkMode;
-  constructor(cwd: string, configPath: string, config: Config, agentDir = join(homedir(), '.pi/agent'), delegated = false, ceilingMode = config.maxNetworkMode) {
+  // The gate's state directory is an explicit session input, not something read out of a configuration a child may not
+  // carry: a subagent is created from a narrowed config, and it must still deny the parent's ledger and audit log. It
+  // is absent whenever the parent's gate is off, so a disabled section never changes what the sandbox denies.
+  readonly authzState: { stateDir: string; auditPath: string } | undefined;
+  private pathSets: SandboxPathSets | undefined;
+  constructor(cwd: string, configPath: string, config: Config, agentDir = join(homedir(), '.pi/agent'), delegated = false, ceilingMode = config.maxNetworkMode,
+    authzState?: { stateDir: string; auditPath: string }) {
     this.cwd = cwd; this.configPath = configPath; this.config = config; this.agentDir = agentDir; this.delegated = delegated;
     this.ceilingMode = ceilingMode;
+    this.authzState = authzState;
   }
   get status() { return this.state; }
   get failureReason() { return this.failure; }
@@ -94,10 +103,14 @@ export class SandboxSession {
     return task;
   }
   private async failedTransition(error: unknown): Promise<never> {
-    this.state = 'failed'; this.failure = String((error as Error).message);
+    // Cleanup can run the event loop, and a runner that is still shutting down may report its own failure in the
+    // meantime: the error that started the transition is the one the caller must see.
+    let failure = String((error as Error).message);
+    this.state = 'failed'; this.failure = failure;
     try { await this.disposeRunner(); }
-    catch (cleanup) { this.failure += `; cleanup failed: ${(cleanup as Error).message}`; }
-    throw new Error(this.failure);
+    catch (cleanup) { failure += `; cleanup failed: ${(cleanup as Error).message}`; }
+    this.failure = failure;
+    throw new Error(failure);
   }
   private fatal(error: Error) {
     this.state = 'failed'; this.fail(error);
@@ -119,7 +132,19 @@ export class SandboxSession {
       }).join(':'),
       HOME: homedir(), TMPDIR: runtime, CLAUDE_CODE_TMPDIR: temp, LANG: 'C.UTF-8', TERM: 'xterm-256color',
     };
-    const child = fork(join(root, 'runner.ts'), [], { cwd: this.cwd, env, execArgv: [], detached: true, stdio: ['ignore', 'pipe', 'pipe', 'ipc'] });
+    const init: Omit<RunnerInit, 'paths'> = {
+      cwd: this.cwd, configPath: this.configPath, config: this.config, mode, runtimeRoot, srtRoot: srtPackageRoot,
+      temp, home, agentDir: this.agentDir, delegated: this.delegated,
+    };
+    // The session boundary, HOME and writable-ancestor checks in sandboxPaths run before SRT is forked, and the same
+    // object is handed to the runner, so the gate's ceiling and the bind list cannot be built from different inputs.
+    const paths = sandboxPaths({
+      cwd: init.cwd, config: init.config, temp: init.temp, home: init.home, agentDir: init.agentDir,
+      srtRoot: init.srtRoot, runtimeRoot: init.runtimeRoot, configPath: init.configPath,
+      ...(this.authzState ? { authzState: this.authzState } : {}),
+    });
+    this.pathSets = paths;
+    const child = fork(join(runtimeRoot, 'runner.ts'), [], { cwd: this.cwd, env, execArgv: [], detached: true, stdio: ['ignore', 'pipe', 'pipe', 'ipc'] });
     this.runner = child;
     let diagnostic = '';
     child.stderr!.on('data', data => { diagnostic = (diagnostic + data.toString()).slice(-2000); });
@@ -155,7 +180,8 @@ export class SandboxSession {
         if (message.type === 'data') p.onData?.(Buffer.from(message.data, 'base64'));
         else { this.pending.delete(message.id); p.cleanup(); message.error ? p.reject(new Error(message.error)) : p.resolve(message); }
       });
-      child.send({ cwd: this.cwd, configPath: this.configPath, config: this.config, mode, runtimeRoot: root, temp, home, agentDir: this.agentDir, delegated: this.delegated });
+      child.send({ ...init, paths });
+      this.runnerInitialized = true;
     });
   }
   private killGroup(pid: number) {
@@ -177,7 +203,10 @@ export class SandboxSession {
     if (child) {
       if (child.exitCode === null && child.signalCode === null) {
         const exited = once(child, 'exit');
-        if (child.connected) child.send({ id: ++this.nextId, op: 'shutdown' }, () => {});
+        // A runner that never received its init message is not waiting for a shutdown request; stop its group instead
+        // of letting the graceful path time out.
+        if (child.connected && this.runnerInitialized) child.send({ id: ++this.nextId, op: 'shutdown' }, () => {});
+        else if (child.pid) this.killGroup(child.pid);
         let timer: ReturnType<typeof setTimeout> | undefined;
         try {
           await Promise.race([exited, new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new Error('Sandbox shutdown timed out')), 5000); })]);
@@ -190,10 +219,18 @@ export class SandboxSession {
       if (child.pid) this.killGroup(child.pid);
       if (this.cleanupFailure) throw this.cleanupFailure;
       this.runner = undefined;
+      this.runnerInitialized = false;
     }
     if (this.cleanupFailure) throw this.cleanupFailure;
     if (this.directory) { rmSync(this.directory, { recursive: true, force: true }); this.directory = undefined; }
   }
+  // The sets this session was started with, built once in launch(). The authz gate takes its ceiling from the roots and
+  // SRT gets the binds, so the gate and the execution cannot disagree about what the session allows.
+  paths(): SandboxPathSets {
+    if (!this.pathSets) throw new Error('Sandbox session has not started');
+    return this.pathSets;
+  }
+
   request(request: Omit<Extract<Request, {op: 'bash'}>, 'id'> | FileRequest, options: { signal?: AbortSignal; onData?: (data: Buffer) => void } = {}) {
     if (this.state !== 'ready') return Promise.reject(this.notReadyError());
     if (options.signal?.aborted) return Promise.reject(new Error('Tool execution cancelled'));

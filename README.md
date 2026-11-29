@@ -56,6 +56,10 @@ Safety:
 - Tools get a fresh HOME and temporary directory, and no credentials from the host environment.
 - Known credential paths are denied automatically. Hide any other secrets inside allowed directories with `denyRead`.
 - Writes change host files directly. Keep a separate copy of work you cannot lose.
+- The git directory (`.git`, including submodule and worktree git directories) of every repository in the working directory and in `readWrite` directories is read-only inside the sandbox, because git on the host runs what it contains (hooks, `core.fsmonitor`, a `commondir` redirect). Files in the work tree stay writable and `git status`, `git diff` and `git log` work, but `git commit`, `git add`, `git stash` and other commands that change the repository fail; run them on the host. A repository the sandbox creates later (a new `.git` inside a writable directory) is not protected: treat directories the sandbox wrote like an untrusted checkout and do not run git there from the host.
+- A writable directory that holds a symlinked `.git` refuses to start: the sandbox could remove the link and put a git directory of its own in its place. Make it a directory or a `gitdir:` file.
+- A repository that appears after the sandbox starts is not protected either, whether the sandbox or the host created it (for example a clone into a `readWrite` directory during the session); start a new session after such a change.
+- `"allowCwdGitWrite": true` in the configuration file leaves the working directory's own `.git` directory writable, so `git commit`, `git add` and `git stash` work there. Only that directory, decided from the working directory's path: a `commondir` or `gitdir` file written into it never widens the choice, and repositories in `readWrite` directories, nested repositories, and the git directories of submodules and worktrees whose work trees Hiraishi finds stay read-only. Its `hooks` and `config` stay read-only too. A working directory whose `.git` is a file (a linked worktree or a submodule) cannot use it and the session refuses to start. It can be set only in the configuration file: `--hiraishi-grants` refuses it, and subagents and host-started children never inherit it. What it reopens: the rest of that `.git` is writable, including `commondir` (which makes host git read hooks and configuration from another directory the sandbox wrote, so host git run in that repository can execute code the sandbox chose), `config.worktree` and `info/`. Enable it only when you accept that.
 
 If socat is not on PATH, set `"socatPath": "/absolute/path/to/socat"`.
 Apply changes with a new session or `/reload`.
@@ -165,7 +169,10 @@ Each placeholder fills a whole argv entry.
 | `{grants}` | The permissions JSON passed to the child. |
 | `{lines}` | The number of lines to read (an integer from 0 to 2000). |
 | `{timeout}` | The time limit of this call, in seconds. |
-| `{hiraishi}` | The path of the running Hiraishi extension. |
+| `{hiraishi}` | The path of the running Hiraishi extension. Put it where the started `pi` loads an extension (after `-e`). |
+
+What the child needs to know about the session that started it travels inside `{grants}`, which the bridge always rewrites: that it is a delegated child and, when this session runs the authz gate, which gate and which authorization cover it. Every placeholder is one argv entry, so a template means the same whether or not the gate is on, and a wrapper script that receives the values as positional arguments passes the same information.
+A `{hiraishi}` placed where `pi` does not load an extension (after `--`, or as the value of another option) starts a child without Hiraishi; because `{grants}` is required with it and is passed as `--hiraishi-grants`, such a `pi` normally stops on the unknown option, but write templates so that `{hiraishi}` follows `-e`.
 
 How `{cwd}` is handled:
 - The session workspace, write grants and anything inside `maxReadWrite` are used without asking.

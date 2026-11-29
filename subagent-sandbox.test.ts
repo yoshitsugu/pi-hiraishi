@@ -109,3 +109,50 @@ test('failed startup is cleaned up and failed teardown remains observable', asyn
   child.stop = async () => {};
   await sandboxes.stop();
 });
+
+test('a child session receives the gate state directory as an explicit input, never from its own config', async () => {
+    const { SandboxSession } = await import('./session.ts');
+    const { validateConfig } = await import('./policy.ts');
+    const { sandboxPaths, srtPackageRoot } = await import('./policy.ts');
+    const { mkdtempSync, mkdirSync, rmSync } = await import('node:fs');
+    const { tmpdir } = await import('node:os');
+    const { join } = await import('node:path');
+    const root = mkdtempSync(join(tmpdir(), 'hiraishi-child-state-'));
+    const work = join(root, 'work');
+    mkdirSync(work);
+    const state = { stateDir: join(root, 'gate'), auditPath: join(root, 'gate', 'audit.jsonl') };
+    mkdirSync(state.stateDir, { mode: 0o700 });
+    // The SRT session root must not overlap a grant, so the temp tree lives in its own directory.
+    const session = mkdtempSync(join(tmpdir(), 'hiraishi-child-temp-'));
+    mkdirSync(join(session, 'work')); mkdirSync(join(session, 'home'));
+    try {
+        // A subagent's config is narrowed and no longer carries the authz section. The gate state must therefore be an
+        // argument, or the child's SRT would not deny the parent's ledger and audit log.
+        const narrowed = validateConfig({ readWrite: [work] });
+        assert.equal(narrowed.authz, undefined);
+        const child = new SandboxSession(work, join(root, 'config.json'), narrowed, root, true, 'off', state);
+        assert.deepEqual(child.authzState, state);
+        const sets = sandboxPaths({
+            cwd: work, config: narrowed, temp: join(session, 'work'), home: join(session, 'home'),
+            srtRoot: srtPackageRoot, runtimeRoot: root, configPath: join(root, 'config.json'), authzState: child.authzState,
+        });
+        for (const path of [state.stateDir, state.auditPath]) {
+            assert.equal(sets.binds.denyRead.includes(path), true, path);
+            assert.equal(sets.binds.denyWrite.includes(path), true, path);
+        }
+        // Without the argument the narrowed config grants nothing about the gate and the paths would be readable.
+        const bare = sandboxPaths({
+            cwd: work, config: narrowed, temp: join(session, 'work'), home: join(session, 'home'),
+            srtRoot: srtPackageRoot, runtimeRoot: root, configPath: join(root, 'config.json'),
+        });
+        assert.equal(bare.binds.denyRead.includes(state.stateDir), false);
+    } finally { rmSync(root, { recursive: true, force: true }); rmSync(session, { recursive: true, force: true }); }
+});
+
+test('a subagent child never inherits a writable working-directory repository', async () => {
+  const h = harness();
+  const parent = { ...h.parent, config: validateConfig({ allowCwdGitWrite: true }) } as SandboxSession;
+  const child = await h.sandboxes.open(parent, h.ctx, defaults, new AbortController().signal);
+  assert.equal(h.created[0]!.config.allowCwdGitWrite, undefined);
+  await child.close();
+});

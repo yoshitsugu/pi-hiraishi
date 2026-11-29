@@ -39,12 +39,12 @@ test('missing session blocks custom tools and direct basic tool calls, including
   const shell=h.handlers.get('user_bash')({},h.ctx);
   await assert.rejects(shell.operations.exec('touch bypass',process.cwd(),{onData(){}}),/not started/);
 });
-test('legacy config fails visibly and never restores native file tools', async () => {
+test('a configuration with an unknown setting fails visibly and never restores native file tools', async () => {
   const root=mkdtempSync('/tmp/hiraishi-extension-');const old=process.env.HIRAISHI_CONFIG;
   process.env.HIRAISHI_CONFIG=`${root}/config`;writeFileSync(process.env.HIRAISHI_CONFIG,'{"endpoint":"https://old-classifier","model":"old"}');
   try {
     const h=harness();await h.handlers.get('session_start')({},h.ctx);
-    assert(h.notices.some(s=>s.includes('old classifier settings')));
+    assert(h.notices.some(s=>s.includes('unknown setting endpoint')));
     assert(h.handlers.get('tool_call')({toolName:'read'},h.ctx).block);
     await assert.rejects(h.tools.get('write').execute('w',{path:`${root}/bypass`,content:'x'},undefined,undefined,h.ctx));
     await h.handlers.get('session_shutdown')();

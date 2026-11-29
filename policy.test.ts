@@ -1,9 +1,30 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, mkdirSync, rmSync, symlinkSync } from 'node:fs';
-import { runtimePolicy, allowsHost, hostDecision, validateConfig, parseJsonc, parseGrants, ceilingViolations, ceilingOf, mergeGrants, networkRank, expand, restrictGrants, validateWorkspace } from './policy.ts';
+import { chmodSync, mkdtempSync, mkdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { runtimePolicy as buildRuntimePolicy, allowsHost, hostDecision, validateConfig, parseJsonc, parseGrants, ceilingViolations, ceilingOf, mergeGrants, networkRank, expand, restrictGrants, validateWorkspace, sandboxPaths, authzDirectories, SandboxPathError } from './policy.ts';
 
-test('configuration rejects legacy classifier settings and malformed grants', () => {
+// The runner always hands runtimePolicy the sets the session built; a policy test builds them the same way, from the same
+// input, so what is asserted about the SRT policy is what a session would launch.
+const runtimePolicy = (input: Omit<Parameters<typeof buildRuntimePolicy>[0], 'paths'> & { authzState?: { stateDir: string; auditPath: string } }) =>
+  buildRuntimePolicy({ ...input, paths: sandboxPaths(input) });
+
+// The runner used to pass its first message (a shutdown request) to runtimePolicy as if it were the session input, so
+// realpathSync(undefined) resolved "undefined" against the child cwd and the ENOENT replaced the real refusal.
+test('sandbox paths refuse a missing input with a typed error instead of resolving undefined against the cwd', () => {
+  const root = mkdtempSync('/tmp/hiraishi-missing-input-');
+  for (const d of ['project', 'session/temp', 'session/home']) mkdirSync(`${root}/${d}`, { recursive: true });
+  try {
+    const input = { cwd: `${root}/project`, temp: `${root}/session/temp`, home: `${root}/session/home`, srtRoot: '/usr/lib/srt', runtimeRoot: '/opt/hiraishi', configPath: `${root}/config`, config: validateConfig({}) };
+    for (const field of ['cwd', 'config', 'temp', 'home', 'srtRoot', 'runtimeRoot', 'configPath'] as const) {
+      for (const build of [() => sandboxPaths({ ...input, [field]: undefined } as any), () => runtimePolicy({ ...input, mode: 'off', [field]: undefined } as any)]) {
+        assert.throws(build, (error: any) => error instanceof SandboxPathError && error.field === field && !/undefined'/.test(error.message) && !/lstat/.test(error.message), field);
+      }
+    }
+    assert.deepEqual(sandboxPaths(input).roots.write, [input.cwd, input.temp, input.home]);
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test('configuration rejects unknown settings and malformed grants', () => {
   for (const value of [null, [], { endpoint: 'https://classifier' }, { networkMode: 'all' }, { readOnly: ['relative'] }, { readWrite: ['/'] , unknown: true }, { denyRead: ['/tmp/*'] }, { socatPath: 'socat' }]) assert.throws(() => validateConfig(value));
   assert.deepEqual(validateConfig({}), { networkMode: 'off', maxNetworkMode: 'http-all', readOnly: [], readWrite: [], maxReadOnly: [], maxReadWrite: [], denyRead: [] });
   assert.deepEqual(parseJsonc('{/*comment*/ "url":"http://example.com", // comment\n"value":1}'), { url: 'http://example.com', value: 1 });
@@ -254,7 +275,7 @@ test('delegated sessions can drop host commands and pin their workspace', () => 
 });
 
 test('host commands are validated and command-line keep-lists name configured commands', () => {
-  const command = { name: 'hc', path: '/usr/bin/hc', starts: 'run', operations: [{ name: 'run', argv: ['run', '--name', '{name}', 'pi', '-e', '{hiraishi}', '--hiraishi-grants', '{grants}', '{task}'] }] };
+  const command = { name: 'hc', path: '/usr/bin/hc', starts: 'run', operations: [{ name: 'run', argv: ['run', '--name', '{name}', 'pi', '{hiraishi}', '--hiraishi-grants', '{grants}', '{task}'] }] };
   assert.equal(validateConfig({ hostCommands: [command] }).hostCommands?.[0]?.name, 'hc');
   assert.deepEqual(validateConfig({ hostCommands: [{ ...command, env: ['HOME', 'AUTH_TOKEN'] }] }).hostCommands?.[0]?.env, ['HOME', 'AUTH_TOKEN']);
   for (const value of [
@@ -276,6 +297,8 @@ test('host commands are validated and command-line keep-lists name configured co
     assert.throws(() => parseGrants(JSON.stringify(value)), /hostCommands must be an array/);
   assert.throws(() => parseGrants(JSON.stringify({ env: ['HOME'] })), /unknown setting env/);
 });
+
+
 
 test('delegable host commands are explicit and never start another child', () => {
   const command = { name: 'itest', path: '/usr/bin/itest', operations: [{ name: 'run', argv: ['run', '{cwd}', '{task}'] }] };
@@ -365,4 +388,129 @@ test('configured path ceilings accept grants without granting them to the sessio
     assert.throws(() => parseGrants(JSON.stringify({ maxReadWrite: [`${root}/cache`] })), /configuration-only/);
     assert(restrictGrants(baseline, parseGrants('{}')).maxReadWrite.includes(`${root}/cache`));
   } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test('the authz state directory and audit log are denied by the sandbox when the gate is on', () => {
+  const root = mkdtempSync('/tmp/hiraishi-authz-policy-');
+  for (const d of ['project', 'session', 'session/temp', 'session/home', 'state']) mkdirSync(`${root}/${d}`, { recursive: true });
+  try {
+    const input = {
+      cwd: `${root}/project`, temp: `${root}/session/temp`, home: `${root}/session/home`, configPath: `${root}/config`,
+      runtimeRoot: '/opt/hiraishi', srtRoot: '/usr/lib/srt',
+    };
+    const off = runtimePolicy({ ...input, mode: 'off', config: validateConfig({ readWrite: [`${root}/project`] }) });
+    const state = `${root}/state`;
+    const authzConfig = validateConfig({
+      readWrite: [`${root}/project`],
+      authz: { enabled: true, stateDir: state, limits: { copyFiles: 1, copyBytes: 1, maxAuthorizationsPerTask: 1 } },
+    });
+    const on = runtimePolicy({ ...input, mode: 'off', config: authzConfig, authzState: authzDirectories(authzConfig) });
+    const pathOf = (entry: string | { path: string }) => typeof entry === 'string' ? entry : entry.path;
+    assert.equal(off.filesystem.denyRead.some(entry => pathOf(entry) === state), false);
+    // The gate's own records are host state: a child that a user widened to the state directory must not rewrite them.
+    assert.equal(on.filesystem.denyRead.some(entry => pathOf(entry) === state), true);
+    assert.equal(on.filesystem.denyWrite.some(entry => pathOf(entry) === state), true);
+    // The per-process instance directory is what actually holds the log; the state directory above it is denied too.
+    assert.equal(on.filesystem.denyRead.some(entry => pathOf(entry) === authzDirectories(authzConfig).auditPath), true);
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test('a child learns which session started it from its grants, and the gate fields come together or not at all', () => {
+  const gate = { auditPath: '/tmp/audit.jsonl', stateDir: '/tmp', authorizationId: 'auth-' + 'a'.repeat(16) };
+  assert.equal(parseGrants('{}').parent, undefined);
+  assert.deepEqual(parseGrants(JSON.stringify({ parent: {} })).parent, {});
+  assert.deepEqual(parseGrants(JSON.stringify({ parent: { gate } })).parent, { gate });
+  for (const value of [
+    { parent: true }, { parent: { other: 1 } }, { parent: { gate: { auditPath: '/tmp/a.jsonl' } } },
+    { parent: { gate: { ...gate, auditPath: 'relative' } } }, { parent: { gate: { ...gate, authorizationId: 'x' } } },
+    { parent: { gate: { ...gate, extra: 1 } } },
+  ]) assert.throws(() => parseGrants(JSON.stringify(value)), /parent/, JSON.stringify(value));
+  // A child that the user starts with baseline permissions is still a child: the operator's opt-in stays its parent's.
+  assert.equal(restrictGrants(validateConfig({ allowCwdGitWrite: true }), parseGrants(JSON.stringify({ parent: {} }))).allowCwdGitWrite, undefined);
+});
+
+
+test('a writable root inside repository metadata is refused, and every git directory below a writable root is denied whole', () => {
+  const root = mkdtempSync('/tmp/hiraishi-git-roots-');
+  for (const d of ['project/.git/hooks', 'extra/.Git', 'extra/sub/.git', 'session/temp', 'session/home']) mkdirSync(`${root}/${d}`, { recursive: true });
+  try {
+    const input = { cwd: `${root}/project`, temp: `${root}/session/temp`, home: `${root}/session/home`, configPath: `${root}/config`, runtimeRoot: '/opt/hiraishi', srtRoot: '/usr/lib/srt' };
+    assert.throws(() => sandboxPaths({ ...input, config: validateConfig({ readWrite: [`${root}/project/.git/hooks`] }) }), /repository metadata/);
+    const paths = sandboxPaths({ ...input, config: validateConfig({ readWrite: [`${root}/extra`] }) });
+    for (const path of [`${root}/project/.git`, `${root}/extra/.Git`, `${root}/extra/sub/.git`]) assert.equal(paths.binds.denyWrite.includes(path), true, path);
+    // The roots themselves stay writable: the denies are inside them.
+    assert.deepEqual(paths.roots.write.slice(0, 2), [`${root}/project`, `${root}/extra`]);
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test('allowCwdGitWrite is the operator\'s alone: a caller cannot request it and a delegated child does not inherit it', () => {
+  const root = mkdtempSync('/tmp/hiraishi-git-optin-policy-');
+  for (const d of ['project/.git', 'project/nested/.git', 'extra/.git', 'session/temp', 'session/home']) mkdirSync(`${root}/${d}`, { recursive: true });
+  try {
+    assert.throws(() => validateConfig({ allowCwdGitWrite: 'yes' }), /allowCwdGitWrite/);
+    assert.equal('allowCwdGitWrite' in validateConfig({ allowCwdGitWrite: false }), false);
+    assert.throws(() => parseGrants(JSON.stringify({ allowCwdGitWrite: true })), /configuration-only/);
+    const baseline = validateConfig({ readWrite: [`${root}/extra`], allowCwdGitWrite: true });
+    // The user's own session keeps the switch; a host-launched child (noHostCommands) gets exactly what the parent passed.
+    assert.equal(mergeGrants(baseline, parseGrants('{}')).allowCwdGitWrite, true);
+    assert.equal(mergeGrants(baseline, parseGrants(JSON.stringify({ parent: {} }))).allowCwdGitWrite, undefined);
+    // Dropping it does not depend on any other grant the bridge happens to send.
+    assert.equal(mergeGrants(baseline, parseGrants(JSON.stringify({ noHostCommands: true }))).allowCwdGitWrite, true);
+    // Only the working directory's own repository is left writable.
+    const input = { cwd: `${root}/project`, temp: `${root}/session/temp`, home: `${root}/session/home`, configPath: `${root}/config`, runtimeRoot: '/opt/hiraishi', srtRoot: '/usr/lib/srt' };
+    const denied = sandboxPaths({ ...input, config: baseline }).binds.denyWrite;
+    assert.equal(denied.includes(`${root}/project/.git`), false);
+    assert.equal(denied.includes(`${root}/project/nested/.git`), true);
+    assert.equal(denied.includes(`${root}/extra/.git`), true);
+    assert.equal(sandboxPaths({ ...input, config: validateConfig({ readWrite: [`${root}/extra`] }) }).binds.denyWrite.includes(`${root}/project/.git`), true);
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test('allowCwdGitWrite keeps exactly the working directory\'s .git directory, decided from the path alone', () => {
+  const root = mkdtempSync('/tmp/hiraishi-git-keep-');
+  for (const d of ['project/.git', 'project/vendor/lib/.git', 'extra/.git', 'worktree', 'session/temp', 'session/home']) mkdirSync(`${root}/${d}`, { recursive: true });
+  try {
+    const input = { cwd: `${root}/project`, temp: `${root}/session/temp`, home: `${root}/session/home`, configPath: `${root}/config`, runtimeRoot: '/opt/hiraishi', srtRoot: '/usr/lib/srt' };
+    const config = validateConfig({ readWrite: [`${root}/extra`], allowCwdGitWrite: true });
+    // A commondir written into the working directory's .git (which the sandbox may write) points at other repositories;
+    // the next session must not leave those writable.
+    writeFileSync(`${root}/project/.git/commondir`, `${root}/extra/.git\n`);
+    const denied = sandboxPaths({ ...input, config }).binds.denyWrite;
+    assert.equal(denied.includes(`${root}/project/.git`), false);
+    for (const path of [`${root}/extra/.git`, `${root}/project/vendor/lib/.git`, `${root}/project/.git/hooks`, `${root}/project/.git/config`])
+      assert.equal(denied.includes(path), true, path);
+    // A working directory whose .git is a file (a linked worktree, a submodule) keeps its hooks and config in another
+    // repository: the opt-in refuses it instead of reaching into that repository.
+    writeFileSync(`${root}/worktree/.git`, `gitdir: ${root}/extra/.git\n`);
+    assert.throws(() => sandboxPaths({ ...input, cwd: `${root}/worktree`, config }), /allowCwdGitWrite needs a working directory whose \.git is a directory/);
+    // Without the opt-in the same working directory is fine: everything is read-only.
+    assert.doesNotThrow(() => sandboxPaths({ ...input, cwd: `${root}/worktree`, config: validateConfig({ readWrite: [`${root}/extra`] }) }));
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test('a directory the walk cannot read is denied whole, because what it holds is not known', () => {
+  const root = mkdtempSync('/tmp/hiraishi-git-unreadable-');
+  for (const d of ['project/locked/repo/.git', 'session/temp', 'session/home']) mkdirSync(`${root}/${d}`, { recursive: true });
+  chmodSync(`${root}/project/locked`, 0o000);
+  try {
+    const input = { cwd: `${root}/project`, temp: `${root}/session/temp`, home: `${root}/session/home`, configPath: `${root}/config`, runtimeRoot: '/opt/hiraishi', srtRoot: '/usr/lib/srt' };
+    assert.equal(sandboxPaths({ ...input, config: validateConfig({}) }).binds.denyWrite.includes(`${root}/project/locked`), true);
+  } finally { chmodSync(`${root}/project/locked`, 0o700); rmSync(root, { recursive: true, force: true }); }
+});
+
+test('a .git the scan can find but not inspect leaves the directory holding it denied', () => {
+  const root = mkdtempSync('/tmp/hiraishi-git-hidden-policy-');
+  for (const d of ['project', 'extra/listed/.git', 'extra/pointer', 'session/temp', 'session/home']) mkdirSync(`${root}/${d}`, { recursive: true });
+  writeFileSync(`${root}/extra/pointer/.git`, `gitdir: ${root}/extra/elsewhere\n`);
+  chmodSync(`${root}/extra/listed`, 0o444);
+  chmodSync(`${root}/extra/pointer/.git`, 0o000);
+  try {
+    const input = { cwd: `${root}/project`, temp: `${root}/session/temp`, home: `${root}/session/home`, configPath: `${root}/config`, runtimeRoot: '/opt/hiraishi', srtRoot: '/usr/lib/srt' };
+    const denied = sandboxPaths({ ...input, config: validateConfig({ readWrite: [`${root}/extra`] }) }).binds.denyWrite;
+    // The entry is listed, but nothing about it can be read: the directory holding it is denied whole.
+    assert.equal(denied.includes(`${root}/extra/listed`), true);
+    // A gitdir file whose pointer cannot be read: where it points is unknown, so its directory is denied with it.
+    assert.equal(denied.includes(`${root}/extra/pointer/.git`), true);
+    assert.equal(denied.includes(`${root}/extra/pointer`), true);
+  } finally { chmodSync(`${root}/extra/listed`, 0o755); chmodSync(`${root}/extra/pointer/.git`, 0o644); rmSync(root, { recursive: true, force: true }); }
 });

@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
-import { mkdtempSync, mkdirSync, readFileSync, writeFileSync, symlinkSync, rmSync, existsSync } from 'node:fs';
+import { execFileSync, spawnSync } from 'node:child_process';
+import { chmodSync, mkdtempSync, mkdirSync, readFileSync, writeFileSync, symlinkSync, rmSync, existsSync } from 'node:fs';
 import { once } from 'node:events';
 import { createServer } from 'node:net';
 import { SandboxManager } from '@anthropic-ai/sandbox-runtime';
@@ -56,6 +56,154 @@ integration('a writable cwd nested inside a readOnly grant stays writable withou
     assert.equal(readFileSync(`${f.root}/project/.git/config`, 'utf8'), 'original config');
     assert.equal(readFileSync(`${f.root}/project/.git/hooks/pre-commit`, 'utf8'), 'original hook');
   } finally { await f.cleanup(); }
+});
+// Git on the host runs code that a repository's git directory names: hooks, core.fsmonitor and other config, the git
+// directory a commondir redirects to, and every submodule's and worktree's own git directory below .git. The whole
+// directory is read-only in every writable root, so none of them can be planted from the sandbox, while the work tree
+// stays writable and read-only git commands still work.
+integration('a git directory is read-only in the working directory and in every other writable root', async () => {
+  const root = mkdtempSync('/tmp/hiraishi-git-');
+  const git = (cwd: string, ...args: string[]) => execFileSync('/usr/bin/git', ['-c', 'user.email=t@example.com', '-c', 'user.name=t', '-c', 'protocol.file.allow=always', ...args], { cwd, encoding: 'utf8' });
+  const project = `${root}/project`, extra = `${root}/extra`, upstream = `${root}/upstream`;
+  for (const dir of [project, extra, upstream]) { mkdirSync(dir); git(dir, 'init', '-q'); writeFileSync(`${dir}/f.txt`, 'x'); git(dir, 'add', '.'); git(dir, 'commit', '-qm', 'initial'); }
+  git(extra, 'submodule', 'add', '-q', upstream, 'mod'); git(extra, 'commit', '-qm', 'submodule');
+  // A repository whose hooks directory does not exist yet: it must not be creatable either.
+  mkdirSync(`${extra}/bare-hooks`); git(`${extra}/bare-hooks`, 'init', '-q'); rmSync(`${extra}/bare-hooks/.git/hooks`, { recursive: true, force: true });
+  const snapshot = () => [project, extra].map(dir => execFileSync('/usr/bin/find', [`${dir}/.git`, '-type', 'f', '-newer', `${dir}/f.txt`], { encoding: 'utf8' }));
+  const session = new SandboxSession(project, `${root}/config.json`, validateConfig({ ...(socatPath ? { socatPath } : {}), readWrite: [extra] }));
+  try {
+    await session.start();
+    const before = snapshot();
+    const op = createOperations(session);
+    const run = async (command: string) => { let output = ''; const result = await op.bash.exec(command, project, { onData: d => { output += d; }, timeout: 15 }); return { code: result.exitCode, output }; };
+    for (const command of [
+      'echo x > .git/hooks/pre-commit', 'echo "[core]" >> .git/config', 'echo ../evil > .git/commondir', 'echo x > .git/config.worktree',
+      `echo x > ${extra}/.git/hooks/pre-commit`, `echo "[core]" >> ${extra}/.git/config`, `echo ../evil > ${extra}/.git/commondir`,
+      `echo "[core]" >> ${extra}/.git/modules/mod/config`, `echo x > ${extra}/.git/modules/mod/hooks/post-checkout`,
+      `echo "gitdir: /tmp" > ${extra}/mod/.git`, `mkdir ${extra}/bare-hooks/.git/hooks`,
+    ]) {
+      const result = await run(command);
+      assert.notEqual(result.code, 0, `${command}: ${result.output}`);
+    }
+    assert.equal(existsSync(`${project}/.git/commondir`) || existsSync(`${extra}/.git/commondir`) || existsSync(`${extra}/bare-hooks/.git/hooks`), false);
+    assert.deepEqual(snapshot(), before);
+    // The work tree is still the session's to change, and inspecting the repository still works.
+    assert.equal((await run(`echo y >> f.txt && echo y >> ${extra}/f.txt`)).code, 0);
+    assert.equal((await run('/usr/bin/git --no-optional-locks status --short f.txt')).output.trim(), 'M f.txt');
+  } finally { await session.stop(); rmSync(root, { recursive: true, force: true }); }
+});
+// The operator may leave the working directory's own repository writable so git can commit inside the sandbox. That
+// reopens only that one repository: every other writable root and every other repository below the working directory
+// stay read-only, and SRT itself still denies the working directory's hooks and config.
+integration('allowCwdGitWrite leaves only the working directory repository writable', async () => {
+  const root = mkdtempSync('/tmp/hiraishi-git-optin-');
+  const git = (cwd: string, ...args: string[]) => execFileSync('/usr/bin/git', ['-c', 'user.email=t@example.com', '-c', 'user.name=t', ...args], { cwd, encoding: 'utf8' });
+  const project = `${root}/project`, extra = `${root}/extra`, nested = `${root}/project/vendor/lib`;
+  for (const dir of [project, extra]) { mkdirSync(dir); git(dir, 'init', '-q'); writeFileSync(`${dir}/f.txt`, 'x'); git(dir, 'add', '.'); git(dir, 'commit', '-qm', 'initial'); }
+  mkdirSync(nested, { recursive: true }); git(nested, 'init', '-q');
+  const session = new SandboxSession(project, `${root}/config.json`, validateConfig({ ...(socatPath ? { socatPath } : {}), readWrite: [extra], allowCwdGitWrite: true }));
+  try {
+    await session.start();
+    const op = createOperations(session);
+    const run = async (command: string) => { let output = ''; const result = await op.bash.exec(command, project, { onData: d => { output += d; }, timeout: 15 }); return { code: result.exitCode, output }; };
+    const commit = await run('echo y >> f.txt && /usr/bin/git -c user.email=t@example.com -c user.name=t commit -qam inside && /usr/bin/git log --oneline -1');
+    assert.equal(commit.code, 0, commit.output);
+    assert.match(commit.output, /inside/);
+    for (const command of [
+      `echo x > ${extra}/.git/hooks/pre-commit`, `echo ../evil > ${extra}/.git/commondir`,
+      `echo x > ${nested}/.git/config`, 'echo x > .git/hooks/pre-commit', 'echo "[core]" >> .git/config',
+    ]) {
+      const result = await run(command);
+      assert.notEqual(result.code, 0, `${command}: ${result.output}`);
+    }
+    // The commit is the host repository's own.
+    assert.match(git(project, 'log', '--oneline', '-1'), /inside/);
+  } finally { await session.stop(); rmSync(root, { recursive: true, force: true }); }
+});
+// What the opt-in leaves writable is decided from the working directory's path alone. A commondir the sandbox writes into
+// that .git names another repository; the next session must still deny that repository, or the sandbox could plant a
+// hook there that host git runs.
+integration('allowCwdGitWrite cannot be widened to another repository by a pointer the sandbox wrote', async () => {
+  const root = mkdtempSync('/tmp/hiraishi-git-widen-');
+  const git = (cwd: string, ...args: string[]) => execFileSync('/usr/bin/git', ['-c', 'user.email=t@example.com', '-c', 'user.name=t', ...args], { cwd, encoding: 'utf8' });
+  const project = `${root}/project`, extra = `${root}/extra`;
+  for (const dir of [project, extra]) { mkdirSync(dir); git(dir, 'init', '-q'); }
+  const config = validateConfig({ ...(socatPath ? { socatPath } : {}), readWrite: [extra], allowCwdGitWrite: true });
+  const bash = async (session: SandboxSession, command: string) => {
+    let output = '';
+    const result = await createOperations(session).bash.exec(command, project, { onData: d => { output += d; }, timeout: 15 });
+    return { code: result.exitCode, output };
+  };
+  const first = new SandboxSession(project, `${root}/config.json`, config);
+  try {
+    await first.start();
+    assert.equal((await bash(first, `echo ${extra}/.git > .git/commondir`)).code, 0);
+  } finally { await first.stop(); }
+  const second = new SandboxSession(project, `${root}/config.json`, config);
+  try {
+    await second.start();
+    for (const command of [`echo x > ${extra}/.git/hooks/pre-commit`, `echo "[core]" >> ${extra}/.git/config`]) {
+      const result = await bash(second, command);
+      assert.notEqual(result.code, 0, `${command}: ${result.output}`);
+    }
+  } finally { await second.stop(); rmSync(root, { recursive: true, force: true }); }
+});
+// A symlinked .git could be removed and replaced by a git directory the sandbox wrote, so such a root is refused, and a
+// working directory that is a linked worktree cannot take the opt-in, whose hooks and config live in the main repository.
+integration('a session refuses a symlinked .git, and the opt-in refuses a working directory whose .git is a file', async () => {
+  const root = mkdtempSync('/tmp/hiraishi-git-refuse-');
+  const git = (cwd: string, ...args: string[]) => execFileSync('/usr/bin/git', ['-c', 'user.email=t@example.com', '-c', 'user.name=t', ...args], { cwd, encoding: 'utf8' });
+  mkdirSync(`${root}/project`); mkdirSync(`${root}/extra/sym`, { recursive: true }); mkdirSync(`${root}/main`);
+  git(`${root}/extra`, 'init', '-q', `${root}/realgit`); symlinkSync(`${root}/realgit/.git`, `${root}/extra/sym/.git`);
+  git(`${root}/main`, 'init', '-q'); writeFileSync(`${root}/main/f.txt`, 'x'); git(`${root}/main`, 'add', '.'); git(`${root}/main`, 'commit', '-qm', 'initial');
+  git(`${root}/main`, 'worktree', 'add', '-q', `${root}/feature`);
+  try {
+    const linked = new SandboxSession(`${root}/project`, `${root}/config.json`, validateConfig({ ...(socatPath ? { socatPath } : {}), readWrite: [`${root}/extra`] }));
+    try { await assert.rejects(linked.start(), /symlinked \.git/); } finally { await linked.stop(); }
+    const worktree = new SandboxSession(`${root}/feature`, `${root}/config.json`, validateConfig({ ...(socatPath ? { socatPath } : {}), readWrite: [`${root}/main`], allowCwdGitWrite: true }));
+    try { await assert.rejects(worktree.start(), /allowCwdGitWrite needs a working directory whose \.git is a directory/); } finally { await worktree.stop(); }
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+// A directory the host user can list but not search hides whether a .git is inside. The sandbox runs as the same user and
+// could give the permission back, so such a directory is denied whole instead of being left writable.
+integration('a writable directory whose contents cannot be inspected is not left writable', async () => {
+  const root = mkdtempSync('/tmp/hiraishi-git-hidden-');
+  const git = (cwd: string, ...args: string[]) => execFileSync('/usr/bin/git', ['-c', 'user.email=t@example.com', '-c', 'user.name=t', ...args], { cwd, encoding: 'utf8' });
+  mkdirSync(`${root}/project`); mkdirSync(`${root}/extra/proj`, { recursive: true });
+  git(`${root}/extra/proj`, 'init', '-q');
+  chmodSync(`${root}/extra/proj`, 0o444);
+  const session = new SandboxSession(`${root}/project`, `${root}/config.json`, validateConfig({ ...(socatPath ? { socatPath } : {}), readWrite: [`${root}/extra`] }));
+  try {
+    await session.start();
+    let output = '';
+    const result = await createOperations(session).bash.exec(`chmod 755 ${root}/extra/proj && echo x > ${root}/extra/proj/.git/hooks/pre-commit`, `${root}/project`, { onData: d => { output += d; }, timeout: 15 });
+    assert.notEqual(result.exitCode, 0, output);
+  } finally {
+    await session.stop();
+    chmodSync(`${root}/extra/proj`, 0o755);
+    assert.equal(existsSync(`${root}/extra/proj/.git/hooks/pre-commit`), false);
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+// The gate's ledger and audit log are host state: a session started with them as its authz state cannot read or write
+// them, whatever its write grant covers.
+integration('a session denies the gate state it was started with', async () => {
+  const root = mkdtempSync('/tmp/hiraishi-authz-state-');
+  const project = `${root}/project`, state = `${root}/state`;
+  mkdirSync(project); mkdirSync(`${state}/audit`, { recursive: true, mode: 0o700 }); chmodSync(state, 0o700);
+  writeFileSync(`${state}/audit/log.jsonl`, 'original');
+  const session = new SandboxSession(project, `${root}/config.json`, validateConfig({ ...(socatPath ? { socatPath } : {}), readOnly: [root] }),
+    undefined, false, undefined, { stateDir: state, auditPath: `${state}/audit/log.jsonl` });
+  try {
+    await session.start();
+    const op = createOperations(session);
+    let output = '';
+    const read = await op.bash.exec(`cat ${state}/audit/log.jsonl`, project, { onData: d => { output += d; }, timeout: 10 });
+    assert.notEqual(read.exitCode, 0, output);
+    assert.doesNotMatch(output, /original/);
+    await assert.rejects(op.read.readFile(`${state}/audit/log.jsonl`));
+    assert.equal(readFileSync(`${state}/audit/log.jsonl`, 'utf8'), 'original');
+  } finally { await session.stop(); rmSync(root, { recursive: true, force: true }); }
 });
 integration('SRT confines read/write/edit/bash, child processes, secrets, and shared temporary files', async () => {
   const previousSecret = process.env.HIRAISHI_FIXTURE_SECRET; process.env.HIRAISHI_FIXTURE_SECRET = 'synthetic-only';
@@ -271,12 +419,16 @@ integration('stop takes priority over startup and mode changes and coalesces con
   } finally {await s.stop();rmSync(root,{recursive:true,force:true});}
 });
 
-integration('a writable ancestor of host TMPDIR is rejected before SRT starts', async () => {
+test('a writable ancestor of host TMPDIR is rejected before SRT starts', async () => {
   const root=mkdtempSync('/tmp/hiraishi-runtime-boundary-');
   for(const d of ['project','cache','cache/tmp'])mkdirSync(`${root}/${d}`);
   const previous=process.env.TMPDIR;process.env.TMPDIR=`${root}/cache/tmp`;
   const s=new SandboxSession(`${root}/project`,`${root}/config`,validateConfig({...(socatPath?{socatPath}:{}),readWrite:[`${root}/cache`]}));
-  try {await assert.rejects(s.start(),/private SRT/);assert.equal((s as any).runner,undefined);assert.equal((s as any).directory,undefined);}
+  try {
+    await assert.rejects(s.start(),/private SRT/);
+    assert.match(s.failureReason,/private SRT/);
+    assert.equal((s as any).runner,undefined);assert.equal((s as any).directory,undefined);
+  }
   finally {await s.stop();if(previous===undefined)delete process.env.TMPDIR;else process.env.TMPDIR=previous;rmSync(root,{recursive:true,force:true});}
 });
 

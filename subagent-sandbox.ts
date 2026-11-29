@@ -16,7 +16,7 @@ export class SubagentSandboxes {
   private scope = new AsyncLocalStorage<SandboxSession>();
   private children = new Set<SandboxSession>();
   private create: (parent: SandboxSession, config: Config, cwd: string) => SandboxSession;
-  constructor(create = (parent: SandboxSession, config: Config, cwd: string) => new SandboxSession(cwd, parent.configPath, config, parent.agentDir, true)) {
+  constructor(create = (parent: SandboxSession, config: Config, cwd: string) => new SandboxSession(cwd, parent.configPath, config, parent.agentDir, true, config.maxNetworkMode, parent.authzState)) {
     this.create = create;
   }
 

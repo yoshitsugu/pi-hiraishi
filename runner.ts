@@ -1,13 +1,9 @@
 import { spawn, type ChildProcess } from 'node:child_process';
-import { dirname } from 'node:path';
-import { createRequire } from 'node:module';
 import { SandboxManager } from '@anthropic-ai/sandbox-runtime';
 import type { SandboxRuntimeConfig } from '@anthropic-ai/sandbox-runtime';
 import { hostDecision, runtimePolicy, networkDenialGuidance } from './policy.ts';
 import type { Request, Response, RunnerInit } from './protocol.ts';
 
-const require = createRequire(import.meta.url);
-const srtRoot = dirname(dirname(require.resolve('@anthropic-ai/sandbox-runtime')));
 const quote = (value: string) => "'" + value.replaceAll("'", "'\\''") + "'";
 const FILE_WORKER = String.raw`
 const fs = require('node:fs/promises');
@@ -104,7 +100,7 @@ process.on('message', (message: RunnerInit | Request) => {
       const dependencies = SandboxManager.checkDependencies();
       const missing = dependencies.errors.filter(e => !(init!.config.socatPath && e === 'socat not installed'));
       if (missing.length || dependencies.warnings.length) throw new Error([...missing, ...dependencies.warnings].join('; '));
-      policy = runtimePolicy({ ...init!, srtRoot });
+      policy = runtimePolicy(init!);
       const filterRequest = policy.network.filterRequest!;
       policy.network.filterRequest = async request => {
         const decision = await filterRequest(request);

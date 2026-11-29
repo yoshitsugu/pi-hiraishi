@@ -5,7 +5,7 @@ import tls from 'node:tls';
 import { readFileSync, mkdirSync } from 'node:fs';
 import { once } from 'node:events';
 import { SandboxManager } from '@anthropic-ai/sandbox-runtime';
-import { runtimePolicy, validateConfig } from '../policy.ts';
+import { runtimePolicy, sandboxPaths, validateConfig } from '../policy.ts';
 
 const root=process.argv[2];
 const cert=readFileSync(`${root}/server.crt`),key=readFileSync(`${root}/server.key`);
@@ -34,7 +34,7 @@ async function tlsAgent() {
 }
 try {
   for(const mode of ['http-get','http-all']) {
-    const policy=runtimePolicy({...input,mode});
+    const policy=runtimePolicy({...input,mode,paths:sandboxPaths(input)});
     // Only this fixture admits localhost so no external service or public DNS is needed.
     policy.network.allowedDomains=[`localhost:${plainPort}`,`localhost:${securePort}`];
     await SandboxManager.initialize(policy,undefined,false);
