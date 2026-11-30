@@ -1,6 +1,6 @@
-import { existsSync, lstatSync, readdirSync, readFileSync, realpathSync, statSync, type Dirent } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, statSync, symlinkSync, type Dirent } from 'node:fs';
 import { homedir } from 'node:os';
-import { basename, dirname, isAbsolute, join, resolve, sep } from 'node:path';
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { isIP } from 'node:net';
 import { createRequire } from 'node:module';
 import type { SandboxRuntimeConfig } from '@anthropic-ai/sandbox-runtime';
@@ -471,6 +471,21 @@ export function sandboxPaths(input: SandboxPathInput): SandboxPathSets {
   return {
     binds: { read, write: writes, denyRead, denyWrite, credentials: denyRead },
   };
+}
+// A tool that looks for its files from $HOME runs against the fresh home, so a grant inside the user's real home has to
+// appear there at the same relative position. The link adds a name and not a permission: SRT still decides by the path
+// the link resolves to, so a read-only grant stays read-only and deny lists keep masking the real paths.
+export function linkHomeGrants(grants: readonly string[], home: string): void {
+  const hostHome = canonicalPath(homedir());
+  // A configuration may name the same path twice, or as both readOnly and readWrite; a second link would fail the
+  // session that starts today.
+  const inside = [...new Set(grants)].filter(grant => within(grant, hostHome) && grant !== hostHome);
+  for (const grant of inside) {
+    if (inside.some(other => other !== grant && within(grant, other))) continue;
+    const link = join(home, relative(hostHome, grant));
+    mkdirSync(dirname(link), { recursive: true, mode: 0o700 });
+    symlinkSync(grant, link);
+  }
 }
 export function runtimePolicy(input: PolicyInput): SandboxRuntimeConfig {
   requireSandboxPathInput(input);

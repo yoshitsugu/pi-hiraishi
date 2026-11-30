@@ -4,7 +4,7 @@ import { homedir, tmpdir } from 'node:os';
 import { dirname, isAbsolute, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { once } from 'node:events';
-import { networkRank, sandboxPaths, srtPackageRoot, within, type Config, type NetworkMode } from './policy.ts';
+import { linkHomeGrants, networkRank, sandboxPaths, srtPackageRoot, within, type Config, type NetworkMode } from './policy.ts';
 import type { DenialCount, FileRequest, NetworkDenial, Request, Response, RunnerInit } from './protocol.ts';
 
 // The directory this package runs from: the runner entry point and the runtime the sandbox must never write to.
@@ -168,6 +168,7 @@ export class SandboxSession {
       cwd: init.cwd, config: init.config, temp: init.temp, home: init.home, agentDir: init.agentDir,
       srtRoot: init.srtRoot, runtimeRoot: init.runtimeRoot, configPath: init.configPath,
     });
+    linkHomeGrants([...this.config.readOnly, ...this.config.readWrite], home);
     const child = fork(join(runtimeRoot, 'runner.ts'), [], { cwd: this.cwd, env, execArgv: [], detached: true, stdio: ['ignore', 'pipe', 'pipe', 'ipc'] });
     this.runner = child;
     let diagnostic = '';

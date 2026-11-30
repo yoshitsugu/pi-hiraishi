@@ -5,11 +5,12 @@ import { chmodSync, mkdtempSync, mkdirSync, readFileSync, statSync, writeFileSyn
 import { once } from 'node:events';
 import { createServer } from 'node:net';
 import { SandboxManager } from '@anthropic-ai/sandbox-runtime';
-import { validateConfig } from './policy.ts';
+import { ceilingOf, loadConfig, mergeGrants, parseGrants, validateConfig } from './policy.ts';
 import { SandboxSession } from './session.ts';
 import { createOperations } from './tools.ts';
 import { SubagentSandboxes } from './subagent-sandbox.ts';
-import type { ExtensionToolContext } from '@earendil-works/pi-coding-agent';
+import { installHostBridge, HOST_TOOL } from './host-bridge.ts';
+import type { ExtensionAPI, ExtensionToolContext } from '@earendil-works/pi-coding-agent';
 
 const socatPath = process.env.HIRAISHI_TEST_SOCAT;
 const dependencyErrors = SandboxManager.checkDependencies().errors.filter(e => !(socatPath && e === 'socat not installed'));
@@ -742,4 +743,117 @@ integration('a child that would use more network than the session is refused wit
     const grants = JSON.parse(plain.result.content.map((part: any) => part.text).join('').trim());
     assert.deepEqual(grants.parent.protectedNames, ['.git', '.pi', '.hg']);
   } finally { await f.cleanup(); }
+});
+
+// HOME is the only place a grant inside it is resolved from, so the test moves HOME for the lifetime of the session
+// and puts it back before the next test. The real home is the fixture's own: nothing here reads the user's.
+async function homeGrantFixture() {
+  const root = mkdtempSync('/tmp/hiraishi-home-grants-');
+  for (const d of ['project', 'host-home/.local/share/mise/bin', 'host-home/.ssh', 'host-home/.config/private', 'host-home/work/.git']) mkdirSync(`${root}/${d}`, { recursive: true });
+  writeFileSync(`${root}/host-home/.local/share/mise/bin/mise`, 'mise 2026.1.0');
+  writeFileSync(`${root}/host-home/.ssh/id_ed25519`, 'synthetic key');
+  writeFileSync(`${root}/host-home/.config/private/secret`, 'synthetic secret');
+  writeFileSync(`${root}/host-home/work/.git/config`, 'original config');
+  const previous = process.env.HOME;
+  process.env.HOME = `${root}/host-home`;
+  const restore = () => { if (previous === undefined) delete process.env.HOME; else process.env.HOME = previous; };
+  const settings = {
+    ...(socatPath ? { socatPath } : {}),
+    readOnly: ['~/.local/share/mise', '~/.config'], readWrite: ['~/work'], denyRead: ['~/.config/private'],
+  };
+  writeFileSync(`${root}/config.json`, JSON.stringify(settings));
+  const config = validateConfig(settings);
+  const session = new SandboxSession(`${root}/project`, `${root}/config.json`, config);
+  try { await session.start(); }
+  catch (error) { restore(); rmSync(root, { recursive: true, force: true }); throw error; }
+  return {
+    root, hostHome: `${root}/host-home`, session,
+    cleanup: async () => { await session.stop(); restore(); rmSync(root, { recursive: true, force: true }); },
+  };
+}
+
+async function shellIn(session: SandboxSession, command: string) {
+  let output = '';
+  const result = await createOperations(session).bash.exec(command, session.cwd, { onData: data => { output += data.toString(); }, timeout: 5 });
+  return { code: result.exitCode, output };
+}
+
+integration('a grant inside the real home is reached through the temporary home and keeps its permissions', async () => {
+  const f = await homeGrantFixture();
+  try {
+    const read = await shellIn(f.session, 'cat "$HOME/.local/share/mise/bin/mise"');
+    assert.equal(read.code, 0, read.output);
+    assert.equal(read.output, 'mise 2026.1.0');
+    // Only the granted branches appear under the temporary home, and under the same relative positions.
+    const listed = await shellIn(f.session, 'ls -A "$HOME" | sort');
+    assert.equal(listed.output.trim(), '.config\n.local\nwork');
+    const overwritten = await shellIn(f.session, 'printf changed > "$HOME/.local/share/mise/bin/mise"');
+    assert.notEqual(overwritten.code, 0, overwritten.output);
+    assert.equal(readFileSync(`${f.hostHome}/.local/share/mise/bin/mise`, 'utf8'), 'mise 2026.1.0');
+    const secret = await shellIn(f.session, 'cat "$HOME/.ssh/id_ed25519"');
+    assert.notEqual(secret.code, 0, secret.output);
+    // A denyRead path inside the granted directory is denied through the link as well.
+    const denied = await shellIn(f.session, 'cat "$HOME/.config/private/secret"');
+    assert.notEqual(denied.code, 0, denied.output);
+    const written = await shellIn(f.session, 'printf written > "$HOME/work/ok"');
+    assert.equal(written.code, 0, written.output);
+    assert.equal(readFileSync(`${f.hostHome}/work/ok`, 'utf8'), 'written');
+    // A protected name below a writable grant stays out of reach through the link.
+    const protectedWrite = await shellIn(f.session, 'printf changed > "$HOME/work/.git/config"');
+    assert.notEqual(protectedWrite.code, 0, protectedWrite.output);
+    assert.equal(readFileSync(`${f.hostHome}/work/.git/config`, 'utf8'), 'original config');
+  } finally { await f.cleanup(); }
+});
+
+integration('host and subagent children reach the same real home grant through their own temporary homes', async () => {
+  const f = await homeGrantFixture();
+  const children = new SubagentSandboxes();
+  const ctx = { executeTool: async (name: string, args: any) => {
+    const active = children.current(f.session);
+    if (name !== 'bash') throw new Error(`Unexpected child tool: ${name}`);
+    const result = await shellIn(active, args.command);
+    return { isError: result.code !== 0, result: { content: [{ type: 'text', text: result.output }], details: {} } };
+  } } as unknown as ExtensionToolContext;
+  const tools = new Map<string, any>();
+  let loading = true;
+  const pi = {
+    registerTool: (tool: any) => { tools.set(tool.name, { ...tool, sourceInfo: { source: 'extension', path: '/opt/hiraishi/hiraishi.ts' } }); },
+    getAllTools: () => { if (loading) throw new Error('Extension runtime not initialized.'); return [...tools.values()]; },
+  } as unknown as ExtensionAPI;
+  installHostBridge(pi, {
+    hiraishiPath: '/opt/hiraishi/hiraishi.ts',
+    commands: () => [{ name: 'hc', path: process.execPath, starts: 'run', operations: [{ name: 'run', argv: ['{grants}'] }] }],
+    baseline: () => f.session.config,
+    scope: () => ({
+      ceiling: ceilingOf(f.session.config, f.session.cwd), sessionMode: f.session.mode,
+      protectedNames: f.session.config.protectedNames,
+      writable: [f.session.cwd, ...f.session.config.readWrite], denyRead: f.session.config.denyRead,
+    }),
+    // A host command starts the child pi outside the sandbox; the child reads its configuration and the grants it was
+    // given, then starts its own sandbox. Starting it here keeps the bridge's grant reconstruction under test.
+    exec: async (_bin, args) => {
+      const child = new SandboxSession(f.session.cwd, `${f.root}/config.json`, mergeGrants(loadConfig(`${f.root}/config.json`), parseGrants(args[0]!)), f.session.agentDir, true);
+      try {
+        await child.start();
+        const result = await shellIn(child, 'printf "%s\\n" "$HOME"; cat "$HOME/.local/share/mise/bin/mise"');
+        return { output: result.output, failed: result.code !== 0 };
+      } finally { await child.stop(); }
+    },
+  });
+  loading = false;
+  try {
+    const delegated = await children.open(f.session, ctx, { networkMode: 'off', readOnly: ['~/.local/share/mise'], readWrite: [] }, new AbortController().signal);
+    const viaSubagent = await delegated.executeTool('bash', { command: 'cat "$HOME/.local/share/mise/bin/mise"' });
+    assert.equal(viaSubagent.isError, false, JSON.stringify(viaSubagent.result.content));
+    assert.equal((viaSubagent.result.content[0] as any).text, 'mise 2026.1.0');
+    const viaHost = await tools.get(HOST_TOOL).execute('host-1', { command: 'hc', operation: 'run' }, undefined, undefined, {} as ExtensionToolContext);
+    assert.equal(viaHost.details.status, 'complete', JSON.stringify(viaHost.content));
+    const [childHome, version] = String(viaHost.content[0]!.text).trim().split('\n');
+    assert.equal(version, 'mise 2026.1.0');
+    // Each child gets its own temporary home, so the link is built again there rather than shared with the parent.
+    assert.notEqual(childHome, (await shellIn(f.session, 'printf %s "$HOME"')).output);
+  } finally {
+    await children.stop();
+    await f.cleanup();
+  }
 });

@@ -180,6 +180,19 @@ test('child grants are always rewritten against the session ceiling and the conf
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
 
+test('a grant inside the user home reaches the host child in its rewritten grants', async () => {
+  const root = mkdtempSync('/tmp/hiraishi-host-home-');
+  for (const dir of ['workspace', 'host-home/.local/share/mise']) mkdirSync(`${root}/${dir}`, { recursive: true });
+  const previous = process.env.HOME; process.env.HOME = `${root}/host-home`;
+  try {
+    const grant = canonicalPath(`${root}/host-home/.local/share/mise`);
+    const baseline = validateConfig({ readOnly: ['~/.local/share/mise'] });
+    const h = harness(commands, [`${root}/workspace`], { baseline, ceiling: { networkMode: 'off', readOnly: [grant], readWrite: [] } });
+    await h.run({ command: 'hc', operation: 'run', name: 'fix', cwd: `${root}/workspace`, task: 't' });
+    assert.deepEqual(JSON.parse(h.calls[0]!.args[10]!).replace.readOnly, [grant]);
+  } finally { if (previous === undefined) delete process.env.HOME; else process.env.HOME = previous; rmSync(root, { recursive: true, force: true }); }
+});
+
 test('delegated children inherit the session denyRead and cannot delegate again', async () => {
   const { root, roots, baseline } = setup();
   try {

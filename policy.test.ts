@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { chmodSync, mkdtempSync, mkdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
-import { runtimePolicy as buildRuntimePolicy, allowsHost, hostDecision, validateConfig, parseJsonc, parseGrants, ceilingViolations, ceilingOf, exceedsNetworkCeiling, mergeGrants, networkRank, expand, restrictGrants, validateWorkspace, sandboxPaths, SandboxPathError, ObsoleteSettingError } from './policy.ts';
+import { chmodSync, existsSync, mkdtempSync, mkdirSync, readdirSync, readlinkSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { runtimePolicy as buildRuntimePolicy, allowsHost, hostDecision, validateConfig, parseJsonc, parseGrants, ceilingViolations, ceilingOf, exceedsNetworkCeiling, mergeGrants, networkRank, expand, restrictGrants, validateWorkspace, sandboxPaths, linkHomeGrants, SandboxPathError, ObsoleteSettingError } from './policy.ts';
 
 // The runner always hands runtimePolicy the sets the session built; a policy test builds them the same way, from the same
 // input, so what is asserted about the SRT policy is what a session would launch.
@@ -127,6 +127,29 @@ test('HOME grants remain refused when HOME names a symlink', async () => {
     const p=runtimePolicy({...input,config:validateConfig({readOnly:[`${root}/home-alias/.ssh`]})});
     assert(p.credentials?.files?.some(f=>f.path===`${root}/host-home/.ssh`));
   } finally {if(previous===undefined)delete process.env.HOME;else process.env.HOME=previous;rmSync(root,{recursive:true,force:true});}
+});
+
+test('the temporary home reaches grants inside the user home and nothing else', () => {
+  const root = mkdtempSync('/tmp/hiraishi-home-links-');
+  for (const d of ['project', 'host-home/.local/share/mise/bin', 'host-home/.config/mise', 'host-home/.cache/tool', 'host-home/untouched', 'session/home', 'session/home2', 'outside']) mkdirSync(`${root}/${d}`, { recursive: true });
+  const previous = process.env.HOME; process.env.HOME = `${root}/host-home`;
+  try {
+    const hostHome = realpathSync(`${root}/host-home`);
+    const home = `${root}/session/home`;
+    const config = validateConfig({ readOnly: ['~/.local/share', '~/.local/share/mise', '~/.config/mise', `${root}/outside`], readWrite: ['~/.cache/tool', '~/.cache/tool'] });
+    linkHomeGrants([...config.readOnly, ...config.readWrite], home);
+    assert.equal(readlinkSync(`${home}/.local/share`), `${hostHome}/.local/share`);
+    assert.equal(realpathSync(`${home}/.local/share/mise`), `${hostHome}/.local/share/mise`);
+    assert.equal(readlinkSync(`${home}/.config/mise`), `${hostHome}/.config/mise`);
+    assert.equal(readlinkSync(`${home}/.cache/tool`), `${hostHome}/.cache/tool`);
+    assert.deepEqual(readdirSync(home).sort(), ['.cache', '.config', '.local']);
+    assert.equal(existsSync(`${home}/untouched`), false);
+    // The same path twice, and the same path as both a read-only and a writable grant, still make one link: a second
+    // one would fail the session that starts today.
+    linkHomeGrants([`${hostHome}/.config/mise`, `${hostHome}/.config/mise`, `${hostHome}/.cache/tool`], `${root}/session/home2`);
+    assert.equal(readlinkSync(`${root}/session/home2/.config/mise`), `${hostHome}/.config/mise`);
+    assert.deepEqual(readdirSync(`${root}/session/home2`).sort(), ['.cache', '.config']);
+  } finally { if (previous === undefined) delete process.env.HOME; else process.env.HOME = previous; rmSync(root, { recursive: true, force: true }); }
 });
 
 test('CLI grants add to the baseline, cap at maxNetworkMode, and never shrink denyRead', () => {
