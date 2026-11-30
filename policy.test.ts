@@ -27,7 +27,7 @@ test('sandbox paths refuse a missing input with a typed error instead of resolvi
 
 test('configuration rejects unknown settings and malformed grants', () => {
   for (const value of [null, [], { endpoint: 'https://classifier' }, { networkMode: 'all' }, { readOnly: ['relative'] }, { readWrite: ['/'] , unknown: true }, { denyRead: ['/tmp/*'] }, { socatPath: 'socat' }]) assert.throws(() => validateConfig(value));
-  assert.deepEqual(validateConfig({}), { networkMode: 'allowlist', maxNetworkMode: 'http-all', networkAllow: [], networkDeny: [], readOnly: [], readWrite: [], maxReadOnly: [], maxReadWrite: [], denyRead: [], protectedNames: ['.git', '.pi'] });
+  assert.deepEqual(validateConfig({}), { networkMode: 'allowlist', maxNetworkMode: 'http-all', networkAllow: [], networkDeny: [], deniedHosts: [], readOnly: [], readWrite: [], maxReadOnly: [], maxReadWrite: [], denyRead: [], protectedNames: ['.git', '.pi'] });
   assert.deepEqual(parseJsonc('{/*comment*/ "url":"http://example.com", // comment\n"value":1}'), { url: 'http://example.com', value: 1 });
 });
 test('open HTTP sessions refuse literal IPs and localhost before the SRT DNS exemption', () => {
@@ -693,6 +693,15 @@ test('the request hook reads the grants on every request and reports only what t
     list = [{ host: 'granted.invalid', expiresAt: Date.now() - 1 }];
     assert.equal((await request('granted.invalid')).action, 'deny');
     assert.equal(uses.length, 1);
+    // An inherited refusal is closed in the runner too, before the mode: a child's http-all does not open it.
+    const inheritedConfig = mergeGrants(validateConfig({}), { deniedHosts: ['inherited.invalid'] });
+    const inheritedPolicy = runtimePolicy({ ...input, mode: 'http-all', config: inheritedConfig });
+    assert.equal((await inheritedPolicy.network.filterRequest!({ method: 'GET', url: 'https://inherited.invalid/', headers: new Headers() } as any,
+      { target: { host: 'inherited.invalid', port: 443 }, scheme: 'https', unshownBody: async () => false } as any)).action, 'deny');
+    // The denylist is read on every request too: an http-all session refuses a destination the user refused.
+    const allMode = runtimePolicy({ ...input, mode: 'http-all' }, { deniedHosts: () => ['refused.invalid'] });
+    assert.equal((await allMode.network.filterRequest!({ method: 'POST', url: 'https://refused.invalid/', headers: new Headers() } as any,
+      { target: { host: 'refused.invalid', port: 443 }, scheme: 'https', unshownBody: async () => false } as any)).action, 'deny');
     // A destination the mode admits does not report a grant use even when one exists.
     list = [{ host: 'listed.invalid', expiresAt: Date.now() + 60_000 }];
     const listed = runtimePolicy({ ...input, mode: 'allowlist', config: validateConfig({ network: { allow: ['listed.invalid'] } }) }, { grants: () => list, onGrantUse });
@@ -700,4 +709,49 @@ test('the request hook reads the grants on every request and reports only what t
       { target: { host: 'listed.invalid', port: 443 }, scheme: 'https', unshownBody: async () => false } as any)).action, 'allow');
     assert.equal(uses.length, 1);
   } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test('a caller carries the parent refusals and the configuration cannot set them', () => {
+  assert.throws(() => validateConfig({ deniedHosts: ['refused.invalid'] }), /unknown setting/);
+  assert.deepEqual(validateConfig({}).deniedHosts, []);
+  const base = validateConfig({});
+  // The spelling is normalized and duplicates collapse, exactly like a destination list.
+  const carried = mergeGrants(base, parseGrants(JSON.stringify({ deniedHosts: ['Refused.invalid.', 'refused.invalid'] })));
+  assert.deepEqual(carried.deniedHosts, ['refused.invalid']);
+  // Choosing the baseline keeps the restriction the request carried.
+  assert.deepEqual(restrictGrants(carried, parseGrants(JSON.stringify({ deniedHosts: ['other.invalid'] }))).deniedHosts, ['refused.invalid', 'other.invalid']);
+  for (const bad of [['127.0.0.1'], ['localhost'], ['single'], 'x', [1], ['ok.invalid', 'a b']])
+    assert.throws(() => parseGrants(JSON.stringify({ deniedHosts: bad })), /deniedHosts/, JSON.stringify(bad));
+});
+
+test('a destination the user refused is refused in every mode, before the mode and the grant', () => {
+  const now = 1_000;
+  const base = { mode: 'http-all' as const, stage: 'request' as const, host: 'refused.invalid', port: 443, method: 'GET', tls: true, allow: [] as string[], deny: [] as string[], deniedHosts: ['refused.invalid'], now };
+  const denied = networkVerdict(base);
+  assert.equal(denied.allow, false);
+  assert.equal((denied as any).code, 'user-denied');
+  for (const mode of ['off', 'allowlist', 'http-get', 'http-all'] as const)
+    assert.equal(networkVerdict({ ...base, mode }).allow, false, mode);
+  // A grant cannot open it: the refusal is a deny list, not a narrower allow list.
+  assert.equal(networkVerdict({ ...base, grants: [{ host: 'refused.invalid', expiresAt: now + 1 }] }).allow, false);
+  assert.equal(networkVerdict({ ...base, host: 'other.invalid' }).allow, true);
+});
+
+test('a destination the parent refused is closed unless this session holds a grant', () => {
+  const now = 1_000;
+  const base = { mode: 'http-all' as const, stage: 'request' as const, host: 'inherited.invalid', port: 443, method: 'GET', tls: true, allow: [] as string[], deny: [] as string[], inherited: ['inherited.invalid'], now };
+  const denied = networkVerdict(base);
+  assert.equal(denied.allow, false);
+  assert.equal((denied as any).code, 'inherited');
+  // The mode and the allow list do not open it on their own.
+  for (const mode of ['off', 'allowlist', 'http-get', 'http-all'] as const)
+    assert.equal(networkVerdict({ ...base, mode }).allow, false, mode);
+  assert.equal(networkVerdict({ ...base, allow: ['inherited.invalid'] }).allow, false);
+  // A grant this session made does open it, and only for what a grant admits.
+  assert.deepEqual(networkVerdict({ ...base, grants: [{ host: 'inherited.invalid', expiresAt: now + 1 }] }), { allow: true, by: 'grant', host: 'inherited.invalid' });
+  assert.equal(networkVerdict({ ...base, method: 'POST', grants: [{ host: 'inherited.invalid', expiresAt: now + 1 }] }).allow, false);
+  assert.equal(networkVerdict({ ...base, port: 8443, grants: [{ host: 'inherited.invalid', expiresAt: now + 1 }] }).allow, false);
+  // The deny list wins over an inherited refusal, and a session refusal is distinguished from both.
+  assert.equal((networkVerdict({ ...base, deny: ['inherited.invalid'] }) as any).code, 'deny-list');
+  assert.equal((networkVerdict({ ...base, deniedHosts: ['inherited.invalid'] }) as any).code, 'user-denied');
 });

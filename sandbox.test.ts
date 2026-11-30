@@ -646,7 +646,7 @@ integration('pi nested tool pipeline routes registered adapters to child sandbox
 
 // The judgment record is only worth having if a refusal in a real sandbox reaches it. The extension is started with a
 // real session and a tool pipeline like the one pi uses, and the entries it appends are read.
-async function extensionFixture(config: Record<string, unknown>, flags: Record<string, string> = {}, options: { hasUI?: boolean } = {}) {
+async function extensionFixture(config: Record<string, unknown>, flags: Record<string, string> = {}, options: { hasUI?: boolean; selectAnswer?: string } = {}) {
   const root = mkdtempSync('/tmp/hiraishi-record-');mkdirSync(`${root}/project`);mkdirSync(`${root}/logs`);
   const configPath = `${root}/config`;
   writeFileSync(configPath, JSON.stringify({ ...(socatPath ? { socatPath } : {}), ...config }));
@@ -671,7 +671,7 @@ async function extensionFixture(config: Record<string, unknown>, flags: Record<s
   const assistant = (content: unknown[]) => ({ role: 'assistant', content, api: 'fixture', provider: 'fixture', model: 'fixture', stopReason: 'toolUse', timestamp: Date.now() }) as any;
   const ctx: any = {
     cwd: `${root}/project`,
-    ui: { setStatus() {}, notify() {}, ...(options.hasUI ? { select: async (title: string, choices: string[]) => { selects.push({ title, choices }); return '拒否'; } } : {}) },
+    ui: { setStatus() {}, notify() {}, ...(options.hasUI ? { select: async (title: string, choices: string[]) => { selects.push({ title, choices }); return options.selectAnswer ?? '拒否'; } } : {}) },
     ...(options.hasUI ? { hasUI: true } : {}),
     sessionManager: { getSessionFile: () => `${root}/logs/session.jsonl`, getSessionDir: () => `${root}/logs` },
     model,
@@ -704,6 +704,92 @@ async function extensionFixture(config: Record<string, unknown>, flags: Record<s
 // Records are found by what they say, not by where they sit in the list: a later entry (a call that was refused because
 // of an earlier one) must not change how an earlier refusal is read.
 const denialsOf = (entries: { data: any }[], tool: string) => entries.map(entry => entry.data).filter(data => data.kind === 'denial' && data.tool === tool);
+
+// A grant is decided by the runner's hooks, so its expiry, `off` and a runner rebuild are observed through the proxy.
+// The expiry is set on the production grant the session hands to the runner: an expired one is sent like any other.
+const grantFetch = async (session: SandboxSession, host: string) => {
+  let output = '';
+  await createOperations(session).bash.exec(`curl -sS -w '\nstatus %{http_code}\n' --max-time 10 -X GET https://${host}/; printf 'curl_exit %s\n' "$?"; printf finished`, session.cwd, { onData: d => { output += d; }, timeout: 20 });
+  return { output, curlExit: Number((output.match(/\ncurl_exit (\d+)\n/)??[])[1]), status: Number((output.match(/\nstatus (\d{3})\n/)??[])[1]) };
+};
+const refusedBecause = (result: { output: string; curlExit: number; status: number }, reason: string) => {
+  assert.match(result.output, /network access was refused/, reason);
+  assert.equal(result.status, 0, `${reason}: ${result.output}`);
+  assert.notEqual(result.curlExit, 0, `${reason}: ${result.output}`);
+};
+const admitted = (result: { output: string; status: number }, reason: string) => {
+  // The grant admitted it: the proxy dialled the .invalid upstream, which fails after the allow.
+  assert.equal(result.status, 502, `${reason}: ${result.output}`);
+  assert(!result.output.includes('network access was refused'), `${reason}: ${result.output}`);
+};
+
+// A short grant lets the expiry happen while the test runs: a fraction of a minute is a few seconds.
+const nestedFetch = async (nested: { execute: (...args: any[]) => Promise<any> }, id: string, host: string) => {
+  const result = await nested.execute(id, 'bash', { command: `curl -sS -w '\nstatus %{http_code}\n' --max-time 10 -X GET https://${host}/; printf 'curl_exit %s\n' "$?"; printf finished` });
+  const output = result.result.content.map((part: any) => part.text).join(' ');
+  return { output, curlExit: Number((output.match(/\ncurl_exit (\d+)\n/)??[])[1]), status: Number((output.match(/\nstatus (\d{3})\n/)??[])[1]) };
+};
+
+integration('a grant admits until its expiry and no longer', async () => {
+  const f = await extensionFixture({ network: { allow: [] } });
+  try {
+    const granted = await f.nested.execute('call-brief', 'hiraishi_request', { effect: 'get brief.invalid', reason: 'fetch', minutes: 0.05 });
+    assert.equal((granted.result.details as any).status, 'granted', JSON.stringify(granted.result));
+    admitted(await nestedFetch(f.nested, 'call-brief-1', 'brief.invalid'), 'the grant is live at first');
+    await new Promise(resolve => setTimeout(resolve, 4000));
+    refusedBecause(await nestedFetch(f.nested, 'call-brief-2', 'brief.invalid'), 'the grant has expired');
+  } finally { await f.cleanup(); }
+});
+
+integration('a child refuses a destination the parent refused until its own user grants it', async () => {
+  const f = await extensionFixture({ network: { allow: [] } }, { 'hiraishi-grants': '{"deniedHosts":["inherited.invalid"]}' }, { hasUI: true, selectAnswer: '許可' });
+  try {
+    refusedBecause(await nestedFetch(f.nested, 'call-inherited-1', 'inherited.invalid'), 'the inherited refusal is enforced in the child runner');
+    const bounced = await f.nested.execute('call-bounce', 'hiraishi_request', { effect: 'get inherited.invalid', reason: 'the docs are here' });
+    assert.equal((bounced.result.details as any).reason, 'inherited');
+    assert.equal(f.selects.length, 0, 'the first request is only bounced');
+    const allowed = await f.nested.execute('call-allow', 'hiraishi_request', { effect: 'get inherited.invalid', reason: 'the docs are only here' });
+    assert.equal((allowed.result.details as any).status, 'granted', JSON.stringify(allowed.result));
+    assert.equal(f.selects.length, 1, 'the reasoned re-ask reaches this child\'s user');
+    admitted(await nestedFetch(f.nested, 'call-inherited-2', 'inherited.invalid'), 'the child grant now admits it');
+  } finally { await f.cleanup(); }
+});
+
+integration('off stops a grant that is still in force', async () => {
+  const f = await fixture({ network: { allow: [] } });
+  try {
+    f.session.grantNetwork('granted.invalid', Date.now() + 120_000);
+    admitted(await grantFetch(f.session, 'granted.invalid'), 'the grant is live before off');
+    await f.session.changeMode('off');
+    refusedBecause(await grantFetch(f.session, 'granted.invalid'), 'off refuses the destination whatever grant exists');
+  } finally { await f.cleanup(); }
+});
+
+integration('returning to the allowlist restores a grant across a runner rebuild', async () => {
+  const f = await fixture({ network: { allow: [] } });
+  try {
+    f.session.grantNetwork('granted.invalid', Date.now() + 120_000);
+    admitted(await grantFetch(f.session, 'granted.invalid'), 'the grant is live before the mode changes');
+    await f.session.changeMode('off');
+    refusedBecause(await grantFetch(f.session, 'granted.invalid'), 'off refuses it');
+    await f.session.changeMode('allowlist');
+    admitted(await grantFetch(f.session, 'granted.invalid'), 'the new runner received the grant again');
+  } finally { await f.cleanup(); }
+});
+
+integration('a destination the user refused is refused by the live runner in every mode, including after a rebuild', async () => {
+  const f = await fixture();
+  try {
+    await f.session.changeMode('http-all');
+    f.session.denyNetwork('refused.invalid');
+    refusedBecause(await grantFetch(f.session, 'refused.invalid'), 'the refusal is a denylist, not part of the allow list');
+    // A mode change rebuilds the runner; the list is handed over again.
+    await f.session.changeMode('allowlist');
+    await f.session.changeMode('http-all');
+    refusedBecause(await grantFetch(f.session, 'refused.invalid'), 'the rebuilt runner refused it too');
+    admitted(await grantFetch(f.session, 'other.invalid'), 'another destination is unaffected in the same mode');
+  } finally { await f.cleanup(); }
+});
 
 integration('a caller started session keeps the auditor and never asks the user', async () => {
   const f = await extensionFixture({ network: { allow: [] } }, { 'hiraishi-grants': '{"networkMode":"allowlist"}' }, { hasUI: true });
@@ -889,6 +975,7 @@ integration('host and subagent children reach the same real home grant through t
       ceiling: ceilingOf(f.session.config, f.session.cwd), sessionMode: f.session.mode,
       protectedNames: f.session.config.protectedNames,
       writable: [f.session.cwd, ...f.session.config.readWrite], denyRead: f.session.config.denyRead,
+      deniedHosts: f.session.deniedHosts(),
     }),
     // A host command starts the child pi outside the sandbox; the child reads its configuration and the grants it was
     // given, then starts its own sandbox. Starting it here keeps the bridge's grant reconstruction under test.

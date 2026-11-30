@@ -8,9 +8,10 @@ import type { ExtensionToolContext } from '@earendil-works/pi-coding-agent';
 
 const defaults = { networkMode: 'off' as const, readOnly: [], readWrite: [] };
 function harness() {
-  const parent = { cwd: '/project', configPath: '/config.json', agentDir: '/agent', config: validateConfig({
+  const parent = { cwd: '/project', configPath: '/config.json', agentDir: '/agent', deniedHosts: () => [],
+    config: validateConfig({
     networkMode: 'http-all', readOnly: ['/reference'], readWrite: ['/cache'], denyRead: ['/project/.env'], socatPath: '/custom/socat',
-  }) } as SandboxSession;
+  }) } as unknown as SandboxSession;
   const created: SandboxSession[] = [];
   const sandboxes = new SubagentSandboxes((source, config) => {
     const fixture = { cwd: source.cwd, config, status: 'stopped',
@@ -44,8 +45,8 @@ test('separate children retain denies but do not inherit parent grants or leak s
   const first = await h.sandboxes.open(h.parent, h.ctx, defaults, new AbortController().signal);
   const grants = { networkMode: 'http-get' as const, readOnly: ['/other'], readWrite: [] };
   const second = await h.sandboxes.open(h.parent, h.ctx, grants, new AbortController().signal);
-  assert.deepEqual(h.created[0]!.config, { ...defaults, networkMode: defaults.networkMode, maxNetworkMode: defaults.networkMode, networkAllow: [], networkDeny: [], maxReadOnly: [], maxReadWrite: [], denyRead: ['/project/.env'], protectedNames: ['.git', '.pi'], socatPath: '/custom/socat' });
-  assert.deepEqual(h.created[1]!.config, { ...grants, maxNetworkMode: grants.networkMode, networkAllow: [], networkDeny: [], maxReadOnly: [], maxReadWrite: [], denyRead: ['/project/.env'], protectedNames: ['.git', '.pi'], socatPath: '/custom/socat' });
+  assert.deepEqual(h.created[0]!.config, { ...defaults, networkMode: defaults.networkMode, maxNetworkMode: defaults.networkMode, networkAllow: [], networkDeny: [], deniedHosts: [], maxReadOnly: [], maxReadWrite: [], denyRead: ['/project/.env'], protectedNames: ['.git', '.pi'], socatPath: '/custom/socat' });
+  assert.deepEqual(h.created[1]!.config, { ...grants, maxNetworkMode: grants.networkMode, networkAllow: [], networkDeny: [], deniedHosts: [], maxReadOnly: [], maxReadWrite: [], denyRead: ['/project/.env'], protectedNames: ['.git', '.pi'], socatPath: '/custom/socat' });
   await Promise.all([first.executeTool('read', {}), second.executeTool('read', {})]);
   assert.deepEqual(h.observed, [h.created[0], h.created[1], h.created[0], h.created[1]]);
   assert.equal(h.sandboxes.current(h.parent), h.parent);
@@ -69,8 +70,8 @@ test('child denyRead is unioned and workspace is canonicalized or refused', asyn
     for (const dir of ['project', 'project/sub', 'project/other', 'outside']) mkdirSync(`${root}/${dir}`);
     symlinkSync(`${root}/outside`, `${root}/project/escape`);
     symlinkSync(`${root}/project/sub`, `${root}/project/alias`);
-    const parent = { cwd: `${root}/project`, configPath: `${root}/config.json`, agentDir: '/agent',
-      config: validateConfig({ networkMode: 'off', denyRead: [`${root}/project/.env`] }) } as SandboxSession;
+    const parent = { cwd: `${root}/project`, configPath: `${root}/config.json`, agentDir: '/agent', deniedHosts: () => [],
+      config: validateConfig({ networkMode: 'off', denyRead: [`${root}/project/.env`] }) } as unknown as SandboxSession;
     const ctx = { executeTool: async () => ({ isError: false, result: { content: [], details: {} } }) } as unknown as ExtensionToolContext;
     const child = await children.open(parent, ctx, {
       networkMode: 'off', readOnly: [], readWrite: [],

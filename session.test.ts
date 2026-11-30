@@ -96,5 +96,19 @@ test('a grant joins the session list without replacing the runner', () => {
   // A grant can only carry a destination the network rules would ever admit.
   assert.throws(() => active.grantNetwork('127.0.0.1', extended));
   assert.throws(() => active.grantNetwork('LISTED.invalid', extended));
-  assert.throws(() => active.grantNetwork('listed.invalid', now - 1));
+  // The session only hands over grants that can still admit something; an expiry is decided by the runner's hooks.
+  assert.throws(() => active.grantNetwork('expired.invalid', now - 1));
+});
+
+test('a destination the user refused is remembered and handed to the live runner without a restart', () => {
+  const active = session(validateConfig({ networkMode: 'http-all' }));
+  const epoch = active.epoch;
+  active.denyNetwork('refused.invalid');
+  assert.equal(active.epoch, epoch);
+  assert.deepEqual(active.deniedHosts(), ['refused.invalid']);
+  // Asking again changes nothing; the runner refuses it in every mode, so there is no expiry to reset.
+  active.denyNetwork('refused.invalid');
+  assert.deepEqual(active.deniedHosts(), ['refused.invalid']);
+  assert.throws(() => active.denyNetwork('127.0.0.1'));
+  assert.throws(() => active.denyNetwork('Refused.invalid'));
 });

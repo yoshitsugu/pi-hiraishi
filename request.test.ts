@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtempSync, mkdirSync, rmSync } from 'node:fs';
 import type { ExtensionToolContext } from '@earendil-works/pi-coding-agent';
-import { validateConfig, type NetworkMode } from './policy.ts';
+import { mergeGrants, parseGrants, validateConfig, type NetworkMode } from './policy.ts';
 import { Records } from './records.ts';
 import { SandboxSession } from './session.ts';
 import { installRequest, parseEffect, parseAuditorAnswer, REQUEST_TOOL } from './request.ts';
@@ -13,12 +13,14 @@ const aborted = { role: 'assistant', content: [], stopReason: 'aborted', timesta
 
 // The tool, its registration, a stopped session in a chosen mode, and a model registry that never calls a model. The
 // session is only used for its mode, its config, its grant list and its `delegated` flag, so it does not need a runner.
-function harness(options: { mode?: NetworkMode; allow?: string[]; deny?: string[]; auditor?: false | { model?: string; thinking?: string }; hasUI?: boolean; delegated?: boolean } = {}) {
+function harness(options: { mode?: NetworkMode; allow?: string[]; deny?: string[]; auditor?: false | { model?: string; thinking?: string }; hasUI?: boolean; delegated?: boolean; grants?: Record<string, unknown> } = {}) {
   const root = mkdtempSync('/tmp/hiraishi-request-');
   mkdirSync(`${root}/project`);
   const network = options.allow !== undefined || options.deny !== undefined ? { ...(options.allow !== undefined ? { allow: options.allow } : {}), ...(options.deny !== undefined ? { deny: options.deny } : {}) } : undefined;
   const mode = options.mode ?? 'allowlist';
-  const config = validateConfig({ networkMode: mode, ...(network ? { network } : {}), ...(options.auditor !== undefined ? { auditor: options.auditor } : {}) });
+  const base = validateConfig({ networkMode: mode, ...(network ? { network } : {}), ...(options.auditor !== undefined ? { auditor: options.auditor } : {}) });
+  // A caller's grants are read through the same parser the host bridge uses, so an inherited refusal is the production shape.
+  const config = options.grants ? mergeGrants(base, parseGrants(JSON.stringify(options.grants))) : base;
   const session = new SandboxSession(`${root}/project`, `${root}/config`, config, '/tmp', options.delegated ?? false);
   session.mode = mode;
   const tools = new Map<string, any>();
@@ -171,6 +173,9 @@ test('a destination the user refused is refused again without asking', async () 
     refused.answers.push('拒否');
     assert.equal(((await refused.run({ effect: 'get personal.invalid', reason: 'fetch' })).details as any).status, 'denied');
     const calls = refused.requests.length, asked = refused.selects.length;
+    assert.deepEqual(refused.session.deniedHosts(), ['personal.invalid'], 'the session remembers the refusal for its runner');
+    const refusedRecord = refused.entries.filter(entry => entry.data.kind === 'parent-record' || entry.data.kind === 'request').at(-1)!;
+    assert.deepEqual({ stage: refusedRecord.data.stage, decider: refusedRecord.data.decider, reason: refusedRecord.data.reason }, { stage: 'user', decider: 'user', reason: 'user-denied' });
     const again = await refused.run({ effect: 'get personal.invalid', reason: 'fetch again' });
     assert.equal((again.details as any).status, 'denied');
     assert.equal((again.details as any).reason, 'user-denied');
@@ -313,6 +318,64 @@ test('minutes bounds the grant, and an out of range value is refused', async () 
     await h.run({ effect: 'get short.invalid', reason: 'fetch', minutes: 5 });
     const grant = h.session.activeGrants().find(entry => entry.host === 'short.invalid')!;
     assert(grant.expiresAt >= before + 5 * 60_000 - 1000 && grant.expiresAt <= Date.now() + 5 * 60_000);
-    for (const minutes of [0, 121, 1.5, '5']) await assert.rejects(h.run({ effect: 'get short.invalid', reason: 'fetch', minutes } as any), /Invalid minutes/);
+    // A fraction of a minute is a few seconds: 0.05 is three.
+    h.outputs.push(reply('allow'));
+    const short = Date.now();
+    await h.run({ effect: 'get brief.invalid', reason: 'fetch', minutes: 0.05 });
+    const brief = h.session.activeGrants().find(entry => entry.host === 'brief.invalid')!;
+    assert(brief.expiresAt >= short + 2_900 && brief.expiresAt <= Date.now() + 3_100, String(brief.expiresAt - short));
+    for (const minutes of [0, 0.01, -1, 121, '5']) await assert.rejects(h.run({ effect: 'get short.invalid', reason: 'fetch', minutes } as any), /Invalid minutes/);
   } finally { h.close(); }
+});
+
+test('a destination the parent refused is bounced once and then decided by this session\'s user', async () => {
+  // A host command child is a caller-started session: delegated, with the parent's refusals in {grants}.
+  const h = harness({ grants: { deniedHosts: ['parent.invalid'] }, delegated: true });
+  try {
+    const first = await h.run({ effect: 'get parent.invalid', reason: 'the docs are here' });
+    assert.equal((first.details as any).status, 'denied');
+    assert.equal((first.details as any).reason, 'inherited');
+    assert.match(JSON.stringify(first), /refused by the user in the session that started this one/);
+    assert.match(JSON.stringify(first), /ask again with a reason/);
+    assert.equal(h.requests.length, 0, 'the auditor is not asked for an inherited refusal');
+    assert.equal(h.selects.length, 0, 'the first request is only bounced');
+    const bounce = h.entries.filter(entry => entry.data.kind === 'request').at(-1)!;
+    assert.deepEqual({ stage: bounce.data.stage, decider: bounce.data.decider, reason: bounce.data.reason }, { stage: 'user', decider: 'rules', reason: 'inherited' });
+
+    // A reasoned second request goes to this session's user, never to the auditor.
+    h.answers.push('許可');
+    const second = await h.run({ effect: 'get parent.invalid', reason: 'the docs are only here' });
+    assert.equal((second.details as any).status, 'granted');
+    assert.equal(h.requests.length, 0);
+    assert.equal(h.selects.length, 1);
+    assert.match(h.selects[0]!.title, /理由: the docs are only here/);
+    assert.deepEqual(h.session.activeGrants().map(entry => entry.host), ['parent.invalid']);
+    assert.deepEqual(h.session.deniedHosts(), [], 'the child denied nothing and its runner gets no deny list');
+
+    // Once allowed, the grant answers the next request without asking anyone again.
+    const third = await h.run({ effect: 'get parent.invalid', reason: 'again' });
+    assert.equal((third.details as any).status, 'granted');
+    assert.equal(h.selects.length, 1);
+    assert.equal(h.requests.length, 0);
+  } finally { h.close(); }
+});
+
+test('a destination the parent refused is not put to the user again without a reason, or without a UI', async () => {
+  const noReason = harness({ grants: { deniedHosts: ['parent.invalid'] }, delegated: true });
+  try {
+    await noReason.run({ effect: 'get parent.invalid', reason: 'first' });
+    const asked = noReason.run({ effect: 'get parent.invalid', reason: '   ' });
+    assert.equal(((await asked).details as any).status, 'denied');
+    assert.equal(((await asked).details as any).reason, 'inherited');
+    assert.equal(noReason.selects.length, 0, 'a request without a reason is not put to the user');
+    assert.equal(noReason.requests.length, 0);
+  } finally { noReason.close(); }
+  const noUI = harness({ grants: { deniedHosts: ['parent.invalid'] }, hasUI: false, delegated: true });
+  try {
+    await noUI.run({ effect: 'get parent.invalid', reason: 'first' });
+    const outcome = await noUI.run({ effect: 'get parent.invalid', reason: 'again' });
+    assert.equal((outcome.details as any).status, 'denied');
+    assert.equal((outcome.details as any).reason, 'user-required');
+    assert.equal(noUI.selects.length, 0);
+  } finally { noUI.close(); }
 });

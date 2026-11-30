@@ -1,6 +1,6 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import type { ExtensionToolContext } from '@earendil-works/pi-coding-agent';
-import { validateConfig, validateWorkspace, type Config } from './policy.ts';
+import { HOST_LIST_LIMIT, validateConfig, validateWorkspace, type Config } from './policy.ts';
 import type { NetworkDenial } from './protocol.ts';
 import { SandboxSession } from './session.ts';
 
@@ -40,6 +40,8 @@ export class SubagentSandboxes {
     const config: Config = {
       ...validateConfig({ ...grants, maxNetworkMode: grants.networkMode, denyRead: [...parent.config.denyRead, ...(denyRead ?? [])], protectedNames: parent.config.protectedNames, socatPath: parent.config.socatPath }),
       networkAllow: [...parent.config.networkAllow], networkDeny: [...parent.config.networkDeny],
+      // The parent's user refusals reach this child as inherited ones: no grant means no connection here either.
+      deniedHosts: [...new Set([...parent.config.deniedHosts, ...parent.deniedHosts()])].slice(0, HOST_LIST_LIMIT),
     };
     const child = this.create(parent, config, cwd);
     child.onDenial = denial => this.onDenial?.(child, denial);

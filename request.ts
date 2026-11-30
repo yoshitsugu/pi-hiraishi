@@ -8,6 +8,8 @@ export const REQUEST_TOOL = 'hiraishi_request';
 const INVALID_EFFECT_TARGET = 'invalid-effect';
 const DEFAULT_MINUTES = 60;
 const MAX_MINUTES = 120;
+// A grant may be a few seconds long so that an expiry can be observed without a long wait. One second is the floor.
+const MIN_MINUTES = 1 / 60;
 // Two attempts, so the whole judgment stays inside the 300 second deadline a request will get.
 const AUDITOR_TIMEOUT_MS = 60_000;
 const FAILURE_CHOICES = ['監査役で再試行する', 'このセッションでは利用者のダイアログで受け持つ', '監査役に回す要求は拒否のまま続ける'];
@@ -16,7 +18,7 @@ const parameters = {
   type: 'object', additionalProperties: false, required: ['effect', 'reason'], properties: {
     effect: { type: 'string', minLength: 1, maxLength: 512, description: 'The effect to ask for, from the fixed vocabulary. This release admits one: "get <host>" — GET and HEAD to that host over HTTPS on port 443.' },
     reason: { type: 'string', minLength: 1, maxLength: 4000, description: 'Why the effect is needed. The auditor never sees it; the user sees it in the approval dialog and it is not recorded.' },
-    minutes: { type: 'integer', minimum: 1, maximum: MAX_MINUTES, description: 'How long the grant lasts. Defaults to 60 minutes.' },
+    minutes: { type: 'number', exclusiveMinimum: 0, maximum: MAX_MINUTES, description: 'How long the grant lasts, in minutes; fractions are allowed (0.05 is three seconds). Defaults to 60.' },
   },
 };
 
@@ -44,15 +46,15 @@ interface RequestState {
   policy: 'auditor' | 'user' | 'refuse';
   /** The continuation dialog is offered once per session, however often the auditor fails. */
   asked: boolean;
-  /** Destinations the user refused in this session. Refused again without asking anyone. */
-  denied: Set<string>;
+  /** Destinations inherited from the parent's refusals that were already bounced once in this session. */
+  bounced: Set<string>;
 }
 // The state belongs to the session: it is created for its first request and reachable only through that session.
 const states = new WeakMap<SandboxSession, RequestState>();
 const stateFor = (session: SandboxSession): RequestState => {
   let state = states.get(session);
   if (!state) {
-    state = { policy: session.config.auditor === false ? 'user' : 'auditor', asked: false, denied: new Set() };
+    state = { policy: session.config.auditor === false ? 'user' : 'auditor', asked: false, bounced: new Set() };
     states.set(session, state);
   }
   return state;
@@ -161,8 +163,8 @@ export function installRequest(pi: ExtensionAPI, options: { session: (ctx: Exten
         if (signal?.aborted) throw new Error('Hiraishi request cancelled');
         const fields = (input ?? {}) as { effect?: unknown; reason?: unknown; minutes?: unknown };
         const minutes = fields.minutes;
-        if (minutes !== undefined && (typeof minutes !== 'number' || !Number.isInteger(minutes) || minutes < 1 || minutes > MAX_MINUTES))
-          throw new Error(`Invalid minutes: use an integer from 1 to ${MAX_MINUTES}`);
+        if (minutes !== undefined && (typeof minutes !== 'number' || !Number.isFinite(minutes) || minutes < MIN_MINUTES || minutes > MAX_MINUTES))
+          throw new Error(`Invalid minutes: use a number from ${MIN_MINUTES} (one second) to ${MAX_MINUTES}`);
         const reason = typeof fields.reason === 'string' ? fields.reason : '';
         const host = parseEffect(fields.effect);
         if (!host) {
@@ -171,9 +173,13 @@ export function installRequest(pi: ExtensionAPI, options: { session: (ctx: Exten
         }
 
         const now = Date.now();
+        // The parent's refusals travel in {grants} as inherited ones: they are closed here unless this session holds a
+        // grant, and a mode or an allow list does not open them on its own.
+        const inherited = session.config.deniedHosts;
         const verdict = networkVerdict({
           mode: session.mode, stage: 'request', host, port: 443, method: 'GET', tls: true,
-          allow: session.config.networkAllow, deny: session.config.networkDeny, grants: session.activeGrants(now), now, delegated: session.delegated,
+          allow: session.config.networkAllow, deny: session.config.networkDeny,
+          deniedHosts: session.deniedHosts(), inherited, grants: session.activeGrants(now), now, delegated: session.delegated,
         });
         const deny = (text: string, reasonText: string, stage: Stage, decider: Decider) => {
           records?.request('get', host, { stage, decider, result: 'deny', reason: reasonText });
@@ -195,19 +201,34 @@ export function installRequest(pi: ExtensionAPI, options: { session: (ctx: Exten
             : `This session already admits GET https://${verdict.host}/ until ${expiry(expiresAt)}. No new grant was needed.`,
           { host: verdict.host, ...(expiresAt !== undefined ? { expiresAt } : {}), stage: 'rules', decider: 'rules' });
         }
-        if (verdict.code !== 'not-listed') return deny(verdict.reason, verdict.code, 'rules', 'rules');
-
-        // A destination the user refused is refused again without the auditor and without a dialog.
-        if (state.denied.has(host))
-          return deny(`The user already refused GET https://${host}/ in this session. It is refused without asking again.`, 'user-denied', 'user', 'user');
-
         const userDecides = async (stage: Stage) => {
           const allowed = await askUser(ctx, session, host, reason, signal, records);
           if (allowed === undefined) throw new Error('Hiraishi request cancelled');
           if (allowed) return grant(stage, 'user');
-          state.denied.add(host);
+          // The refusal is remembered by the session and handed to the runner, which refuses it in every mode.
+          session.denyNetwork(host);
           return deny(`The user refused GET https://${host}/. Do not ask for the same destination again in this session.`, 'user-denied', 'user', 'user');
         };
+
+        // A destination this session's user refused is refused again without the auditor and without a dialog.
+        if (verdict.code === 'user-denied')
+          return deny(`The user already refused GET https://${host}/ in this session. It is refused without asking again.`, 'user-denied', 'user', 'user');
+
+        // A destination the parent's user refused: the first request is bounced, a reasoned one this session's user
+        // decides. The auditor is never asked for it, and a grant made here opens it from then on.
+        if (verdict.code === 'inherited') {
+          if (!state.bounced.has(host)) {
+            state.bounced.add(host);
+            return deny(`GET https://${host}/ was refused by the user in the session that started this one. If it is still needed, ask again with a reason: this session's user decides that request.`, 'inherited', 'user', 'rules');
+          }
+          if (!reason.trim())
+            return deny(`GET https://${host}/ was refused by the parent's user. Ask again with a reason if it is still needed.`, 'inherited', 'user', 'rules');
+          if (!ctx.hasUI)
+            return deny(`GET https://${host}/ needs the user's decision, and this session cannot ask for one. Nothing was sent.`, 'user-required', 'user', 'rules');
+          return userDecides('user');
+        }
+
+        if (verdict.code !== 'not-listed') return deny(verdict.reason, verdict.code, 'rules', 'rules');
         const userRequired = (stage: Stage, text: string) => deny(text, 'user-required', stage, 'rules');
 
         if (state.policy === 'refuse')
@@ -217,43 +238,47 @@ export function installRequest(pi: ExtensionAPI, options: { session: (ctx: Exten
             ? userDecides('user')
             : userRequired('user', `GET https://${host}/ needs the user's decision, and this session cannot ask for one. Nothing was sent.`);
 
-        const auditorConfig = session.config.auditor || undefined;
-        const model = auditorConfig?.provider !== undefined && auditorConfig.id !== undefined
-          ? ctx.modelRegistry.find(auditorConfig.provider, auditorConfig.id)
-          : ctx.model;
-        // The session's level can be `off`, which is the same as not asking for reasoning at all.
-        const sessionThinking = ctx.thinkingLevel === 'off' ? undefined : ctx.thinkingLevel;
-        const thinking = auditorConfig?.thinking ?? sessionThinking;
-        const payload = { host, workspace: basename(session.cwd), granted: session.activeGrants().map(entry => entry.host) };
-        const answer: Answer = model ? await askAuditor(ctx, model, thinking, payload, signal) : { failure: 'error', attempts: 1 };
-        if ('cancelled' in answer) throw new Error('Hiraishi request cancelled');
-        if ('failure' in answer) {
-          // The failure is a record, not a decision; the request is not given an allow.
-          records?.auditor(host, answer.failure, answer.attempts);
-          const failed = `The auditor could not judge GET https://${host}/ (${answer.failure}).`;
-          if (!canAskUser(ctx, session)) return deny(`${failed} This session cannot ask the user, so it is refused. Do not repeat it.`, 'auditor-failure', 'auditor', 'rules');
-          if (!state.asked) {
-            state.asked = true;
-            const asked = Date.now();
-            let choice: string | undefined;
-            try {
-              choice = await ctx.ui.select(`監査役: 障害 (${answer.failure})\n宛先: GET https://${host}/`, FAILURE_CHOICES, signal ? { signal } : undefined);
-            } finally {
-              records?.dialog('auditor-failure', choice ?? 'none', Date.now() - asked, 'view');
+        const auditorDecides = async () => {
+          const auditorConfig = session.config.auditor || undefined;
+          const model = auditorConfig?.provider !== undefined && auditorConfig.id !== undefined
+            ? ctx.modelRegistry.find(auditorConfig.provider, auditorConfig.id)
+            : ctx.model;
+          // The session's level can be `off`, which is the same as not asking for reasoning at all.
+          const sessionThinking = ctx.thinkingLevel === 'off' ? undefined : ctx.thinkingLevel;
+          const thinking = auditorConfig?.thinking ?? sessionThinking;
+          const payload = { host, workspace: basename(session.cwd), granted: session.activeGrants().map(entry => entry.host) };
+          const answer: Answer = model ? await askAuditor(ctx, model, thinking, payload, signal) : { failure: 'error', attempts: 1 };
+          if ('cancelled' in answer) throw new Error('Hiraishi request cancelled');
+          if ('failure' in answer) {
+            // The failure is a record, not a decision; the request is not given an allow.
+            records?.auditor(host, answer.failure, answer.attempts);
+            const failed = `The auditor could not judge GET https://${host}/ (${answer.failure}).`;
+            if (!canAskUser(ctx, session)) return deny(`${failed} This session cannot ask the user, so it is refused. Do not repeat it.`, 'auditor-failure', 'auditor', 'rules');
+            if (!state.asked) {
+              state.asked = true;
+              const asked = Date.now();
+              let choice: string | undefined;
+              try {
+                choice = await ctx.ui.select(`監査役: 障害 (${answer.failure})\n宛先: GET https://${host}/`, FAILURE_CHOICES, signal ? { signal } : undefined);
+              } finally {
+                records?.dialog('auditor-failure', choice ?? 'none', Date.now() - asked, 'view');
+              }
+              if (signal?.aborted) throw new Error('Hiraishi request cancelled');
+              state.policy = choice === '監査役で再試行する' ? 'auditor' : choice === 'このセッションでは利用者のダイアログで受け持つ' ? 'user' : 'refuse';
             }
-            if (signal?.aborted) throw new Error('Hiraishi request cancelled');
-            state.policy = choice === '監査役で再試行する' ? 'auditor' : choice === 'このセッションでは利用者のダイアログで受け持つ' ? 'user' : 'refuse';
+            // The choice applies to the next request: this one was not judged.
+            records?.request('get', host, { stage: 'auditor', decider: 'auditor', result: 'unavailable', reason: 'auditor-failure' });
+            return result('unavailable', `${failed} The request was not decided; ask again later.`, { host, reason: 'auditor-failure', stage: 'auditor', decider: 'auditor' });
           }
-          // The choice applies to the next request: this one was not judged.
-          records?.request('get', host, { stage: 'auditor', decider: 'auditor', result: 'unavailable', reason: 'auditor-failure' });
-          return result('unavailable', `${failed} The request was not decided; ask again later.`, { host, reason: 'auditor-failure', stage: 'auditor', decider: 'auditor' });
-        }
-        if (answer.decision === 'allow') return grant('auditor', 'auditor');
-        if (answer.decision === 'deny')
-          return deny(`The auditor refused GET https://${host}/. Do not repeat the same request; choose another way or ask the user.`, 'auditor-denied', 'auditor', 'auditor');
-        return canAskUser(ctx, session)
-          ? userDecides('auditor')
-          : userRequired('auditor', `The auditor was unsure about GET https://${host}/, and this session cannot ask the user, so it is refused.`);
+          if (answer.decision === 'allow') return grant('auditor', 'auditor');
+          if (answer.decision === 'deny')
+            return deny(`The auditor refused GET https://${host}/. Do not repeat the same request; choose another way or ask the user.`, 'auditor-denied', 'auditor', 'auditor');
+          return canAskUser(ctx, session)
+            ? userDecides('auditor')
+            : userRequired('auditor', `The auditor was unsure about GET https://${host}/, and this session cannot ask the user, so it is refused.`);
+        };
+        return auditorDecides();
+
       } finally {
         records?.leave(id);
       }

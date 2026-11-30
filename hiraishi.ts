@@ -144,6 +144,7 @@ export default function hiraishi(pi: ExtensionAPI) {
         ceiling: ceilingOf(parent.config, parent.cwd), sessionMode: parent.mode,
         protectedNames: parent.config.protectedNames,
         writable: [parent.cwd, ...parent.config.readWrite], denyRead: parent.config.denyRead,
+        deniedHosts: parent.deniedHosts(),
       };
     },
     records,

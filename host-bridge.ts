@@ -3,7 +3,7 @@ import { statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { isAbsolute } from 'node:path';
 import type { ExtensionAPI, ExtensionToolContext, ToolInfo } from '@earendil-works/pi-coding-agent';
-import { canonicalPath, ceilingViolations, exceedsNetworkCeiling, networkRank, parseGrants, within, type Ceiling, type Config, type Grants, type HostCommand, type HostOperation, type NetworkMode } from './policy.ts';
+import { canonicalPath, ceilingViolations, exceedsNetworkCeiling, HOST_LIST_LIMIT, networkRank, parseGrants, within, type Ceiling, type Config, type Grants, type HostCommand, type HostOperation, type NetworkMode } from './policy.ts';
 import type { Records } from './records.ts';
 
 export const HOST_TOOL = 'hiraishi_host';
@@ -16,6 +16,8 @@ export interface HostScope {
   protectedNames: string[];
   writable: string[];
   denyRead: string[];
+  /** Destinations the user refused in this session; a child bounces a first request for them. */
+  deniedHosts: string[];
 }
 export interface HostExec { (bin: string, args: string[], options: { timeout: number; cwd: string; env?: string[]; signal?: AbortSignal }): Promise<{ output: string; failed: boolean; aborted?: boolean }> }
 export interface HostOptions {
@@ -327,6 +329,7 @@ export function installHostBridge(pi: ExtensionAPI, options: HostOptions) {
       noHostCommands: true,
       ...(delegable.length ? { hostCommands: delegable } : {}),
       parent: { protectedNames: [...new Set(scope.protectedNames)] },
+      ...(scope.deniedHosts.length ? { deniedHosts: scope.deniedHosts.slice(0, HOST_LIST_LIMIT) } : {}),
     });
   };
 
@@ -428,7 +431,13 @@ export function installHostBridge(pi: ExtensionAPI, options: HostOptions) {
       try { directory = statSync(cwd).isDirectory(); } catch { directory = false; }
       if (!directory) throw new Refused(`${cwd} is no longer an existing directory; ask again with the current path.`);
     }
-    if (used.has('{grants}')) values.set('{grants}', [childGrants(requested, scope, request, childCeiling, workspace)]);
+    if (used.has('{grants}')) {
+      values.set('{grants}', [childGrants(requested, scope, request, childCeiling, workspace)]);
+      // The list is capped where it is built, so the child's parser never sees more than it accepts; the destinations
+      // beyond the cap stay refused in this session and are only missing from what the child was told.
+      const dropped = scope.deniedHosts.length - Math.min(scope.deniedHosts.length, HOST_LIST_LIMIT);
+      if (dropped > 0) records?.grant('network-denied-hosts', commandName, { carried: HOST_LIST_LIMIT, dropped });
+    }
     if (cwd !== undefined) values.set('{cwd}', [cwd]);
     const argv = template.flatMap(entry => {
       const name = entry.match(/^\{([a-z]+)\}$/)?.[1];

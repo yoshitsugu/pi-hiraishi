@@ -28,7 +28,7 @@ interface Harness {
   run(input: Record<string, unknown>, signal?: AbortSignal): Promise<{ details: { status: string }; content: { text: string }[] }>;
 }
 
-function harness(configured: HostCommand[], roots: string[], options: { baseline?: Config; denyRead?: string[]; ceiling?: { networkMode: 'off' | 'http-get' | 'http-all'; readOnly: string[]; readWrite: string[] }; sessionMode?: 'off' | 'http-get' | 'http-all'; protectedNames?: string[]; ctx?: ExtensionToolContext; real?: boolean; records?: Records } = {}): Harness {
+function harness(configured: HostCommand[], roots: string[], options: { baseline?: Config; denyRead?: string[]; ceiling?: { networkMode: 'off' | 'http-get' | 'http-all'; readOnly: string[]; readWrite: string[] }; sessionMode?: 'off' | 'http-get' | 'http-all'; protectedNames?: string[]; ctx?: ExtensionToolContext; real?: boolean; records?: Records; deniedHosts?: string[] } = {}): Harness {
   const tools = new Map<string, any>();
   const calls: { bin: string; args: string[]; timeout: number; env?: string[] }[] = [];
   let failed = false;
@@ -50,11 +50,12 @@ function harness(configured: HostCommand[], roots: string[], options: { baseline
   const baseline = options.baseline ?? validateConfig({});
   const ceiling = options.ceiling ?? { networkMode: 'http-get' as const, readOnly: [] as string[], readWrite: [] as string[] };
   let sessionMode = options.sessionMode ?? ceiling.networkMode;
+  const deniedHosts = options.deniedHosts ?? [];
   const installed = installHostBridge(pi, {
     hiraishiPath: '/opt/hiraishi/hiraishi.ts',
     commands: () => configured,
     baseline: () => baseline,
-    scope: () => ({ ceiling, sessionMode, protectedNames: options.protectedNames ?? ['.git', '.pi'], writable: roots, denyRead: options.denyRead ?? [] }),
+    scope: () => ({ ceiling, sessionMode, protectedNames: options.protectedNames ?? ['.git', '.pi'], writable: roots, denyRead: options.denyRead ?? [], deniedHosts }),
     ...(options.records ? { records: options.records } : {}),
     ...(options.real ? {} : { exec }),
   });
@@ -429,14 +430,14 @@ const approvalInput = (overrides: Partial<ApprovalInput> = {}): ApprovalInput =>
   command: 'hc', operation: 'run', cwd: '/work/outside', timeout: 120,
   scope: {
     ceiling: { networkMode: 'http-get', readOnly: ['/work/docs'], readWrite: ['/work/cache'] },
-    sessionMode: 'http-get', protectedNames: ['.git', '.pi'], writable: ['/work/ws', '/work/cache'], denyRead: ['/work/.env'],
+    sessionMode: 'http-get', protectedNames: ['.git', '.pi'], writable: ['/work/ws', '/work/cache'], denyRead: ['/work/.env'], deniedHosts: [],
   },
   home: '/home/u', sessionCommands: ['hc'],
   ...overrides,
 });
 const quietScope: ApprovalInput['scope'] = {
   ceiling: { networkMode: 'off', readOnly: ['/work/docs'], readWrite: ['/work/cache'] },
-  sessionMode: 'off', protectedNames: ['.git', '.pi'], writable: ['/work/ws', '/work/cache'], denyRead: ['/work/.env'],
+  sessionMode: 'off', protectedNames: ['.git', '.pi'], writable: ['/work/ws', '/work/cache'], denyRead: ['/work/.env'], deniedHosts: [],
 };
 const dangerLine = (lines: string[]) => lines.find(line => line.startsWith('! 危険度: '))!;
 const noGrantsCommand: HostCommand[] = [{ name: 'nc', path: '/usr/bin/nc', operations: [{ name: 'run', argv: ['run', '{cwd}', '{task}'] }] }];
@@ -708,6 +709,44 @@ test('{hiraishi} and {grants} are one argv element each, whatever the template a
     assert.deepEqual(args.slice(0, 4), ['-c', 'exec pi -e "$1" --hiraishi-grants "$2" -p "$3"', 'sh', '/opt/hiraishi/hiraishi.ts']);
     assert.deepEqual(JSON.parse(args[4]!).parent, { protectedNames: ['.git', '.pi'] });
     assert.equal(args[5], 'Fix the test');
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+// The destinations this session's user refused go to the child so it can bounce a first request for them; the child's
+// own configuration cannot set them, because the key exists only in the grants JSON.
+test('the destinations the user refused travel in {grants}', async () => {
+  const { root, roots, baseline } = setup();
+  try {
+    const h = harness(commands, roots, { baseline, deniedHosts: ['refused.invalid'] });
+    assert.equal((await h.run({ command: 'hc', operation: 'run', name: 'fix', cwd: `${root}/workspace`, task: 'Fix the test' })).details.status, 'complete');
+    assert.deepEqual(JSON.parse(h.calls[0]!.args[10]!).deniedHosts, ['refused.invalid']);
+    // With nothing refused the key is absent, so the child sees exactly the shape it saw before.
+    const plain = harness(commands, roots, { baseline });
+    assert.equal((await plain.run({ command: 'hc', operation: 'run', name: 'fix', cwd: `${root}/workspace`, task: 'Fix the test' })).details.status, 'complete');
+    assert.equal(JSON.parse(plain.calls[0]!.args[10]!).deniedHosts, undefined);
+    assert.throws(() => validateConfig({ deniedHosts: ['refused.invalid'] }), /unknown setting/);
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+// The list is capped where the grants are built, so what the child receives is what its parser accepts; the rest stay
+// refused in this session, and the truncation is recorded once.
+test('at most 64 refused destinations travel in {grants}', async () => {
+  const { root, roots, baseline } = setup();
+  try {
+    const hosts = Array.from({ length: 65 }, (_, index) => `h${index}.invalid`);
+    const entries: any[] = [];
+    const records = new Records();
+    records.attach((_type, data) => entries.push(data));
+    const h = harness(commands, roots, { baseline, deniedHosts: hosts, records });
+    const outcome = await h.run({ command: 'hc', operation: 'run', name: 'fix', cwd: `${root}/workspace`, task: 'Fix the test' });
+    assert.equal(outcome.details.status, 'complete', JSON.stringify(outcome.content));
+    assert.deepEqual(JSON.parse(h.calls[0]!.args[10]!).deniedHosts, hosts.slice(0, 64));
+    const truncated = entries.find(entry => entry.kind === 'grant' && entry.grant === 'network-denied-hosts');
+    assert(truncated, JSON.stringify(entries));
+    assert.deepEqual(truncated.detail, { carried: 64, dropped: 1 });
+    // The parser accepts exactly the cap; one more would refuse the child at startup.
+    assert.throws(() => parseGrants(JSON.stringify({ deniedHosts: hosts })), /deniedHosts/);
+    records.detach();
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
 

@@ -2,7 +2,7 @@ import { spawn, type ChildProcess } from 'node:child_process';
 import { SandboxManager } from '@anthropic-ai/sandbox-runtime';
 import type { SandboxRuntimeConfig } from '@anthropic-ai/sandbox-runtime';
 import { countRefusals, networkVerdict, runtimePolicy, networkDenialGuidance } from './policy.ts';
-import type { DenialCount, GrantMessage, NetworkDenial, NetworkUse, Request, Response, RunnerInit } from './protocol.ts';
+import type { DenialCount, DenyMessage, GrantMessage, NetworkDenial, NetworkUse, Request, Response, RunnerInit } from './protocol.ts';
 
 const quote = (value: string) => "'" + value.replaceAll("'", "'\\''") + "'";
 const FILE_WORKER = String.raw`
@@ -62,6 +62,9 @@ const activeGrants = (now: number) => {
 // Which grants the command that is running used. Usage travels with that command's result, so it carries the command it
 // belongs to; connections are counted, requests only move the last-used time.
 const usedGrants = new Map<number, Set<string>>();
+// Destinations the user refused in this session. They are refused like the deny list, in every mode and with any
+// grant, and there is no expiry: the runner lives no longer than the session.
+const userDenied = new Set<string>();
 const recordGrantUse = (host: string, stage: 'connect' | 'request') => {
   const now = Date.now();
   const row = grants.get(host);
@@ -143,7 +146,7 @@ async function shutdown() {
   if (process.connected) process.disconnect();
 }
 process.on('disconnect', () => { void shutdown().then(() => process.exit(0), error => { process.stderr.write(String(error)); process.exit(1); }); });
-process.on('message', (message: RunnerInit | Request | GrantMessage) => {
+process.on('message', (message: RunnerInit | Request | GrantMessage | DenyMessage) => {
   if (!init) {
     init = message as RunnerInit;
     void (async () => {
@@ -151,11 +154,11 @@ process.on('message', (message: RunnerInit | Request | GrantMessage) => {
       const dependencies = SandboxManager.checkDependencies();
       const missing = dependencies.errors.filter(e => !(init!.config.socatPath && e === 'socat not installed'));
       if (missing.length || dependencies.warnings.length) throw new Error([...missing, ...dependencies.warnings].join('; '));
-      policy = runtimePolicy(init!, { grants: () => activeGrants(Date.now()), onGrantUse: (host, stage) => recordGrantUse(host, stage) });
+      policy = runtimePolicy(init!, { grants: () => activeGrants(Date.now()), deniedHosts: () => [...userDenied], onGrantUse: (host, stage) => recordGrantUse(host, stage) });
       policy.network.filterRequest = countRefusals(policy.network.filterRequest!, request => denied({ kind: 'network', target: requestHost(request.url) }));
       await SandboxManager.initialize(policy, async ({ host, port }) => {
         const now = Date.now();
-        const verdict = networkVerdict({ mode: init!.mode, stage: 'connect', host, port, allow: init!.config.networkAllow, deny: init!.config.networkDeny, grants: activeGrants(now), now, delegated: init!.delegated });
+        const verdict = networkVerdict({ mode: init!.mode, stage: 'connect', host, port, allow: init!.config.networkAllow, deny: init!.config.networkDeny, deniedHosts: [...userDenied], inherited: init!.config.deniedHosts, grants: activeGrants(now), now, delegated: init!.delegated });
         if (verdict.allow) { if (verdict.by === 'grant') recordGrantUse(verdict.host, 'connect'); return true; }
         denied({ kind: 'network-host', target: host.slice(0, 200) });
         return { allow: false, reason: verdict.reason };
@@ -166,6 +169,11 @@ process.on('message', (message: RunnerInit | Request | GrantMessage) => {
       if (closing) return;
       send({ type: 'ready' });
     })().catch(error => { send({ type: 'fatal', error: String(error.message) }); void shutdown().finally(() => process.exit(1)); });
+    return;
+  }
+  if ((message as DenyMessage).type === 'deny') {
+    const host = (message as DenyMessage).host;
+    if (typeof host === 'string' && host.length) userDenied.add(host);
     return;
   }
   if ((message as GrantMessage).type === 'grant') {

@@ -50,6 +50,9 @@ export class SandboxSession {
   // Granted destinations and their expiry. The runner holds the copy that admits; this one is what the auditor sees,
   // what a new runner receives again, and what the session screen will read. It never decides admission.
   private grants = new Map<string, NetworkGrant>();
+  // Destinations the user refused in this session. The runner refuses them like the deny list; this copy is what
+  // reaches a child through {grants} and what the request tool checks before asking anyone.
+  private denied = new Set<string>();
   private processes = new Map<number, number>();
   private directory?: string;
   private generation = 0;
@@ -150,8 +153,21 @@ export class SandboxSession {
     for (const [host, grant] of this.grants) if (grant.expiresAt <= now) this.grants.delete(host);
     return [...this.grants.values()];
   }
-  private sendGrants(child: ChildProcess) {
+  /**
+   * Remember a destination the user refused and have the live runner refuse it in every mode, like the deny list. There
+   * is no expiry: it goes with the session. A failed send is dropped; the next launch delivers the list.
+   */
+  denyNetwork(host: string): void {
+    if (normalizeHost(host) !== host) throw new Error('Invalid denied destination');
+    if (this.denied.has(host)) return;
+    this.denied.add(host);
+    if (this.state === 'ready' && this.runner?.connected) this.runner.send({ type: 'deny', host }, () => {});
+  }
+  /** The destinations the user refused in this session. */
+  deniedHosts(): string[] { return [...this.denied]; }
+  private sendNetworkState(child: ChildProcess) {
     for (const grant of this.activeGrants()) child.send({ type: 'grant', grant }, () => {});
+    for (const host of this.denied) child.send({ type: 'deny', host }, () => {});
   }
   private async failedTransition(error: unknown): Promise<never> {
     // Cleanup can run the event loop, and a runner that is still shutting down may report its own failure in the
@@ -225,7 +241,7 @@ export class SandboxSession {
         if (message.type === 'fatal') { const error = new Error(message.error); this.fatal(error); finish(error); return; }
         // Before the session is published as ready: a request can only be sent after this, so the runner's table and
         // this grant list agree at every point a request exists.
-        if (message.type === 'ready') { this.sendGrants(child); finish(); return; }
+        if (message.type === 'ready') { this.sendNetworkState(child); finish(); return; }
         // A refusal is reported whenever it happens; results of a replaced runner are not.
         if (message.type !== 'denial' && generation !== this.generation) return;
         routeRunnerMessage(message, { pending: this.pending, processes: this.processes, ...(this.onDenial ? { onDenial: this.onDenial } : {}) });
