@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from 'node:fs';
-import hiraishi, { executed, noteRefusal } from './hiraishi.ts';
+import hiraishi, { commandSteps, executed, noteRefusal, restoreMode } from './hiraishi.ts';
 import { Records } from './records.ts';
 import type { ExtensionAPI } from '@earendil-works/pi-coding-agent';
 
@@ -43,6 +43,7 @@ test('a file tool result takes the refusals that belonged to no command, and a f
 test('extension replaces all basic tools and exposes network changes only as a human command', () => {
   const h=harness();
   assert.deepEqual([...h.tools.keys()],['read','write','edit','bash','hiraishi_subagent','hiraishi_host','hiraishi_request']);
+  assert(h.commands.has('hiraishi'));
   assert(h.commands.has('hiraishi-network'));
   const guidance=h.tools.get('bash').promptGuidelines.join(' ');
   assert.match(guidance,/network\.allow/);
@@ -359,4 +360,70 @@ test('a refusal no command could claim reaches the judgment record and the recor
   assert.equal(entries[0]!.kind, 'denial');
   assert.deepEqual(entries[0]!.items, [{ denied: 'network', target: 'blocked.invalid', reason: 'not-listed', count: 1 }]);
   assert.deepEqual(kept, [[{ kind: 'network', target: 'blocked.invalid', code: 'not-listed', count: 1 }]]);
+});
+test('on restores the mode the last off left, and never goes above the session ceiling', () => {
+  // The mode in force before the off is restored, including a ceiling that holds it.
+  assert.equal(restoreMode('off', 'http-get', 'http-all'), 'http-get');
+  assert.equal(restoreMode('off', 'http-get', 'http-get'), 'http-get');
+  // Nothing was remembered (the session started off): the default, inside the ceiling.
+  assert.equal(restoreMode('off', undefined, 'http-all'), 'allowlist');
+  assert.equal(restoreMode('off', undefined, 'allowlist'), 'allowlist');
+  // A session whose ceiling is off has nothing to restore: the command refrains instead of failing.
+  assert.equal(restoreMode('off', undefined, 'off'), undefined);
+  assert.equal(restoreMode('off', 'http-get', 'off'), undefined);
+  // An open mode is never lowered by a memory of an earlier off.
+  assert.equal(restoreMode('http-all', undefined, 'http-all'), 'http-all');
+  assert.equal(restoreMode('allowlist', 'http-get', 'http-all'), 'allowlist');
+  assert.equal(restoreMode('http-get', undefined, 'http-all'), 'http-get');
+});
+
+test('off stops the sandboxes the session started even when the mode is already off', () => {
+  // The user's stop must reach a child that was started while the session was off with an approved mode of its own.
+  assert.deepEqual(commandSteps('off', 'off', 'off'), { changing: false, stopChildren: true });
+  // Leaving another mode for off both stops them and changes the mode.
+  assert.deepEqual(commandSteps('off', 'off', 'http-get'), { changing: true, stopChildren: true });
+  assert.deepEqual(commandSteps('on', 'http-get', 'off'), { changing: true, stopChildren: true });
+  // A command that changes nothing stops nothing, and choosing a mode is not off.
+  assert.deepEqual(commandSteps(undefined, 'allowlist', 'allowlist'), { changing: false, stopChildren: false });
+  assert.deepEqual(commandSteps('on', 'allowlist', 'allowlist'), { changing: false, stopChildren: false });
+  assert.deepEqual(commandSteps(undefined, 'http-all', 'allowlist'), { changing: true, stopChildren: true });
+});
+
+test('the human network command opens the screen, and refuses an argument it does not know', async () => {
+  const h = harness();
+  const handler = h.commands.get('hiraishi').handler;
+  // Without a session there is nothing to show: the screen's own error speaks, not a usage line.
+  await handler('', h.ctx);
+  assert.equal(h.notices.at(-1), 'Hiraishi: Hiraishi session has not started');
+  // The older name is the same command: the same arguments give the same answer.
+  const alias = h.commands.get('hiraishi-network').handler;
+  await alias('', h.ctx);
+  assert.equal(h.notices.at(-1), 'Hiraishi: Hiraishi session has not started');
+  // A typo changes nothing and is not a mode choice.
+  const before = h.entries.length;
+  await handler('http-two', h.ctx);
+  const usage = h.notices.at(-1);
+  assert.equal(usage, 'Choose off, on, allowlist, http-get, or http-all.');
+  await alias('http-two', h.ctx);
+  assert.equal(h.notices.at(-1), usage);
+  assert.equal(h.entries.length, before);
+});
+
+test('a command that never reached the session is recorded without a mode, not as a mode name', async () => {
+  const root = mkdtempSync('/tmp/hiraishi-command-record-'); const old = process.env.HIRAISHI_CONFIG;
+  process.env.HIRAISHI_CONFIG = `${root}/config`;
+  // A session log inside a read grant ends the session before it starts: nothing is reachable afterwards, but the record
+  // sink is already attached, so the command's own entry is observable.
+  writeFileSync(process.env.HIRAISHI_CONFIG, JSON.stringify({ readOnly: [root] }));
+  try {
+    const h = harness({}, { file: `${root}/session.jsonl` });
+    await h.handlers.get('session_start')({}, h.ctx);
+    assert(h.notices.some(text => /inside a read or write grant/.test(text)), h.notices.join('\n'));
+    const before = h.entries.length;
+    await h.commands.get('hiraishi').handler('on', h.ctx);
+    const modes = h.entries.slice(before).map(entry => entry.data).filter(data => data.kind === 'grant' && data.grant === 'network-mode');
+    // A mode is not in force and the command was not 'on' a known mode, so the record says so and counts the failure.
+    assert.deepEqual(modes.map(data => [data.target, data.detail?.command, data.detail?.stopped, data.detail?.failed]), [['unknown', 'on', 0, true]]);
+    await h.handlers.get('session_shutdown')?.();
+  } finally { if (old === undefined) delete process.env.HIRAISHI_CONFIG; else process.env.HIRAISHI_CONFIG = old; rmSync(root, { recursive: true, force: true }); }
 });

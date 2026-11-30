@@ -664,13 +664,13 @@ async function extensionFixture(config: Record<string, unknown>, flags: Record<s
   const { wrapToolDefinition } = await import('./node_modules/@earendil-works/pi-coding-agent/dist/core/tools/tool-definition-wrapper.js');
   const { NestedToolCallRunner } = await import('./node_modules/@earendil-works/pi-coding-agent/dist/core/nested-tool-calls.js');
   const { runToolCall } = await import('@earendil-works/pi-agent-core');
-  const handlers = new Map<string, any>();const definitions = new Map<string, any>();const entries: any[] = [];
+  const handlers = new Map<string, any>();const definitions = new Map<string, any>();const entries: any[] = [];const commands = new Map<string, any>();const notices: string[] = [];
   const source = new URL('./hiraishi.ts', import.meta.url).pathname;
   const pi = {
     on: (name: string, handler: unknown) => handlers.set(name, handler),
     registerTool: (tool: any) => definitions.set(tool.name, { ...tool, sourceInfo: { source: 'extension', path: source } }),
     getAllTools: () => [...definitions.values()],
-    registerCommand() {}, registerFlag() {}, getFlag: (name: string) => flags[name],
+    registerCommand: (name: string, command: unknown) => commands.set(name, command), registerFlag() {}, getFlag: (name: string) => flags[name],
     appendEntry: (type: string, data: unknown) => entries.push({ type, data }),
   };
   const responses: any[] = [];
@@ -680,7 +680,7 @@ async function extensionFixture(config: Record<string, unknown>, flags: Record<s
   const assistant = (content: unknown[]) => ({ role: 'assistant', content, api: 'fixture', provider: 'fixture', model: 'fixture', stopReason: 'toolUse', timestamp: Date.now() }) as any;
   const ctx: any = {
     cwd: `${root}/project`,
-    ui: { setStatus() {}, notify() {}, ...(options.hasUI ? { select: async (title: string, choices: string[]) => { selects.push({ title, choices }); return options.selectAnswer ?? '拒否'; } } : {}) },
+    ui: { setStatus() {}, notify: (text: string) => notices.push(text), ...(options.hasUI ? { select: async (title: string, choices: string[]) => { selects.push({ title, choices }); return options.selectAnswer ?? '拒否'; } } : {}) },
     ...(options.hasUI ? { hasUI: true } : {}),
     sessionManager: { getSessionFile: () => `${root}/logs/session.jsonl`, getSessionDir: () => `${root}/logs` },
     model,
@@ -703,7 +703,7 @@ async function extensionFixture(config: Record<string, unknown>, flags: Record<s
     }),
   });
   await handlers.get('session_start')({}, ctx);
-  return { root, handlers, entries, ctx, responses, auditorAnswers, selects, assistant, nested, cleanup: async () => {
+  return { root, configPath, handlers, entries, commands, notices, ctx, responses, auditorAnswers, selects, assistant, nested, cleanup: async () => {
     await handlers.get('session_shutdown')?.();
     if (previous === undefined) delete process.env.HIRAISHI_CONFIG; else process.env.HIRAISHI_CONFIG = previous;
     rmSync(root, { recursive: true, force: true });
@@ -801,6 +801,102 @@ integration('returning to the allowlist restores a grant across a runner rebuild
     refusedBecause(await grantFetch(f.session, 'granted.invalid'), 'off refuses it');
     await f.session.changeMode('allowlist');
     admitted(await grantFetch(f.session, 'granted.invalid'), 'the new runner received the grant again');
+  } finally { await f.cleanup(); }
+});
+
+// The human command is the one place a session is stopped and restored: `/hiraishi` shows this session only, off stops
+// the allow list and the grants in force, and on restores the mode the last off left rather than a fixed default.
+integration('/hiraishi shows the session, off stops everything, and on restores the mode the last off left', async () => {
+  const f = await extensionFixture({});
+  try {
+    // The screen, and the older name, which runs the same command: the mode, the auditor's quota and no grant yet.
+    await f.commands.get('hiraishi').handler('', f.ctx);
+    assert.equal(f.notices.at(-1), 'hiraishi: 通信 allowlist / 監査役の許可 0/20\n付与なし');
+    await f.commands.get('hiraishi-network').handler('', f.ctx);
+    assert.equal(f.notices.at(-1), 'hiraishi: 通信 allowlist / 監査役の許可 0/20\n付与なし');
+    // A grant the auditor admits is what the screen lists, with its effect, destination and remaining time.
+    const granted = await f.nested.execute('call-screen-grant', 'hiraishi_request', { effect: 'get screen.invalid', reason: 'read the docs' });
+    assert.equal((granted.result.details as any).status, 'granted', JSON.stringify(granted.result));
+    await f.commands.get('hiraishi-network').handler('', f.ctx);
+    assert.match(f.notices.at(-1)!, /^hiraishi: 通信 allowlist \/ 監査役の許可 1\/20\n付与:\n- get https:\/\/screen\.invalid\/（残り \d+分）$/);
+    // off from http-get. The screen the no-argument command opens says that nothing passes, which mode on returns to,
+    // and still lists the grant in force; nothing gets out while off.
+    await f.commands.get('hiraishi').handler('http-get', f.ctx);
+    await f.commands.get('hiraishi').handler('off', f.ctx);
+    await f.commands.get('hiraishi').handler('', f.ctx);
+    assert.match(f.notices.at(-1)!, /^hiraishi: 通信 off \/ 監査役の許可 1\/20\noff: 何も通さない（一覧も期限内の付与も止まる）\n戻す: \/hiraishi on（http-get に戻る）\n付与:\n- get https:\/\/screen\.invalid\/（残り \d+分）$/);
+    refusedBecause(await nestedFetch(f.nested, 'call-off', 'screen.invalid'), 'off stops a grant that is still in force');
+    // Choosing off again does not overwrite what the first off remembered, and the older name turns it back on.
+    await f.commands.get('hiraishi').handler('off', f.ctx);
+    await f.commands.get('hiraishi-network').handler('on', f.ctx);
+    admitted(await nestedFetch(f.nested, 'call-on', 'anywhere.invalid'), 'on restored http-get, which admits any public host');
+    // Back to the allow list, then off and on again: the grant in force admits again, a destination outside the list not.
+    await f.commands.get('hiraishi').handler('allowlist', f.ctx);
+    await f.commands.get('hiraishi').handler('off', f.ctx);
+    await f.commands.get('hiraishi').handler('on', f.ctx);
+    admitted(await nestedFetch(f.nested, 'call-kept', 'screen.invalid'), 'the grant is still in force after on');
+    refusedBecause(await nestedFetch(f.nested, 'call-miss', 'miss.invalid'), 'on restored the allow list, which does not admit a new host');
+    // One record per command and none for the screen: what the command aimed at, which one it was, what it stopped.
+    const modes = f.entries.map(entry => entry.data).filter(data => data.kind === 'grant' && data.grant === 'network-mode');
+    assert.deepEqual(modes.map(data => [data.target, data.detail?.command ?? null, data.detail?.stopped]), [
+      ['http-get', null, 0], ['off', 'off', 0], ['off', 'off', 0], ['http-get', 'on', 0],
+      ['allowlist', null, 0], ['off', 'off', 0], ['allowlist', 'on', 0],
+    ]);
+  } finally { await f.cleanup(); }
+});
+
+integration('on says the session ceiling leaves nothing to restore, instead of a switch that would be refused', async () => {
+  const f = await extensionFixture({ maxNetworkMode: 'off' });
+  try {
+    await f.commands.get('hiraishi').handler('', f.ctx);
+    assert.equal(f.notices.at(-1), 'hiraishi: 通信 off / 監査役の許可 0/20\noff: 何も通さない（一覧も期限内の付与も止まる）\n戻す先なし（上限 off）\n付与なし');
+    await f.commands.get('hiraishi').handler('on', f.ctx);
+    assert(f.notices.some(text => /^Hiraishi: this session's ceiling is off, so there is no mode to restore$/m.test(text)), f.notices.join('\n'));
+    const modes = f.entries.map(entry => entry.data).filter(data => data.kind === 'grant' && data.grant === 'network-mode');
+    assert.deepEqual(modes.map(data => [data.target, data.detail?.command, data.detail?.failed]), [['off', 'on', true]]);
+  } finally { await f.cleanup(); }
+});
+
+// A child started while the session is off used the user's approval to run with a mode of its own. The user's stop is
+// off, so it must reach that child even though the session's mode does not change, and the record must count it.
+integration('off stops a child that is running while the session is already off', async () => {
+  const f = await extensionFixture({ networkMode: 'off' }, {}, { hasUI: true, selectAnswer: 'Allow requested permissions' });
+  try {
+    let release!: () => void;
+    f.responses.push(new Promise(resolve => { release = () => resolve(f.assistant([{ type: 'text', text: 'done' }])); }));
+    const call = f.nested.execute('call-child', 'hiraishi_subagent', {
+      task: 'work', permissions: { networkMode: 'http-get', reason: 'the user authorized this child' },
+    });
+    const started = async () => {
+      for (let attempt = 0; attempt < 300; attempt++) {
+        if (f.entries.some(entry => entry.data.kind === 'grant' && entry.data.grant === 'subagent')) return true;
+        await new Promise(resolve => setTimeout(resolve, 50));
+      }
+      return false;
+    };
+    assert.equal(await started(), true, `the child never started: ${f.notices.join('\n')}`);
+    assert.equal(f.selects.length, 1, 'the child above the off ceiling was put to the user');
+    // The mode is already off: off still stops the child, and the record says how many it stopped.
+    await f.commands.get('hiraishi').handler('off', f.ctx);
+    const modes = f.entries.map(entry => entry.data).filter(data => data.kind === 'grant' && data.grant === 'network-mode');
+    assert.deepEqual(modes.map(data => [data.target, data.detail?.command, data.detail?.stopped, data.detail?.failed ?? false]), [['off', 'off', 1, false]]);
+    release();
+    await call.catch(() => {});
+  } finally { await f.cleanup(); }
+});
+
+// The memory of the last off belongs to one session. A session that starts from a configuration that begins off has
+// nothing to restore, so on falls back to the allow list rather than to the mode the previous session was in.
+integration('a new session does not inherit the mode the last off left', async () => {
+  const f = await extensionFixture({ networkMode: 'http-get' });
+  try {
+    await f.commands.get('hiraishi').handler('off', f.ctx);
+    await f.handlers.get('session_before_switch')({}, f.ctx);
+    writeFileSync(f.configPath, JSON.stringify({ ...(socatPath ? { socatPath } : {}), networkMode: 'off' }));
+    await f.handlers.get('session_start')({}, f.ctx);
+    await f.commands.get('hiraishi').handler('on', f.ctx);
+    // http-get would admit this destination; the allow list the fallback restored does not.
+    refusedBecause(await nestedFetch(f.nested, 'call-new-session', 'new.invalid'), 'on fell back to the allow list of the new session');
   } finally { await f.cleanup(); }
 });
 

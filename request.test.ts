@@ -1102,3 +1102,43 @@ test('a quota marker on a destination already inside the quota says so, instead 
     assert.equal(h.requests.length, 20);
   } finally { h.close(); }
 });
+
+test('the screen shows the mode, the quota and every grant in force, counting extensions on a get row only', async () => {
+  const h = harness({ mode: 'allowlist' });
+  try {
+    assert.equal(h.installed.screen(h.session), 'hiraishi: 通信 allowlist / 監査役の許可 0/20\n付与なし');
+    h.outputs.push(reply('allow', ['public registry']));
+    assert.equal(((await h.run({ effect: 'get first.invalid', reason: 'read the docs' })).details as any).status, 'granted');
+    h.outputs.push(reply('allow', ['the same destination is still in use']));
+    assert.equal(((await h.run({ effect: 'get first.invalid', reason: 'still reading', extendMinutes: 5 })).details as any).status, 'granted');
+    // A send to the same destination is a second row, and a send grant is never extended: its row carries no count.
+    h.answers.push('許可');
+    assert.equal(((await h.run({ effect: 'send first.invalid', reason: 'post the report' })).details as any).status, 'granted');
+    // A grant the user decided is a row the screen shows but the auditor's quota does not count.
+    h.session.grantNetwork('second.invalid', Date.now() + 120_000, 'get', 'user');
+    const screen = h.installed.screen(h.session);
+    assert.match(screen, /^hiraishi: 通信 allowlist \/ 監査役の許可 1\/20$/m);
+    assert.match(screen, /^- get https:\/\/first\.invalid\/（残り \d+分、延長 1回）$/m);
+    assert.match(screen, /^- get https:\/\/second\.invalid\/（残り \d+分）$/m);
+    assert.match(screen, /^- send https:\/\/first\.invalid\/（残り \d+分）$/m);
+    // A row the user made for the same destination cannot be extended, so the old count does not stay on it.
+    h.session.grantNetwork('first.invalid', Date.now() + 120_000, 'get', 'user');
+    assert.match(h.installed.screen(h.session), /^- get https:\/\/first\.invalid\/（残り \d+分）$/m);
+    // off says what it stops and how to return, and a grant in force is still listed: it works again after on.
+    h.session.mode = 'off';
+    const off = h.installed.screen(h.session, 'http-get');
+    assert.match(off, /^hiraishi: 通信 off \/ 監査役の許可 1\/20$/m);
+    assert.match(off, /^off: 何も通さない（一覧も期限内の付与も止まる）$/m);
+    assert.match(off, /^戻す: \/hiraishi on（http-get に戻る）$/m);
+    assert.match(off, /^- send https:\/\/first\.invalid\//m);
+    // A ceiling of off leaves nothing to restore, and the screen says that instead of naming a mode on refuses.
+    assert.match(h.installed.screen(h.session, undefined), /^戻す先なし（上限 http-all）$/m);
+  } finally { h.close(); }
+});
+
+test('the screen names the auditor as absent when it is disabled', () => {
+  const h = harness({ auditor: false });
+  try {
+    assert.equal(h.installed.screen(h.session), 'hiraishi: 通信 allowlist / 監査役なし\n付与なし');
+  } finally { h.close(); }
+});

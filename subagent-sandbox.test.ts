@@ -125,9 +125,13 @@ test('failed startup is cleaned up and failed teardown remains observable', asyn
   const runtime = await sandboxes.open(h.parent, h.ctx, defaults, new AbortController().signal);
   child.stop = async () => { throw new Error('cleanup failed'); };
   await assert.rejects(runtime.close(), /cleanup failed/);
-  await assert.rejects(sandboxes.stop(), /cleanup failed/);
+  // A failed close is reported, not thrown: the caller decides whether it may block what it does next, and the count of
+  // the sandboxes that did stop is still what it was.
+  const failed = await sandboxes.stop();
+  assert.equal(failed.stopped, 0);
+  assert.match(String(failed.failure?.message), /cleanup failed/);
   child.stop = async () => {};
-  await sandboxes.stop();
+  assert.deepEqual(await sandboxes.stop(), { stopped: 1 });
 });
 
 test('a subagent child keeps the session protected names and adds only its own network mode', async () => {

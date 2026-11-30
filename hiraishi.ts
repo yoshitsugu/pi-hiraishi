@@ -5,7 +5,7 @@ import {
   createReadToolDefinition, createWriteToolDefinition, createEditToolDefinition, createBashToolDefinition, getAgentDir,
   type ExtensionAPI, type ExtensionContext, type ToolDefinition,
 } from '@earendil-works/pi-coding-agent';
-import { canonicalPath, ceilingOf, ceilingViolations, isNetworkMode, loadConfig, mergeGrants, NETWORK_DENIAL_GUIDANCE, ObsoleteSettingError, parseGrants, restrictGrants, startedByCaller, within, type Config, type NetworkMode } from './policy.ts';
+import { canonicalPath, ceilingOf, ceilingViolations, isNetworkMode, loadConfig, mergeGrants, NETWORK_DENIAL_GUIDANCE, networkRank, ObsoleteSettingError, parseGrants, restrictGrants, startedByCaller, within, type Config, type NetworkMode } from './policy.ts';
 import { SandboxSession } from './session.ts';
 import { attachRefusalNotes, createOperations } from './tools.ts';
 import { installSubagent } from './subagent.ts';
@@ -43,11 +43,33 @@ export function noteRefusal(records: Records, request: Pick<ReturnType<typeof in
   request.noteDenials(session, [{ ...denial, count: 1 }]);
 }
 
+/**
+ * The mode `on` restores. It only lifts an off: in an open mode it keeps the mode it finds, so a memory of an earlier off
+ * never lowers a mode the user chose after it. The remembered mode was in force when it was recorded, so only the
+ * `allowlist` fallback can sit above the ceiling; a session whose ceiling is off has nothing to restore, and says so
+ * instead of a switch that would be refused.
+ */
+export const restoreMode = (current: NetworkMode, remembered: NetworkMode | undefined, ceiling: NetworkMode): NetworkMode | undefined => {
+  if (current !== 'off') return current;
+  const target = remembered ?? 'allowlist';
+  return networkRank(target) <= networkRank(ceiling) ? target : undefined;
+};
+
+/**
+ * What a mode command does to the session. `off` stops the sandboxes the session started even when the mode is already
+ * off: a child started while off, with the user's approval, is still running, and off is the user's stop. Every other
+ * mode change stops them as well, because they keep the mode they started with.
+ */
+export const commandSteps = (command: 'off' | 'on' | undefined, target: NetworkMode, previous: NetworkMode) =>
+  ({ changing: target !== previous, stopChildren: target !== previous || command === 'off' });
+
 export default function hiraishi(pi: ExtensionAPI) {
   const configPath = resolve(process.env.HIRAISHI_CONFIG ?? join(getAgentDir(), 'hiraishi', 'config.json'));
   let session: SandboxSession | undefined;
   let error = 'Hiraishi session has not started';
   let lifecycle = {};
+  // The mode the last off left behind. `on` restores it, and the screen names it, so both read it through commandMode.
+  let modeBeforeOff: NetworkMode | undefined;
   let retirement = Promise.resolve();
   let hostCommands: Config['hostCommands'] = [];
   let hostBaseline: Config | undefined;
@@ -202,6 +224,7 @@ export default function hiraishi(pi: ExtensionAPI) {
   } } }));
   const stop = () => {
     lifecycle = {};
+    modeBeforeOff = undefined;
     const active = session;
     // The last mode of the session is what tells "ended while off" apart from "ended while open", and whatever was
     // counted but not yet written goes with it.
@@ -214,7 +237,9 @@ export default function hiraishi(pi: ExtensionAPI) {
     hostBaseline = undefined;
     bridge.reset();
     const ending = active?.stop();
-    retirement = Promise.all([retirement, ending, children.stop()]).then(() => {});
+    // A child that could not be closed still has to be visible to later starts, the same way a failed teardown is.
+    const closing = children.stop().then(result => { if (result.failure) throw result.failure; });
+    retirement = Promise.all([retirement, ending, closing]).then(() => {});
     // Keep failed cleanup observable to subsequent starts even when pi catches hook errors.
     void retirement.catch(() => {});
     return retirement;
@@ -226,6 +251,8 @@ export default function hiraishi(pi: ExtensionAPI) {
   const start = async (ctx: ExtensionContext) => {
     installFooter(pi, ctx);
     refused = false;
+    // A session never inherits the memory of an earlier one, even if it starts without a stop of its own.
+    modeBeforeOff = undefined;
     const token = lifecycle;
     try {
       await retirement;
@@ -291,24 +318,60 @@ export default function hiraishi(pi: ExtensionAPI) {
   };
   pi.on('session_start', (_event, ctx) => start(ctx));
   pi.on('session_tree', (_event, ctx) => start(ctx));
-  pi.registerCommand('hiraishi-network', {
-    description: 'Show or change this session network mode: off, allowlist, http-get, http-all. Changing stops running tools. Human command only.',
-    handler: async (args, ctx) => {
-      const mode = args.trim();
-      if (!mode) { ctx.ui.notify(`Hiraishi: ${session?.status ?? 'unavailable'} · ${session?.mode ?? 'off'}. Usage: /hiraishi-network off|allowlist|http-get|http-all`, 'info'); return; }
-      if (!isNetworkMode(mode)) { ctx.ui.notify('Choose off, allowlist, http-get, or http-all.', 'error'); return; }
-      // The mode the user asked for is recorded even when it is already in force: choosing off again is still a choice,
-      // and the sessions that were stopped with it have to be countable.
-      records.grant('network-mode', mode);
-      const token = lifecycle;
+  // `/hiraishi` and its older name `/hiraishi-network` are one command: the same screen, the same mode names, and the
+  // off/on pair. A mode name goes through changeMode, which owns the ceiling; `on` restores the mode the last off left.
+  const networkCommand = async (args: string, ctx: ExtensionContext) => {
+    const arg = args.trim();
+    const token = lifecycle;
+    if (!arg) {
       try {
         const active = current(ctx);
-        if (mode === active.mode) { display(ctx); return; }
-        ctx.ui.notify('Changing network mode stops running tools and downloads. Completed external effects cannot be undone.', 'warning');
-        await children.stop();
-        await active.changeMode(mode as NetworkMode);
-      } catch (e) { if (token === lifecycle) ctx.ui.notify(`Hiraishi: ${(e as Error).message}`, 'error'); }
-      if (token === lifecycle) display(ctx);
-    },
+        ctx.ui.notify(request.screen(active, restoreMode(active.mode, modeBeforeOff, active.ceilingMode)), 'info');
+      } catch (e) { ctx.ui.notify(`Hiraishi: ${(e as Error).message}`, 'error'); }
+      return;
+    }
+    const command = arg === 'off' || arg === 'on' ? arg : undefined;
+    if (!command && !isNetworkMode(arg)) { ctx.ui.notify('Choose off, on, allowlist, http-get, or http-all.', 'error'); return; }
+    let previous: NetworkMode | undefined;
+    let target: NetworkMode | undefined;
+    let stopped = 0;
+    const failures: string[] = [];
+    try {
+      const active = current(ctx);
+      previous = active.mode;
+      // The one place the mode a command switches to is decided, so the screen's line and the switch cannot disagree.
+      target = command === 'on' ? restoreMode(previous, modeBeforeOff, active.ceilingMode) : arg as NetworkMode;
+      if (target === undefined) throw new Error(`this session's ceiling is ${active.ceilingMode}, so there is no mode to restore`);
+      const steps = commandSteps(command, target, previous);
+      if (steps.changing) ctx.ui.notify('Changing network mode stops running tools and downloads. Completed external effects cannot be undone.', 'warning');
+      // A child that fails to close is reported, but it must not leave the session open: the switch goes ahead.
+      if (steps.stopChildren) {
+        const closing = await children.stop();
+        stopped = closing.stopped;
+        if (closing.failure) failures.push(`stopping a child sandbox failed: ${closing.failure.message}`);
+      }
+      if (steps.changing) {
+        await active.changeMode(target);
+        modeBeforeOff = target === 'off' ? previous : undefined;
+      }
+    } catch (e) { failures.push((e as Error).message); }
+    // One record per command and none for the screen. It is written only while this is still the session that issued it:
+    // a switch during the awaits must not put the choice in the next session's log. The target is the mode in force
+    // after the command when it was reached, so a command that never reached the session is not recorded as a mode.
+    if (token === lifecycle) {
+      records.grant('network-mode', target ?? previous ?? (isNetworkMode(arg) ? arg : 'unknown'), {
+        ...(command ? { command } : {}), stopped, ...(failures.length ? { failed: true } : {}),
+      });
+      if (failures.length) ctx.ui.notify(`Hiraishi: ${failures.join('; ')}`, 'error');
+      display(ctx);
+    }
+  };
+  pi.registerCommand('hiraishi', {
+    description: 'Show this session network mode, its grants and the auditor quota, and stop or restore all network access: /hiraishi off and /hiraishi on. Mode names are accepted too. Human command only.',
+    handler: networkCommand,
+  });
+  pi.registerCommand('hiraishi-network', {
+    description: 'Alias of /hiraishi: the same screen, the same mode names (off, allowlist, http-get, http-all) and off/on. Human command only.',
+    handler: networkCommand,
   });
 }

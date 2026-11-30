@@ -1,6 +1,6 @@
 import { basename } from 'node:path';
 import type { ExtensionAPI, ExtensionToolContext, ToolInfo } from '@earendil-works/pi-coding-agent';
-import { AUDITOR_HOST_LIMIT, networkDenialActions, networkVerdict, normalizeHost, QUOTA_STEP_LIMIT, type AuditorThinking, type NetworkDenialCode, type NetworkVerdict } from './policy.ts';
+import { AUDITOR_HOST_LIMIT, networkDenialActions, networkVerdict, normalizeHost, QUOTA_STEP_LIMIT, type AuditorThinking, type NetworkDenialCode, type NetworkMode, type NetworkVerdict } from './policy.ts';
 import { recordText, type Records } from './records.ts';
 import type { SandboxSession } from './session.ts';
 import type { DenialCount, NetworkUse } from './protocol.ts';
@@ -299,6 +299,34 @@ const askAuditor = async (ctx: ExtensionToolContext, model: NonNullable<Extensio
     }
   }
   return { failure, attempts: 2 };
+};
+
+/**
+ * The screen `/hiraishi` opens: this session's mode, how many destinations the auditor may still admit, and every grant
+ * in force with its remaining time. It is built here because the quota and the extension counts live in this module,
+ * and it reads this session only. A grant that has run out is not listed (the record keeps it), and only a get grant can
+ * be extended, so only its row carries the count.
+ */
+const screenFor = (session: SandboxSession, state: RequestState, restore: NetworkMode | undefined): string => {
+  const now = Date.now();
+  const quota = session.config.auditor === false ? '監査役なし' : `監査役の許可 ${state.quota.hosts.size}/${state.quota.limit}`;
+  const lines = [`hiraishi: 通信 ${session.mode} / ${quota}`];
+  if (session.mode === 'off') {
+    lines.push('off: 何も通さない（一覧も期限内の付与も止まる）',
+      restore ? `戻す: /hiraishi on（${restore} に戻る）` : `戻す先なし（上限 ${session.ceilingMode}）`);
+  }
+  const grants = session.activeGrants(now).sort((a, b) => a.host.localeCompare(b.host) || a.effect.localeCompare(b.effect));
+  if (!grants.length) lines.push('付与なし');
+  else {
+    lines.push('付与:');
+    for (const grant of grants) {
+      // Only a get grant the auditor decided can be extended, so only its row carries the count the marker raises: a send
+      // grant, and a row the user made for the same destination, are asked for again after they expire.
+      const extensions = grant.effect === 'get' && session.grantFor(grant.host, 'get')?.by === 'auditor' ? state.extensions.get(grant.host) ?? 0 : 0;
+      lines.push(`- ${grant.effect} https://${grant.host}/（残り ${Math.ceil((grant.expiresAt - now) / 60_000)}分${extensions ? `、延長 ${extensions}回` : ''}）`);
+    }
+  }
+  return lines.join('\n');
 };
 
 export function installRequest(pi: ExtensionAPI, options: { session: (ctx: ExtensionToolContext) => SandboxSession; records?: Records; deadlineMs?: number }) {
@@ -649,5 +677,5 @@ export function installRequest(pi: ExtensionAPI, options: { session: (ctx: Exten
       }
     },
   });
-  return { owns, noteUses, noteDenials };
+  return { owns, noteUses, noteDenials, screen: (session: SandboxSession, restore?: NetworkMode) => screenFor(session, stateFor(session), restore) };
 }

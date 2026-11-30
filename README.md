@@ -68,7 +68,12 @@ Apply changes with a new session or `/reload`.
 
 ## Network
 
-The default mode is `allowlist`: only the hosts in `network.allow` are reachable, over HTTPS (port 443) and only with GET and HEAD. A person switches modes with `/hiraishi-network <mode>`; without an argument it shows the current mode.
+The default mode is `allowlist`: only the hosts in `network.allow` are reachable, over HTTPS (port 443) and only with GET and HEAD. The human command is `/hiraishi`:
+
+- `/hiraishi` shows this session only: the mode, how many destinations the auditor has admitted and the limit (`監査役の許可 3/20`), and every grant in force with its effect, destination, remaining time and how often it was extended.
+- `/hiraishi off` stops everything: the allow list and the grants in force are refused, and the tools and subagent sandboxes that are running are stopped — even when the mode is already `off`. A host command that is already running, and a worker it started, are not stopped: off reaches this session's runner and the subagent sandboxes it started. The screen then says that nothing passes and which mode `/hiraishi on` returns to.
+- `/hiraishi on` restores the mode that was in force just before the off; with nothing remembered (the session started with `off`) it returns to `allowlist`, and with a session ceiling (`maxNetworkMode`) of `off` there is nothing to restore and it says so. It restores the mode only: a subagent stopped by `off` stays stopped, so start it again.
+- `/hiraishi <mode>` still switches directly, and `/hiraishi-network` is the older name of the same command: the same screen, the same arguments, the same `off` and `on`.
 
 | Mode | Allowed traffic |
 | --- | --- |
@@ -289,7 +294,7 @@ Fields of the JSON:
 - "Start with the baseline" drops only what the request adds. Restrictions still apply: added `denyRead`, `noHostCommands`, `hostCommands` and `replace` narrowing, and a lowered ceiling.
 - Without an interactive UI, a refused or malformed request ends the process and prints the reason to stderr. Other startup failures leave the session running with tools unavailable.
 
-Grant paths are canonicalized when loaded and merged. Moving a symlink over an approved path makes the next sandbox start fail. The resolved permissions become the ceiling for `/hiraishi-network`, subagents and host commands.
+Grant paths are canonicalized when loaded and merged. Moving a symlink over an approved path makes the next sandbox start fail. The resolved permissions become the ceiling for `/hiraishi` (alias `/hiraishi-network`), subagents and host commands.
 
 ## Development
 

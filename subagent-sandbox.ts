@@ -68,12 +68,21 @@ export class SubagentSandboxes {
     }
   }
 
-  async stop() {
-    const results = await Promise.allSettled([...this.children].map(async child => {
+  /**
+   * Stop every sandbox this session started: how many were closed and, when one could not be, why. It reports instead of
+   * throwing because the caller decides whether a failure may block what it does next.
+   */
+  async stop(): Promise<{ stopped: number; failure?: Error }> {
+    const children = [...this.children];
+    const results = await Promise.allSettled(children.map(async child => {
       await child.stop();
       this.children.delete(child);
     }));
-    const failure = results.find(result => result.status === 'rejected');
-    if (failure?.status === 'rejected') throw failure.reason;
+    const failed = results.filter(result => result.status === 'rejected');
+    const reason = failed[0]?.status === 'rejected' ? failed[0].reason : undefined;
+    return {
+      stopped: children.length - failed.length,
+      ...(reason !== undefined ? { failure: reason instanceof Error ? reason : new Error(String(reason)) } : {}),
+    };
   }
 }
