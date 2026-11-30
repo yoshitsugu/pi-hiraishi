@@ -424,30 +424,36 @@ function validateHostList(value: unknown, name: string, limit = HOST_LIST_LIMIT)
     return host;
   }))];
 }
-export const NETWORK_DENIAL_GUIDANCE = 'When sandbox network access is denied, choose one: go on without the destination; add the host to network.allow in the configuration; ask hiraishi_request for the host; or raise the session network mode (/hiraishi-network allowlist for the listed hosts, http-get for any public host with GET and HEAD, http-all for any host and method). The user changes the mode and the configuration; never change permissions yourself, and do not repeat the same request unchanged. Forms no mode opens stay refused whatever the mode: IP literals, localhost and single-label names, network.deny, a GET or HEAD with a body, CONNECT tunnels and upgrades. Do not ask for a mode change for those.';
+export const NETWORK_DENIAL_GUIDANCE = 'When sandbox network access is denied, choose one: go on without the destination; add the host to network.allow in the configuration; ask hiraishi_request for the host (get for reads, which the auditor decides, or send for any method, which the user decides); or raise the session network mode (/hiraishi-network allowlist for the listed hosts, http-get for any public host with GET and HEAD, http-all for any host and method). The user changes the mode and the configuration; never change permissions yourself, and do not repeat the same request unchanged. Forms no mode opens stay refused whatever the mode: IP literals, localhost and single-label names, network.deny, a GET or HEAD with a body, CONNECT tunnels and upgrades. Do not ask for a mode change for those.';
 
-export const SUBAGENT_NETWORK_DENIAL_GUIDANCE = 'Network access was denied in a session that was started by a caller. If this session has hiraishi_request, ask it for the destination there instead of repeating the command; the auditor decides. Otherwise return the blocked operation and the permission it needs to the caller. The mode and the configuration are the caller user\'s decisions. Forms no mode opens (IP literals, localhost and single-label names, network.deny, a body on GET or HEAD, CONNECT tunnels, upgrades) stay refused; do not request a mode change for them.';
+// A child started by a caller may or may not carry hiraishi_request: an in-process child has no request tool, a host
+// command child runs this extension and does. Both sentences are built from the two fragments below, so the guidance
+// without a refusal and the closing of a refusal report cannot disagree about which route a child has.
+const childHasRequest = 'If this session has hiraishi_request, ask it for the destination there: your auditor decides a get, and your user decides a send';
+const childNoRequest = 'return the blocked operation and the permission it needs to the caller';
+export const SUBAGENT_NETWORK_DENIAL_GUIDANCE = `Network access was denied in a session that was started by a caller. ${childHasRequest} instead of repeating the command. Otherwise ${childNoRequest}. The mode and the configuration are the caller user's decisions. Forms no mode opens (IP literals, localhost and single-label names, network.deny, a body on GET or HEAD, CONNECT tunnels, upgrades) stay refused; do not request a mode change for them.`;
 export const networkDenialGuidance = (delegated = false) => delegated ? SUBAGENT_NETWORK_DENIAL_GUIDANCE : NETWORK_DENIAL_GUIDANCE;
 
 export type NetworkStage = 'connect' | 'request';
 /** The refusals a child starts with: the parent's own and the ones this session's user made, without duplicates. */
 export const inheritedRefusals = (configured: readonly string[], refused: readonly string[]): string[] => [...new Set([...configured, ...refused])];
-/** A destination a decision admitted for a while. Memory only; the runner and the session each hold one list. */
-export type NetworkGrant = { host: string; expiresAt: number };
+/** A destination a decision admitted for a while: `send` admits every method, `get` only GET and HEAD. Memory only. */
+export type NetworkGrant = { host: string; expiresAt: number; effect: 'get' | 'send' };
 /** Why a destination was refused. The request tool asks the auditor only for `not-listed`. */
-export type NetworkDenialCode = 'mode-off' | 'destination' | 'user-denied' | 'deny-list' | 'inherited' | 'expired' | 'port' | 'tunnel' | 'upgrade' | 'body' | 'method' | 'not-listed' | 'no-target';
+export type NetworkDenialCode = 'mode-off' | 'destination' | 'user-denied' | 'user-denied-send' | 'deny-list' | 'inherited' | 'expired' | 'port' | 'tunnel' | 'upgrade' | 'body' | 'method' | 'not-listed' | 'no-target';
 /** One refusal as the result text needs it. This is the one definition of the shape; protocol.ts builds on it. */
 export type NetworkRefusal = { code: NetworkDenialCode; target: string; count?: number };
 /** What a refused destination means and what still opens it, per classification. One line per code, one place to edit. */
 export const networkDenialActions: Record<NetworkDenialCode, string> = {
   'not-listed': 'not in the allow list. The host can be added to network.allow in the configuration, asked for with hiraishi_request where that tool is available, or admitted by raising the mode to http-get (GET and HEAD) or http-all (any method); the user raises the mode.',
-  expired: 'the grant for it has expired. Ask hiraishi_request for the same get again where that tool is available.',
+  expired: 'the grant for it has expired. Ask hiraishi_request for the same effect again (get, or send for the methods that change the remote) where that tool is available.',
   'deny-list': 'on network.deny. No mode and no grant opens it.',
   'user-denied': 'refused by the user in this session. Do not ask for it again in this session.',
+  'user-denied-send': 'refused for sending by the user in this session; GET and HEAD to it are still admitted. Do not ask to send to it again, and do not repeat the method that was refused.',
   inherited: "refused by the user in the session that started this one. Ask hiraishi_request for it with a reason where that tool is available: the first request is bounced, and this session's user decides the reasoned one.",
   'mode-off': 'external network is off. Nothing passes until the user turns the mode on.',
   port: 'the allow list admits HTTPS on port 443 only. http-get and http-all admit any port; the user raises the mode.',
-  method: 'this method is not admitted here (GET and HEAD only, on the allow list and http-get). http-all admits any method; the user raises the mode.',
+  method: 'this method is not admitted here (GET and HEAD only, on the allow list and http-get). Ask hiraishi_request for a send grant for this host, which the user decides, where that tool is available; or have the user raise the mode to http-all.',
   destination: 'not a public DNS hostname (IP literals, localhost and single-label names are never admitted). No mode opens it.',
   body: 'a GET or HEAD with a body is never admitted. No mode opens it.',
   tunnel: 'a CONNECT tunnel is never admitted. No mode opens it.',
@@ -457,7 +463,7 @@ export const networkDenialActions: Record<NetworkDenialCode, string> = {
 const REFUSAL_LINE_LIMIT = 8;
 const refusalHeader = '[Hiraishi: network access was refused while this tool was running.]';
 const refusalClosing = 'Do not repeat the same request unchanged: change what is asked for, or go on without it.';
-const refusalChildClosing = ' Return the blocked operation and the permission it needs to the caller.';
+const refusalChildClosing = ` ${childHasRequest}; otherwise ${childNoRequest}.`;
 /**
  * The refusal text for one tool call: every destination with its reason and the one route that still reaches it, then the
  * refusals that belonged to no single running command. Both lists carry the same shape, so the runner's error path and
@@ -491,6 +497,8 @@ export interface NetworkQuery {
   deny: readonly string[];
   /** Destinations the user refused in this session: refused like the deny list, in every mode. */
   deniedHosts?: readonly string[];
+  /** Destinations the user refused to send to: only the methods other than GET and HEAD are closed. */
+  deniedSend?: readonly string[];
   /** Destinations the parent's user refused: refused unless a grant for it is in force. */
   inherited?: readonly string[];
   /** Every grant row, expired ones included: admission is `expiresAt > now`, and the row is what says "expired". */
@@ -499,7 +507,8 @@ export interface NetworkQuery {
   delegated?: boolean;
 }
 export type NetworkVerdict =
-  | { allow: true; by: 'mode' | 'grant'; host: string }
+  | { allow: true; by: 'mode'; host: string }
+  | { allow: true; by: 'grant'; host: string; effect: NetworkGrant['effect'] }
   | { allow: false; code: NetworkDenialCode; reason: string };
 const denyVerdict = (code: NetworkDenialCode, cause: string, delegated?: boolean): NetworkVerdict => ({ allow: false, code, reason: `${cause} ${networkDenialGuidance(delegated)}` });
 
@@ -518,13 +527,32 @@ const modeDecision = (query: NetworkQuery, host: string): ModeDecision => {
   if (!get) return { allow: false, code: 'method', cause: `${label}: ${query.method ?? 'this method'} is not allowed; only GET and HEAD are admitted.` };
   return query.allow.includes(host) ? { allow: true } : { allow: false, code: 'not-listed', cause: `${label}: ${host} is not in the allow list.` };
 };
-/** A grant admits what only a grant can admit: HTTPS on 443, and for a request, GET or HEAD without a body. */
-const grantMatches = (query: NetworkQuery, host: string, now: number): boolean => {
-  if (!(query.grants ?? []).some(grant => grant.host === host && grant.expiresAt > now)) return false;
+/** The key of one grant row: a destination and an effect hold their own expiry. The session and the runner agree on it. */
+export const grantKey = (host: string, effect: NetworkGrant['effect']): string => `${host}\t${effect}`;
+/** Whether one grant would admit this request, whatever its expiry says: the effect and the shapes a grant covers. */
+const grantAdmits = (query: NetworkQuery, grant: NetworkGrant): boolean => {
   if (query.port !== 443) return false;
   if (query.stage === 'connect') return true;
-  return query.tls === true && (query.method === 'GET' || query.method === 'HEAD') && query.hasBody !== true && query.upgraded !== true;
+  if (query.tls !== true || query.upgraded === true) return false;
+  // A send grant admits every method, so it admits a read-only request too. A get grant admits GET and HEAD only; a
+  // body on those is refused before this function.
+  const readOnly = (query.method === 'GET' || query.method === 'HEAD') && query.hasBody !== true;
+  return readOnly || grant.effect === 'send';
 };
+/** The grant in force that admits this request, if one does. Rows of both effects are read; the effect is reported back. */
+const grantFor = (query: NetworkQuery, host: string, now: number): NetworkGrant | undefined =>
+  (query.grants ?? []).find(grant => grant.host === host && grant.expiresAt > now && grantAdmits(query, grant));
+/** A row for this destination that has run out, but would have admitted the request: that is what "expired" means. */
+const expiredFor = (query: NetworkQuery, host: string, now: number): boolean =>
+  (query.grants ?? []).some(grant => grant.host === host && grant.expiresAt <= now && grantAdmits(query, grant));
+/** Add or replace one row, keeping nothing from a malformed message. Returns the stored row, or undefined. */
+export function storeGrant(rows: Map<string, NetworkGrant>, grant: unknown): NetworkGrant | undefined {
+  const source = grant as Partial<NetworkGrant> | undefined;
+  if (!source || typeof source.host !== 'string' || !Number.isFinite(source.expiresAt) || (source.effect !== 'get' && source.effect !== 'send')) return undefined;
+  const row: NetworkGrant = { host: source.host, expiresAt: source.expiresAt!, effect: source.effect };
+  rows.set(grantKey(row.host, row.effect), row);
+  return row;
+}
 
 /**
  * The one place a destination is admitted. Both SRT hooks call it: the connection hook (a CONNECT target, where the
@@ -540,28 +568,35 @@ export function networkVerdict(query: NetworkQuery): NetworkVerdict {
   if (!host) return denyVerdict('destination', `${label}: a public DNS hostname is required; literal IPs, localhost and single-label names are not permitted.`, query.delegated);
   if ((query.deniedHosts ?? []).includes(host)) return denyVerdict('user-denied', `${label}: ${host} was refused by the user in this session.`, query.delegated);
   if (query.deny.includes(host)) return denyVerdict('deny-list', `${label}: ${host} is on the deny list.`, query.delegated);
+  const readOnlyRequest = query.stage === 'request' && (query.method === 'GET' || query.method === 'HEAD') && query.hasBody !== true;
   if (query.stage === 'request') {
     if (query.method === 'CONNECT') return denyVerdict('tunnel', `${label}: a CONNECT tunnel is not allowed.`, query.delegated);
     if (query.upgraded) return denyVerdict('upgrade', `${label}: an upgrade request is not allowed.`, query.delegated);
     if (query.hasBody && (query.method === 'GET' || query.method === 'HEAD'))
       return denyVerdict('body', `${label}: a GET or HEAD request with a body is not allowed.`, query.delegated);
   }
+  // A refusal to send closes only what it names: at the connection stage the method is not known yet, and the same
+  // connection may carry a read, so only a request whose method is not a read is stopped here.
+  if (query.stage === 'request' && !readOnlyRequest && (query.deniedSend ?? []).includes(host))
+    return denyVerdict('user-denied-send', `${label}: sending to ${host} was refused by the user in this session.`, query.delegated);
   const now = query.now ?? Date.now();
   // A destination the parent's user refused is closed here unless this session holds a grant for it: a grant is what
   // this session's user can decide, and a mode or an allow list must not open it on its own.
-  if ((query.inherited ?? []).includes(host))
-    return grantMatches(query, host, now)
-      ? { allow: true, by: 'grant', host }
+  if ((query.inherited ?? []).includes(host)) {
+    const inherited = grantFor(query, host, now);
+    return inherited
+      ? { allow: true, by: 'grant', host, effect: inherited.effect }
       : denyVerdict('inherited', `${label}: ${host} was refused by the user in the session that started this one; a grant for it is required.`, query.delegated);
+  }
   const mode = modeDecision(query, host);
   if (mode.allow) return { allow: true, by: 'mode', host };
-  if (grantMatches(query, host, now)) return { allow: true, by: 'grant', host };
+  const granted = grantFor(query, host, now);
+  if (granted) return { allow: true, by: 'grant', host, effect: granted.effect };
   // A grant was made for this destination and has run out: the refusal says so, because asking again is what reaches
   // it. The rows are kept after their expiry for exactly this distinction; they admit nothing without `expiresAt > now`.
-  // The route is only worth naming when a grant is what would have admitted the request — not for a port or a method
-  // no grant opens.
-  if (mode.code === 'not-listed' && (query.grants ?? []).some(grant => grant.host === host))
-    return denyVerdict('expired', `${label}: the grant for ${host} has expired.`, query.delegated);
+  // The route is only worth naming when a grant is what would have admitted the request — a port no grant covers and a
+  // body on GET or HEAD are refused above or below this check.
+  if (expiredFor(query, host, now)) return denyVerdict('expired', `${label}: the grant for ${host} has expired.`, query.delegated);
   return denyVerdict(mode.code, mode.cause, query.delegated);
 }
 /** The runner reads its grant list and reports the uses of one request through these; the policy builds the query. */
@@ -569,6 +604,8 @@ export interface NetworkHooks {
   grants?: () => readonly NetworkGrant[];
   /** Read on every request: the destinations the user refused during the session. */
   deniedHosts?: () => readonly string[];
+  /** Read on every request: the destinations the user refused to send to. */
+  deniedSendHosts?: () => readonly string[];
   onGrantUse?: (host: string, stage: NetworkStage) => void;
   /** Every refusal the request hook makes, classified: the runner records the classification and reports it to the tool. */
   onRefusal?: (code: NetworkDenialCode, target: string) => void;
@@ -758,7 +795,8 @@ export function runtimePolicy(input: PolicyInput, hooks?: NetworkHooks): Sandbox
         const verdict = networkVerdict({
           mode, stage: 'request', host: info?.target?.host, port: info?.target?.port, method: request.method,
           hasBody: body === true, upgraded: request.headers.has('upgrade'), tls: info?.scheme === 'https',
-          allow: config.networkAllow, deny: config.networkDeny, grants: hooks?.grants?.() ?? [], deniedHosts: hooks?.deniedHosts?.() ?? [], inherited: config.deniedHosts, now: Date.now(), delegated: input.delegated,
+          allow: config.networkAllow, deny: config.networkDeny, grants: hooks?.grants?.() ?? [], deniedHosts: hooks?.deniedHosts?.() ?? [],
+          deniedSend: hooks?.deniedSendHosts?.() ?? [], inherited: config.deniedHosts, now: Date.now(), delegated: input.delegated,
         });
         if (verdict.allow) {
           if (verdict.by === 'grant') hooks?.onGrantUse?.(verdict.host, 'request');

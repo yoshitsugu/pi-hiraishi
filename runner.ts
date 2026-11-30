@@ -1,7 +1,7 @@
 import { spawn, type ChildProcess } from 'node:child_process';
 import { SandboxManager } from '@anthropic-ai/sandbox-runtime';
 import type { SandboxRuntimeConfig } from '@anthropic-ai/sandbox-runtime';
-import { networkVerdict, runtimePolicy } from './policy.ts';
+import { networkVerdict, runtimePolicy, storeGrant, type NetworkGrant } from './policy.ts';
 import type { DenialCount, DenyMessage, GrantMessage, NetworkDenial, NetworkUse, Request, Response, RunnerInit } from './protocol.ts';
 
 const quote = (value: string) => "'" + value.replaceAll("'", "'\\''") + "'";
@@ -52,18 +52,25 @@ const denied = (denial: NetworkDenial) => {
 // The grants the session handed over, expired rows included: a row that is past its expiry admits nothing, and its
 // presence is what lets a refusal say "expired" instead of "not listed". There is no timer, because a grant must stop
 // admitting new connections and new requests, not cut a transfer that is under way.
-const grants = new Map<string, { expiresAt: number; connections: number; lastUsedAt: number }>();
-const grantList = () => [...grants].map(([host, grant]) => ({ host, expiresAt: grant.expiresAt }));
+const grants = new Map<string, NetworkGrant>();
+// Usage is counted per destination, not per grant: at the connection stage the method is not known yet, so a host with a
+// get and a send grant has one count for both, and the request stage is what tells them apart.
+const usage = new Map<string, { connections: number; lastUsedAt: number }>();
+const grantList = () => [...grants.values()];
 // Which grants the command that is running used. Usage travels with that command's result, so it carries the command it
 // belongs to; connections are counted, requests only move the last-used time.
 const usedGrants = new Map<number, Set<string>>();
 // Destinations the user refused in this session. They are refused like the deny list, in every mode and with any
-// grant, and there is no expiry: the runner lives no longer than the session.
+// grant, and there is no expiry: the runner lives no longer than the session. The second set is the refusal to send,
+// which closes only the methods other than GET and HEAD.
 const userDenied = new Set<string>();
+const userDeniedSend = new Set<string>();
 const recordGrantUse = (host: string, stage: 'connect' | 'request') => {
   const now = Date.now();
-  const row = grants.get(host);
-  if (row) { if (stage === 'connect') row.connections += 1; row.lastUsedAt = now; }
+  const row = usage.get(host) ?? { connections: 0, lastUsedAt: 0 };
+  if (stage === 'connect') row.connections += 1;
+  row.lastUsedAt = now;
+  usage.set(host, row);
   if (running.size === 1) {
     const id = [...running.keys()][0]!;
     const used = usedGrants.get(id) ?? new Set<string>();
@@ -71,7 +78,7 @@ const recordGrantUse = (host: string, stage: 'connect' | 'request') => {
   }
 };
 const usesOf = (id: number): NetworkUse[] => [...(usedGrants.get(id) ?? [])].flatMap(host => {
-  const row = grants.get(host);
+  const row = usage.get(host);
   return row ? [{ host, connections: row.connections, lastUsedAt: row.lastUsedAt }] : [];
 });
 const work = new Set<Promise<void>>();
@@ -150,12 +157,13 @@ process.on('message', (message: RunnerInit | Request | GrantMessage | DenyMessag
       const missing = dependencies.errors.filter(e => !(init!.config.socatPath && e === 'socat not installed'));
       if (missing.length || dependencies.warnings.length) throw new Error([...missing, ...dependencies.warnings].join('; '));
       policy = runtimePolicy(init!, {
-        grants: grantList, deniedHosts: () => [...userDenied], onGrantUse: (host, stage) => recordGrantUse(host, stage),
+        grants: grantList, deniedHosts: () => [...userDenied], deniedSendHosts: () => [...userDeniedSend],
+        onGrantUse: (host, stage) => recordGrantUse(host, stage),
         onRefusal: (code, target) => denied({ kind: 'network', target, code }),
       });
       await SandboxManager.initialize(policy, async ({ host, port }) => {
         const now = Date.now();
-        const verdict = networkVerdict({ mode: init!.mode, stage: 'connect', host, port, allow: init!.config.networkAllow, deny: init!.config.networkDeny, deniedHosts: [...userDenied], inherited: init!.config.deniedHosts, grants: grantList(), now, delegated: init!.delegated });
+        const verdict = networkVerdict({ mode: init!.mode, stage: 'connect', host, port, allow: init!.config.networkAllow, deny: init!.config.networkDeny, deniedHosts: [...userDenied], deniedSend: [...userDeniedSend], inherited: init!.config.deniedHosts, grants: grantList(), now, delegated: init!.delegated });
         if (verdict.allow) { if (verdict.by === 'grant') recordGrantUse(verdict.host, 'connect'); return true; }
         denied({ kind: 'network-host', target: host.slice(0, 200), code: verdict.code });
         return { allow: false, reason: verdict.reason };
@@ -169,17 +177,16 @@ process.on('message', (message: RunnerInit | Request | GrantMessage | DenyMessag
     return;
   }
   if ((message as DenyMessage).type === 'deny') {
-    const host = (message as DenyMessage).host;
-    if (typeof host === 'string' && host.length) userDenied.add(host);
+    const denyMessage = message as DenyMessage;
+    if (typeof denyMessage.host !== 'string' || !denyMessage.host.length) return;
+    (denyMessage.scope === 'send' ? userDeniedSend : userDenied).add(denyMessage.host);
     return;
   }
   if ((message as GrantMessage).type === 'grant') {
     const grant = (message as GrantMessage).grant;
     // A past expiry is kept as well: the row admits nothing, and it is what makes a later refusal say "expired".
-    if (typeof grant.host !== 'string' || !Number.isFinite(grant.expiresAt)) return;
-    // A grant sent again for the same host keeps what was counted; the expiry is the one the session decided.
-    const prior = grants.get(grant.host);
-    grants.set(grant.host, { expiresAt: grant.expiresAt, connections: prior?.connections ?? 0, lastUsedAt: prior?.lastUsedAt ?? 0 });
+    // A grant sent again for the same destination and effect replaces that row; another effect keeps its own expiry.
+    storeGrant(grants, grant);
     return;
   }
   const request = message as Request;

@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { chmodSync, existsSync, mkdtempSync, mkdirSync, readdirSync, readlinkSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
-import { runtimePolicy as buildRuntimePolicy, normalizeHost, networkVerdict, networkRefusalReport, networkDenialActions, NETWORK_DENIAL_GUIDANCE, SUBAGENT_NETWORK_DENIAL_GUIDANCE, INHERITED_LIST_LIMIT, validateConfig, parseJsonc, parseGrants, ceilingViolations, ceilingOf, exceedsNetworkCeiling, mergeGrants, networkRank, expand, restrictGrants, validateWorkspace, sandboxPaths, linkHomeGrants, startedByCaller, SandboxPathError, ObsoleteSettingError } from './policy.ts';
+import { runtimePolicy as buildRuntimePolicy, normalizeHost, networkVerdict, networkRefusalReport, networkDenialActions, NETWORK_DENIAL_GUIDANCE, SUBAGENT_NETWORK_DENIAL_GUIDANCE, INHERITED_LIST_LIMIT, validateConfig, parseJsonc, parseGrants, ceilingViolations, ceilingOf, exceedsNetworkCeiling, mergeGrants, networkRank, expand, restrictGrants, validateWorkspace, sandboxPaths, linkHomeGrants, startedByCaller, storeGrant, grantKey, SandboxPathError, ObsoleteSettingError } from './policy.ts';
 
 // The runner always hands runtimePolicy the sets the session built; a policy test builds them the same way, from the same
 // input, so what is asserted about the SRT policy is what a session would launch.
@@ -622,14 +622,14 @@ test('the request hook hands the proxy info to the rules and reports each refusa
 test('a destination whose grant has run out is refused as expired, and asking again is the route', () => {
   const now = 1_000_000;
   const base = { mode: 'allowlist' as const, stage: 'request' as const, host: 'old.example', port: 443, method: 'GET', tls: true, allow: [] as string[], deny: [] as string[], now };
-  assert.equal((networkVerdict({ ...base, grants: [{ host: 'old.example', expiresAt: now }] }) as any).code, 'expired');
-  assert.equal((networkVerdict({ ...base, grants: [{ host: 'old.example', expiresAt: now - 1 }] }) as any).code, 'expired');
+  assert.equal((networkVerdict({ ...base, grants: [{ host: 'old.example', expiresAt: now, effect: 'get' }] }) as any).code, 'expired');
+  assert.equal((networkVerdict({ ...base, grants: [{ host: 'old.example', expiresAt: now - 1, effect: 'get' }] }) as any).code, 'expired');
   // No grant was ever made: the list is the reason, not an expiry.
   assert.equal((networkVerdict({ ...base, grants: [], allow: [] }) as any).code, 'not-listed');
   // A denial by the parent's user stays the heavier reason, even after a grant of this session expired.
-  assert.equal((networkVerdict({ ...base, inherited: ['old.example'], grants: [{ host: 'old.example', expiresAt: now - 1 }] }) as any).code, 'inherited');
+  assert.equal((networkVerdict({ ...base, inherited: ['old.example'], grants: [{ host: 'old.example', expiresAt: now - 1, effect: 'get' }] }) as any).code, 'inherited');
   // A live grant admits, and the same destination on port 80 does not become a grant use.
-  assert.deepEqual(networkVerdict({ ...base, grants: [{ host: 'old.example', expiresAt: now + 1 }] }), { allow: true, by: 'grant', host: 'old.example' });
+  assert.deepEqual(networkVerdict({ ...base, grants: [{ host: 'old.example', expiresAt: now + 1, effect: 'get' }] }), { allow: true, by: 'grant', host: 'old.example', effect: 'get' });
 });
 
 test('the refusal text carries every destination, its reason and the one route that still reaches it', () => {
@@ -643,7 +643,7 @@ test('the refusal text carries every destination, its reason and the one route t
   assert.match(text, /\(3 refusals\)/);
   assert.match(text, /tracker\.example: on network\.deny\./);
   assert.match(text, /\[attribution unknown\] old\.example: the grant for it has expired\./);
-  assert.match(text, /same get again/);
+  assert.match(text, /same effect again/);
   assert.match(text, /Do not repeat the same request unchanged/);
   // Every classification has a line, and none of the lines tells the agent to ask the user or to change the mode for a
   // form no mode opens.
@@ -655,7 +655,8 @@ test('the refusal text carries every destination, its reason and the one route t
   for (const code of ['destination', 'body', 'tunnel', 'upgrade', 'no-target'] as const)
     assert.match(networkDenialActions[code], /No mode opens it/, code);
   assert.match(networkDenialActions.port, /http-get and http-all admit any port/);
-  assert.match(networkDenialActions.method, /http-all admits any method/);
+  assert.match(networkDenialActions.method, /raise the mode to http-all/);
+  assert.match(networkDenialActions.method, /hiraishi_request for a send grant/);
   assert.doesNotMatch(networkDenialActions.port, /No mode opens it/);
   assert.doesNotMatch(networkDenialActions.method, /No mode opens it/);
 });
@@ -671,7 +672,7 @@ test('a refusal report counts the destinations and caps the lines so the command
   assert.match(mixed, /\[attribution unknown\] shared\.example: on network\.deny\. .*\(3 refusals\)/);
   assert.doesNotMatch(mixed, /more destinations/);
   // The conditional tool and the one route that still opens a port.
-  assert.match(networkDenialActions.expired, /hiraishi_request.*where that tool is available/);
+  assert.match(networkDenialActions.expired, /hiraishi_request.*same effect again.*where that tool is available/);
   assert.match(networkDenialActions.inherited, /hiraishi_request.*with a reason.*where that tool is available/);
 });
 
@@ -683,7 +684,7 @@ test('the guidance names the narrow routes and the child is sent to its own requ
   assert.match(NETWORK_DENIAL_GUIDANCE, /never change permissions yourself/);
   assert.doesNotMatch(NETWORK_DENIAL_GUIDANCE, /ask the user/);
   assert.match(SUBAGENT_NETWORK_DENIAL_GUIDANCE, /hiraishi_request/);
-  assert.match(SUBAGENT_NETWORK_DENIAL_GUIDANCE, /auditor/);
+  assert.match(SUBAGENT_NETWORK_DENIAL_GUIDANCE, /auditor decides a get, and your user decides a send/);
   assert.doesNotMatch(SUBAGENT_NETWORK_DENIAL_GUIDANCE, /hiraishi_subagent|permissions\.networkMode/);
 });
 
@@ -720,9 +721,9 @@ test('the auditor is configured once and a caller cannot name the judge', () => 
 
 test('a grant admits only what the rules leave: HTTPS 443, GET or HEAD, within its lifetime', () => {
   const now = 1_000;
-  const grants = (expiresAt: number) => [{ host: 'listed.invalid', expiresAt }];
+  const grants = (expiresAt: number, effect: 'get' | 'send' = 'get') => [{ host: 'listed.invalid', expiresAt, effect }];
   const connect = { mode: 'allowlist' as const, stage: 'connect' as const, host: 'listed.invalid', port: 443, allow: [] as string[], deny: [] as string[], now };
-  assert.deepEqual(networkVerdict({ ...connect, grants: grants(now + 1) }), { allow: true, by: 'grant', host: 'listed.invalid' });
+  assert.deepEqual(networkVerdict({ ...connect, grants: grants(now + 1) }), { allow: true, by: 'grant', host: 'listed.invalid', effect: 'get' });
   assert.equal(networkVerdict({ ...connect, grants: grants(now) }).allow, false);
   // The allow list and the mode are read before the grant, so a destination they admit never counts as grant use.
   assert.deepEqual(networkVerdict({ ...connect, allow: ['listed.invalid'], grants: grants(now + 1) }), { allow: true, by: 'mode', host: 'listed.invalid' });
@@ -732,13 +733,47 @@ test('a grant admits only what the rules leave: HTTPS 443, GET or HEAD, within i
   assert.equal((networkVerdict({ ...connect, port: 8443, grants: grants(now + 1) }) as any).code, 'port');
   const request = { ...connect, stage: 'request' as const, method: 'GET', tls: true };
   assert.equal((networkVerdict({ ...request, mode: 'off', grants: grants(now + 1) }) as any).code, 'mode-off');
-  assert.deepEqual(networkVerdict({ ...request, grants: grants(now + 1) }), { allow: true, by: 'grant', host: 'listed.invalid' });
+  assert.deepEqual(networkVerdict({ ...request, grants: grants(now + 1) }), { allow: true, by: 'grant', host: 'listed.invalid', effect: 'get' });
   assert.equal((networkVerdict({ ...request, grants: grants(now) }) as any).code, 'expired');
+  // A row that ran out is "expired" for the requests it would have admitted: a send row for any method, any row for a
+  // read, and never for a port or a method no grant opens.
+  assert.equal((networkVerdict({ ...request, method: 'POST', grants: [{ host: 'listed.invalid', expiresAt: now, effect: 'send' }] }) as any).code, 'expired');
+  assert.equal((networkVerdict({ ...request, method: 'DELETE', grants: [{ host: 'listed.invalid', expiresAt: now - 1, effect: 'send' }] }) as any).code, 'expired');
+  assert.equal((networkVerdict({ ...request, grants: [{ host: 'listed.invalid', expiresAt: now, effect: 'send' }] }) as any).code, 'expired');
+  assert.equal((networkVerdict({ ...request, method: 'POST', grants: [{ host: 'listed.invalid', expiresAt: now, effect: 'get' }] }) as any).code, 'method');
+  assert.equal((networkVerdict({ ...request, method: 'POST', grants: [{ host: 'listed.invalid', expiresAt: now + 60_000, effect: 'get' }] }) as any).code, 'method');
+  assert.equal((networkVerdict({ ...request, port: 8443, grants: [{ host: 'listed.invalid', expiresAt: now, effect: 'send' }] }) as any).code, 'port');
   for (const query of [{ method: 'POST' }, { tls: false }, { port: 8443 }, { hasBody: true }, { hasBody: true, method: 'HEAD' }, { upgraded: true }, { method: 'CONNECT' }])
     assert.equal(networkVerdict({ ...request, ...query, grants: grants(now + 1) }).allow, false, JSON.stringify(query));
+  // A send grant admits every method, a read-only request included; a get grant admits GET and HEAD only.
+  for (const method of ['POST', 'PUT', 'PATCH', 'DELETE'])
+    assert.deepEqual(networkVerdict({ ...request, method, grants: grants(now + 1, 'send') }), { allow: true, by: 'grant', host: 'listed.invalid', effect: 'send' }, method);
+  assert.equal(networkVerdict({ ...request, method: 'POST', grants: grants(now + 1, 'get') }).allow, false);
+  assert.deepEqual(networkVerdict({ ...request, grants: grants(now + 1, 'send') }), { allow: true, by: 'grant', host: 'listed.invalid', effect: 'send' });
+  // Nothing a send grant covers opens a body on GET or HEAD, a tunnel, an upgrade, another port or another host.
+  for (const query of [{ hasBody: true }, { method: 'HEAD', hasBody: true }, { method: 'CONNECT' }, { upgraded: true }, { port: 8443 }])
+    assert.equal(networkVerdict({ ...request, ...query, grants: grants(now + 1, 'send') }).allow, false, JSON.stringify(query));
+  assert.equal(networkVerdict({ ...request, host: 'other.invalid', method: 'POST', grants: grants(now + 1, 'send') }).allow, false);
   // A mode that already admits the method does not use the grant, and does not need one.
   assert.deepEqual(networkVerdict({ ...request, mode: 'http-all', method: 'POST', grants: [] }), { allow: true, by: 'mode', host: 'listed.invalid' });
   assert.deepEqual(networkVerdict({ ...request, mode: 'http-get', grants: [] }), { allow: true, by: 'mode', host: 'listed.invalid' });
+});
+
+test('a grant row is one destination and one effect, and a malformed message changes nothing', () => {
+  const rows = new Map<string, { host: string; expiresAt: number; effect: 'get' | 'send' }>();
+  const now = 1_000;
+  assert.equal(storeGrant(rows, { host: 'a.example', expiresAt: now + 1, effect: 'get' })?.effect, 'get');
+  assert.equal(storeGrant(rows, { host: 'a.example', expiresAt: now + 60, effect: 'send' })?.effect, 'send');
+  assert.equal(rows.size, 2, 'the send grant does not replace the get grant');
+  assert.notEqual(grantKey('a.example', 'get'), grantKey('a.example', 'send'));
+  // The same destination and effect replaces that row only.
+  storeGrant(rows, { host: 'a.example', expiresAt: now + 120, effect: 'get' });
+  assert.equal(rows.size, 2);
+  assert.equal(rows.get(grantKey('a.example', 'get'))!.expiresAt, now + 120);
+  assert.equal(rows.get(grantKey('a.example', 'send'))!.expiresAt, now + 60);
+  for (const bad of [undefined, null, {}, { host: 'a.example', expiresAt: now }, { host: 'a.example', expiresAt: Number.NaN, effect: 'get' }, { host: 'a.example', expiresAt: now, effect: 'post' }, { host: 7, expiresAt: now, effect: 'get' }])
+    assert.equal(storeGrant(rows, bad as any), undefined, JSON.stringify(bad));
+  assert.equal(rows.size, 2, 'a malformed message changes nothing');
 });
 
 test('the request hook reads the grants on every request and reports only what they opened', async () => {
@@ -746,7 +781,7 @@ test('the request hook reads the grants on every request and reports only what t
   for (const d of ['project', 'session/temp', 'session/home']) mkdirSync(`${root}/${d}`, { recursive: true });
   try {
     const input = { cwd: `${root}/project`, temp: `${root}/session/temp`, home: `${root}/session/home`, srtRoot: '/usr/lib/srt', runtimeRoot: '/opt/hiraishi', configPath: `${root}/config`, config: validateConfig({}) };
-    let list: { host: string; expiresAt: number }[] = [];
+    let list: { host: string; expiresAt: number; effect: 'get' | 'send' }[] = [];
     const uses: { host: string; stage: string }[] = [];
     const onGrantUse = (host: string, stage: string) => { uses.push({ host, stage }); };
     const policy = runtimePolicy({ ...input, mode: 'allowlist' }, { grants: () => list, onGrantUse });
@@ -755,7 +790,7 @@ test('the request hook reads the grants on every request and reports only what t
       { target: { host, port: 443 }, scheme: 'https', unshownBody: async () => body } as any);
     assert.equal((await request('granted.invalid')).action, 'deny');
     assert.deepEqual(uses, []);
-    list = [{ host: 'granted.invalid', expiresAt: Date.now() + 60_000 }];
+    list = [{ host: 'granted.invalid', expiresAt: Date.now() + 60_000, effect: 'get' }];
     assert.equal((await request('granted.invalid')).action, 'allow');
     assert.deepEqual(uses, [{ host: 'granted.invalid', stage: 'request' }]);
     // Only a GET without a body is what a grant opens; a POST and a body are refused with the same grant in force.
@@ -763,7 +798,7 @@ test('the request hook reads the grants on every request and reports only what t
     assert.equal((await request('granted.invalid', 'GET', true)).action, 'deny');
     assert.equal(uses.length, 1);
     // The list is read again on the next request: an expired grant admits nothing.
-    list = [{ host: 'granted.invalid', expiresAt: Date.now() - 1 }];
+    list = [{ host: 'granted.invalid', expiresAt: Date.now() - 1, effect: 'get' }];
     assert.equal((await request('granted.invalid')).action, 'deny');
     assert.equal(uses.length, 1);
     // An inherited refusal is closed in the runner too, before the mode: a child's http-all does not open it.
@@ -776,11 +811,22 @@ test('the request hook reads the grants on every request and reports only what t
     assert.equal((await allMode.network.filterRequest!({ method: 'POST', url: 'https://refused.invalid/', headers: new Headers() } as any,
       { target: { host: 'refused.invalid', port: 443 }, scheme: 'https', unshownBody: async () => false } as any)).action, 'deny');
     // A destination the mode admits does not report a grant use even when one exists.
-    list = [{ host: 'listed.invalid', expiresAt: Date.now() + 60_000 }];
+    list = [{ host: 'listed.invalid', expiresAt: Date.now() + 60_000, effect: 'get' }];
     const listed = runtimePolicy({ ...input, mode: 'allowlist', config: validateConfig({ network: { allow: ['listed.invalid'] } }) }, { grants: () => list, onGrantUse });
     assert.equal((await listed.network.filterRequest!({ method: 'GET', url: 'https://listed.invalid/', headers: new Headers() } as any,
       { target: { host: 'listed.invalid', port: 443 }, scheme: 'https', unshownBody: async () => false } as any)).action, 'allow');
     assert.equal(uses.length, 1);
+    // The request hook reads the effect too: a send grant admits POST, and a get grant does not.
+    list = [{ host: 'granted.invalid', expiresAt: Date.now() + 60_000, effect: 'send' }];
+    assert.equal((await request('granted.invalid', 'POST')).action, 'allow');
+    list = [{ host: 'granted.invalid', expiresAt: Date.now() + 60_000, effect: 'get' }];
+    assert.equal((await request('granted.invalid', 'POST')).action, 'deny');
+    // A refusal to send reaches the hook through its own list: reads pass, the other methods do not.
+    const sending = runtimePolicy({ ...input, mode: 'http-all' }, { deniedSendHosts: () => ['send.invalid'] });
+    assert.equal((await sending.network.filterRequest!({ method: 'GET', url: 'https://send.invalid/', headers: new Headers() } as any,
+      { target: { host: 'send.invalid', port: 443 }, scheme: 'https', unshownBody: async () => false } as any)).action, 'allow');
+    assert.equal((await sending.network.filterRequest!({ method: 'POST', url: 'https://send.invalid/', headers: new Headers() } as any,
+      { target: { host: 'send.invalid', port: 443 }, scheme: 'https', unshownBody: async () => false } as any)).action, 'deny');
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
 
@@ -812,8 +858,28 @@ test('a destination the user refused is refused in every mode, before the mode a
   for (const mode of ['off', 'allowlist', 'http-get', 'http-all'] as const)
     assert.equal(networkVerdict({ ...base, mode }).allow, false, mode);
   // A grant cannot open it: the refusal is a deny list, not a narrower allow list.
-  assert.equal(networkVerdict({ ...base, grants: [{ host: 'refused.invalid', expiresAt: now + 1 }] }).allow, false);
+  assert.equal(networkVerdict({ ...base, grants: [{ host: 'refused.invalid', expiresAt: now + 1, effect: 'get' }] }).allow, false);
   assert.equal(networkVerdict({ ...base, host: 'other.invalid' }).allow, true);
+});
+
+test('a refusal to send closes the methods other than GET and HEAD, and nothing else', () => {
+  const now = 1_000;
+  const base = { mode: 'allowlist' as const, host: 'refused.invalid', port: 443, method: 'GET', tls: true, allow: ['refused.invalid'], deny: [] as string[], deniedSend: ['refused.invalid'], now };
+  assert.deepEqual(networkVerdict({ ...base, stage: 'request' }), { allow: true, by: 'mode', host: 'refused.invalid' });
+  for (const method of ['POST', 'PUT', 'DELETE']) {
+    const denied = networkVerdict({ ...base, stage: 'request', method });
+    assert.equal(denied.allow, false, method);
+    assert.equal((denied as any).code, 'user-denied-send', method);
+  }
+  // The connection stage cannot tell a read from a send, so it is not closed: the request that follows decides.
+  assert.equal(networkVerdict({ ...base, stage: 'connect', method: undefined }).allow, true);
+  // Every mode, and a send grant issued earlier, leave it refused.
+  for (const mode of ['off', 'allowlist', 'http-get', 'http-all'] as const)
+    assert.equal(networkVerdict({ ...base, mode, stage: 'request', method: 'POST' }).allow, false, mode);
+  assert.equal(networkVerdict({ ...base, stage: 'request', method: 'POST', grants: [{ host: 'refused.invalid', expiresAt: now + 1, effect: 'send' }] }).allow, false);
+  // Refusing the whole destination is the stronger refusal, and a body on GET keeps its own classification.
+  assert.equal((networkVerdict({ ...base, stage: 'request', method: 'POST', deniedHosts: ['refused.invalid'] }) as any).code, 'user-denied');
+  assert.equal((networkVerdict({ ...base, stage: 'request', method: 'GET', hasBody: true }) as any).code, 'body');
 });
 
 test('a destination the parent refused is closed unless this session holds a grant', () => {
@@ -827,9 +893,9 @@ test('a destination the parent refused is closed unless this session holds a gra
     assert.equal(networkVerdict({ ...base, mode }).allow, false, mode);
   assert.equal(networkVerdict({ ...base, allow: ['inherited.invalid'] }).allow, false);
   // A grant this session made does open it, and only for what a grant admits.
-  assert.deepEqual(networkVerdict({ ...base, grants: [{ host: 'inherited.invalid', expiresAt: now + 1 }] }), { allow: true, by: 'grant', host: 'inherited.invalid' });
-  assert.equal(networkVerdict({ ...base, method: 'POST', grants: [{ host: 'inherited.invalid', expiresAt: now + 1 }] }).allow, false);
-  assert.equal(networkVerdict({ ...base, port: 8443, grants: [{ host: 'inherited.invalid', expiresAt: now + 1 }] }).allow, false);
+  assert.deepEqual(networkVerdict({ ...base, grants: [{ host: 'inherited.invalid', expiresAt: now + 1, effect: 'get' }] }), { allow: true, by: 'grant', host: 'inherited.invalid', effect: 'get' });
+  assert.equal(networkVerdict({ ...base, method: 'POST', grants: [{ host: 'inherited.invalid', expiresAt: now + 1, effect: 'get' }] }).allow, false);
+  assert.equal(networkVerdict({ ...base, port: 8443, grants: [{ host: 'inherited.invalid', expiresAt: now + 1, effect: 'get' }] }).allow, false);
   // The deny list wins over an inherited refusal, and a session refusal is distinguished from both.
   assert.equal((networkVerdict({ ...base, deny: ['inherited.invalid'] }) as any).code, 'deny-list');
   assert.equal((networkVerdict({ ...base, deniedHosts: ['inherited.invalid'] }) as any).code, 'user-denied');

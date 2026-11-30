@@ -111,7 +111,7 @@ test('a bash result lists the destinations it was refused and the grant that end
   const output: string[] = [];
   const fake = {
     cwd: '/tmp', epoch: 1, delegated: false, assertEpoch() {},
-    activeGrants: () => [{ host: 'registry.example', expiresAt: Date.now() + 12 * 60_000 }],
+    activeGrants: () => [{ host: 'registry.example', expiresAt: Date.now() + 12 * 60_000, effect: 'get' }],
     async request() {
       return { exitCode: 0, networkDenied: true, denials: [{ kind: 'network', target: 'paste.example', count: 2, code: 'not-listed' }],
         unattributed: [{ kind: 'network', target: 'shared.example', code: 'user-denied' }] };
@@ -125,7 +125,7 @@ test('a bash result lists the destinations it was refused and the grant that end
   assert.match(text, /paste\.example.*\(2 refusals\)/);
   assert.match(text, /\[attribution unknown\] shared\.example: refused by the user in this session\./);
   assert.match(text, /Do not repeat the same request unchanged/);
-  assert.match(text, /the grant for registry\.example ends in 12 minutes/);
+  assert.match(text, /the grant for registry\.example \(get\) ends in 12 minutes/);
   assert.doesNotMatch(text, /When sandbox network access is denied/, 'the per-destination lines carry the routes, so the general guidance is not repeated');
 });
 
@@ -144,12 +144,12 @@ test('a bash call that fails still reports the grant that ends soon, and a deleg
   const output: string[] = [];
   const failing = {
     cwd: '/tmp', epoch: 1, delegated: true, assertEpoch() {},
-    activeGrants: () => [{ host: 'registry.example', expiresAt: Date.now() + 30_000 }],
+    activeGrants: () => [{ host: 'registry.example', expiresAt: Date.now() + 30_000, effect: 'get' }],
     async request() { throw new Error('Tool execution cancelled\n[Hiraishi: network access was refused while this tool was running.]'); },
   };
   // pi's shell tool discards the streamed output when the call fails, so the line has to be in the error message.
   await assert.rejects(createOperations(failing as unknown as SandboxSession).bash.exec('sleep 600', '/tmp', { onData: data => { output.push(data.toString()); }, timeout: 5 }),
-    /Tool execution cancelled[\s\S]*the grant for registry\.example ends in 1 minute\./, 'a timed-out command still warns before the next connection');
+    /Tool execution cancelled[\s\S]*the grant for registry\.example \(get\) ends in 1 minute\./, 'a timed-out command still warns before the next connection');
   assert.equal(output.join(''), '', 'nothing is streamed for the failed call');
   const delegated = {
     cwd: '/tmp', epoch: 1, delegated: true, assertEpoch() {}, activeGrants: () => [],
@@ -157,18 +157,29 @@ test('a bash call that fails still reports the grant that ends soon, and a deleg
   };
   const shared: string[] = [];
   await createOperations(delegated as unknown as SandboxSession).bash.exec('curl https://x.example', '/tmp', { onData: data => { shared.push(data.toString()); }, timeout: 5 });
-  assert.match(shared.join(''), /Return the blocked operation and the permission it needs to the caller\./);
+  assert.match(shared.join(''), /If this session has hiraishi_request, ask it for the destination there: your auditor decides a get, and your user decides a send; otherwise return the blocked operation and the permission it needs to the caller\./);
+});
+
+test('a bash result carries the refusals that belonged to no command even when the command was admitted', async () => {
+  const output: string[] = [];
+  const fake = {
+    cwd: '/tmp', epoch: 1, delegated: false, assertEpoch() {}, activeGrants: () => [],
+    async request() { return { exitCode: 0, unattributed: [{ kind: 'network', target: 'shared.example', code: 'deny-list' }] }; },
+  };
+  const result = await createOperations(fake as unknown as SandboxSession).bash.exec('true', '/tmp', { onData: data => { output.push(data.toString()); }, timeout: 5 });
+  assert.equal(result.exitCode, 0);
+  assert.match(output.join(''), /\[attribution unknown\] shared\.example: on network\.deny\./);
 });
 
 test('the shell tool the model runs keeps the grant warning in the message it throws', async () => {
   const fake = {
     cwd: '/tmp', epoch: 1, delegated: false, assertEpoch() {},
-    activeGrants: () => [{ host: 'registry.example', expiresAt: Date.now() + 10 * 60_000 }],
+    activeGrants: () => [{ host: 'registry.example', expiresAt: Date.now() + 10 * 60_000, effect: 'get' }],
     async request() { throw new Error('Tool execution cancelled or timed out'); },
   };
   const shell = createBashToolDefinition('/tmp', { operations: createOperations(fake as unknown as SandboxSession).bash, exposeSessionEnvironment: false });
   await assert.rejects(shell.execute('call-1', { command: 'sleep 600' }, undefined, undefined, { cwd: '/tmp' } as any),
-    /Tool execution cancelled[\s\S]*the grant for registry\.example ends in 10 minutes\./);
+    /Tool execution cancelled[\s\S]*the grant for registry\.example \(get\) ends in 10 minutes\./);
 });
 
 test('an error result in a child session ends with the line that sends the work to the caller', () => {
@@ -178,7 +189,7 @@ test('an error result in a child session ends with the line that sends the work 
     unattributed: new Map([['k', { kind: 'network', target: 'x.example', code: 'not-listed', count: 1 }]]), cleanup: () => {} });
   routeRunnerMessage({ type: 'result', id: 1, error: 'Tool execution cancelled' }, { pending, processes: new Map<number, number>(), delegated: true });
   assert.match(message, /x\.example: not in the allow list/);
-  assert.match(message, /Return the blocked operation and the permission it needs to the caller\./);
+  assert.match(message, /If this session has hiraishi_request, ask it for the destination there: your auditor decides a get, and your user decides a send; otherwise return the blocked operation and the permission it needs to the caller\./);
 });
 
 test('a tool result takes the refusals that belonged to no command at the end of its content', () => {
@@ -203,19 +214,51 @@ test('a file tool keeps the refusals that belonged to no command for the wrapper
 test('a grant joins the session list without replacing the runner', () => {
   const active = session(validateConfig({ networkMode: 'allowlist' }));
   const epoch = active.epoch, now = Date.now();
-  active.grantNetwork('listed.invalid', now + 60_000);
+  active.grantNetwork('listed.invalid', now + 60_000, 'get');
   assert.equal(active.epoch, epoch);
-  assert.deepEqual(active.activeGrants(now), [{ host: 'listed.invalid', expiresAt: now + 60_000 }]);
+  assert.deepEqual(active.activeGrants(now), [{ host: 'listed.invalid', expiresAt: now + 60_000, effect: 'get' }]);
   // Reading is the only collection: an expired grant is dropped, and it admits nothing either way.
   assert.deepEqual(active.activeGrants(now + 60_000), []);
   const extended = now + 120_000;
-  active.grantNetwork('listed.invalid', extended);
-  assert.deepEqual(active.activeGrants(now), [{ host: 'listed.invalid', expiresAt: extended }]);
+  active.grantNetwork('listed.invalid', extended, 'get');
+  // One row per destination and effect: a send grant must not shorten the get grant it shares the host with.
+  active.grantNetwork('listed.invalid', now + 180_000, 'send');
+  assert.deepEqual(active.activeGrants(now).map(entry => [entry.effect, entry.expiresAt]).sort(),
+    [['get', extended], ['send', now + 180_000]]);
+  active.grantNetwork('listed.invalid', extended, 'send');
+  assert.deepEqual(active.activeGrants(now).map(entry => [entry.effect, entry.expiresAt]).sort(),
+    [['get', extended], ['send', extended]], 'the same effect replaces only its own row');
   // A grant can only carry a destination the network rules would ever admit.
-  assert.throws(() => active.grantNetwork('127.0.0.1', extended));
-  assert.throws(() => active.grantNetwork('LISTED.invalid', extended));
+  assert.throws(() => active.grantNetwork('127.0.0.1', extended, 'get'));
+  assert.throws(() => active.grantNetwork('LISTED.invalid', extended, 'get'));
   // The session only hands over grants that can still admit something; an expiry is decided by the runner's hooks.
-  assert.throws(() => active.grantNetwork('expired.invalid', now - 1));
+  assert.throws(() => active.grantNetwork('expired.invalid', now - 1, 'get'));
+});
+
+test('a refusal to send and a refusal of the destination are kept apart', () => {
+  const active = session(validateConfig({ networkMode: 'allowlist' }));
+  active.denyNetworkSend('send.invalid');
+  active.denyNetwork('all.invalid');
+  assert.deepEqual(active.deniedHosts(), ['all.invalid']);
+  assert.deepEqual(active.deniedSendHosts(), ['send.invalid']);
+  active.denyNetworkSend('send.invalid');
+  assert.deepEqual(active.deniedSendHosts(), ['send.invalid'], 'asking again changes nothing');
+  assert.throws(() => active.denyNetworkSend('127.0.0.1'));
+  // A destination refused whole is also closed for sending, whatever the send list says.
+  active.denyNetwork('send.invalid');
+  assert.deepEqual(active.deniedHosts().sort(), ['all.invalid', 'send.invalid']);
+});
+
+test('the grant warning names the effect, so two grants for one host are told apart', async () => {
+  const output: string[] = [];
+  const fake = {
+    cwd: '/tmp', epoch: 1, delegated: false, assertEpoch() {},
+    activeGrants: () => [{ host: 'h.example', expiresAt: Date.now() + 9 * 60_000, effect: 'get' },
+      { host: 'h.example', expiresAt: Date.now() + 3 * 60_000, effect: 'send' }],
+    async request() { return { exitCode: 0 }; },
+  };
+  await createOperations(fake as unknown as SandboxSession).bash.exec('true', '/tmp', { onData: data => { output.push(data.toString()); }, timeout: 5 });
+  assert.match(output.join(''), /grants end soon: h\.example \(get\) in 9 minutes, h\.example \(send\) in 3 minutes\./);
 });
 
 test('a destination the user refused is remembered and handed to the live runner without a restart', () => {

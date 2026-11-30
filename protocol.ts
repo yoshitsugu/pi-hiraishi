@@ -12,8 +12,9 @@ export type Request = { id: number; op: 'bash'; command: string; timeout?: numbe
 export type NetworkDenial = NetworkRefusal & { kind: 'network' | 'network-host' };
 /** A grant the host hands to a live runner. Request messages carry no `type`, so this cannot be mistaken for one. */
 export type GrantMessage = { type: 'grant'; grant: NetworkGrant };
-/** A destination the user refused; the runner refuses it in every mode until the session ends. */
-export type DenyMessage = { type: 'deny'; host: string };
+/** A refusal the user made; the runner refuses it in every mode until the session ends. `send` closes only the methods
+ * other than GET and HEAD, `host` closes the destination. */
+export type DenyMessage = { type: 'deny'; host: string; scope: 'host' | 'send' };
 /** How much one request used a grant. `connections` counts, `lastUsedAt` is the last use of either kind. */
 export type NetworkUse = { host: string; connections: number; lastUsedAt: number };
 /** The refusals of one request, counted. They travel with the request's result, so the host needs no arrival order. */

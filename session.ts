@@ -4,7 +4,7 @@ import { homedir, tmpdir } from 'node:os';
 import { dirname, isAbsolute, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { once } from 'node:events';
-import { linkHomeGrants, networkRank, networkRefusalReport, normalizeHost, sandboxPaths, srtPackageRoot, within, type Config, type NetworkGrant, type NetworkMode } from './policy.ts';
+import { grantKey, linkHomeGrants, networkRank, networkRefusalReport, normalizeHost, sandboxPaths, srtPackageRoot, within, type Config, type NetworkGrant, type NetworkMode } from './policy.ts';
 import type { DenialCount, FileRequest, NetworkDenial, NetworkUse, Request, Response, RunnerInit } from './protocol.ts';
 
 // The directory this package runs from: the runner entry point and the runtime the sandbox must never write to.
@@ -70,12 +70,15 @@ export function routeRunnerMessage(message: RunnerNotification, state: RunnerMes
 export class SandboxSession {
   private runner?: ChildProcess;
   private pending = new Map<number, Pending>();
-  // Granted destinations and their expiry. The runner holds the copy that admits; this one is what the auditor sees,
-  // what a new runner receives again, and what the session screen will read. It never decides admission.
+  // Granted destinations and their expiry, one row per destination and effect: a send grant must not shorten a get grant
+  // for the same host. The runner holds the copy that admits; this one is what the auditor sees, what a new runner
+  // receives again, and what the session screen will read. It never decides admission.
   private grants = new Map<string, NetworkGrant>();
   // Destinations the user refused in this session. The runner refuses them like the deny list; this copy is what
   // reaches a child through {grants} and what the request tool checks before asking anyone.
   private denied = new Set<string>();
+  // Destinations the user refused to send to, keeping reads open. The runner closes everything but GET and HEAD.
+  private deniedSend = new Set<string>();
   private processes = new Map<number, number>();
   private directory?: string;
   private generation = 0;
@@ -165,10 +168,11 @@ export class SandboxSession {
    * same channel as the requests, so a request sent afterwards already sees it. A failed send is dropped; the grant
    * stays in this list and the next launch delivers it.
    */
-  grantNetwork(host: string, expiresAt: number): void {
+  grantNetwork(host: string, expiresAt: number, effect: NetworkGrant['effect']): void {
     if (normalizeHost(host) !== host || !Number.isFinite(expiresAt) || expiresAt <= Date.now()) throw new Error('Invalid network grant');
-    const grant: NetworkGrant = { host, expiresAt };
-    this.grants.set(host, grant);
+    if (effect !== 'get' && effect !== 'send') throw new Error('Invalid network grant');
+    const grant: NetworkGrant = { host, expiresAt, effect };
+    this.grants.set(grantKey(host, effect), grant);
     if (this.state === 'ready' && this.runner?.connected) this.runner.send({ type: 'grant', grant }, () => {});
   }
   /** The grants still in force. The rows stay after their expiry: a refusal for one of them says so. */
@@ -183,14 +187,24 @@ export class SandboxSession {
     if (normalizeHost(host) !== host) throw new Error('Invalid denied destination');
     if (this.denied.has(host)) return;
     this.denied.add(host);
-    if (this.state === 'ready' && this.runner?.connected) this.runner.send({ type: 'deny', host }, () => {});
+    if (this.state === 'ready' && this.runner?.connected) this.runner.send({ type: 'deny', host, scope: 'host' }, () => {});
+  }
+  /** Refuse only sending to a destination: reads stay admitted where the mode or the list admits them. */
+  denyNetworkSend(host: string): void {
+    if (normalizeHost(host) !== host) throw new Error('Invalid denied destination');
+    if (this.deniedSend.has(host)) return;
+    this.deniedSend.add(host);
+    if (this.state === 'ready' && this.runner?.connected) this.runner.send({ type: 'deny', host, scope: 'send' }, () => {});
   }
   /** The destinations the user refused in this session. */
   deniedHosts(): string[] { return [...this.denied]; }
+  /** The destinations the user refused to send to in this session. */
+  deniedSendHosts(): string[] { return [...this.deniedSend]; }
   private sendNetworkState(child: ChildProcess) {
     // Every row, expired ones too: the new runner needs them to tell an expired grant from a destination never granted.
     for (const grant of this.grants.values()) child.send({ type: 'grant', grant }, () => {});
-    for (const host of this.denied) child.send({ type: 'deny', host }, () => {});
+    for (const host of this.denied) child.send({ type: 'deny', host, scope: 'host' }, () => {});
+    for (const host of this.deniedSend) child.send({ type: 'deny', host, scope: 'send' }, () => {});
   }
   private async failedTransition(error: unknown): Promise<never> {
     // Cleanup can run the event loop, and a runner that is still shutting down may report its own failure in the

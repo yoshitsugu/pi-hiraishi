@@ -764,10 +764,28 @@ integration('a child refuses a destination the parent refused until its own user
   } finally { await f.cleanup(); }
 });
 
+integration('a refusal to send keeps the reads to that host and still refuses the other methods', async () => {
+  const f = await fixture({ network: { allow: ['readable.invalid'] } });
+  try {
+    // The runner is told to refuse sending only: the destination is in the allow list, so a read must still pass.
+    f.session.denyNetworkSend('readable.invalid');
+    admitted(await grantFetch(f.session, 'readable.invalid'), 'a read from the same destination still goes through the allow list');
+    let output = '';
+    await createOperations(f.session).bash.exec(`curl -sS -w '\nstatus %{http_code}\n' --max-time 10 -X POST https://readable.invalid/; printf 'curl_exit %s\n' "$?"; printf finished`, f.session.cwd, { onData: d => { output += d; }, timeout: 20 });
+    const status = Number((output.match(/\nstatus (\d{3})\n/) ?? [])[1]);
+    const curlExit = Number((output.match(/\ncurl_exit (\d+)\n/) ?? [])[1]);
+    // A POST is refused at the request hook: the connection itself was admitted, so the proxy answers 403 with the
+    // classification of the user's refusal. A runner that dropped the message would dial the upstream (502) instead.
+    assert.equal(status, 403, `the request hook refuses the method: ${output}`);
+    assert.equal(curlExit, 0, `the refusal is the proxy's answer: ${output}`);
+    assert.match(output, /sending to readable\.invalid was refused by the user in this session/);
+  } finally { await f.cleanup(); }
+});
+
 integration('off stops a grant that is still in force', async () => {
   const f = await fixture({ network: { allow: [] } });
   try {
-    f.session.grantNetwork('granted.invalid', Date.now() + 120_000);
+    f.session.grantNetwork('granted.invalid', Date.now() + 120_000, 'get');
     admitted(await grantFetch(f.session, 'granted.invalid'), 'the grant is live before off');
     await f.session.changeMode('off');
     refusedBecause(await grantFetch(f.session, 'granted.invalid'), 'off refuses the destination whatever grant exists');
@@ -777,7 +795,7 @@ integration('off stops a grant that is still in force', async () => {
 integration('returning to the allowlist restores a grant across a runner rebuild', async () => {
   const f = await fixture({ network: { allow: [] } });
   try {
-    f.session.grantNetwork('granted.invalid', Date.now() + 120_000);
+    f.session.grantNetwork('granted.invalid', Date.now() + 120_000, 'get');
     admitted(await grantFetch(f.session, 'granted.invalid'), 'the grant is live before the mode changes');
     await f.session.changeMode('off');
     refusedBecause(await grantFetch(f.session, 'granted.invalid'), 'off refuses it');
@@ -789,7 +807,7 @@ integration('returning to the allowlist restores a grant across a runner rebuild
 integration('an expired grant is still reported as expired after a mode change rebuilds the runner', async () => {
   const f = await fixture({ network: { allow: [] } });
   try {
-    f.session.grantNetwork('lapsed.invalid', Date.now() + 2000);
+    f.session.grantNetwork('lapsed.invalid', Date.now() + 2000, 'get');
     admitted(await grantFetch(f.session, 'lapsed.invalid'), 'the grant is live before it runs out');
     await new Promise(resolve => setTimeout(resolve, 2500));
     // The row is sent to the new runner although it has expired: the row is what tells the refusal apart from a miss.
@@ -797,7 +815,9 @@ integration('an expired grant is still reported as expired after a mode change r
     await f.session.changeMode('allowlist');
     const result = await grantFetch(f.session, 'lapsed.invalid');
     refusedBecause(result, 'the grant expired');
-    assert.match(result.output, /lapsed\.invalid: the grant for it has expired\. Ask hiraishi_request for the same get again where that tool is available\./);
+    // The refusal names the destination, that the grant expired, and the route that still reaches it: asking for the
+    // same effect again. `send` is named because an expired send grant is refused the same way.
+    assert.match(result.output, /lapsed\.invalid: the grant for it has expired\. Ask hiraishi_request for the same effect again \(get, or send for the methods that change the remote\) where that tool is available\./);
   } finally { await f.cleanup(); }
 });
 

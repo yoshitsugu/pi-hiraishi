@@ -48,17 +48,21 @@ export function createOperations(session: SandboxSession, signal?: AbortSignal, 
     const soon = () => {
       const ending = session.activeGrants().filter(grant => grant.expiresAt - Date.now() < GRANT_WARNING_MS);
       if (!ending.length) return '';
+      // The effect is named: a host can hold a get grant and a send grant with different expiries.
+      const named = (grant: { host: string; effect: string }) => `${grant.host} (${grant.effect})`;
       return ending.length === 1
-        ? `[Hiraishi: the grant for ${ending[0]!.host} ends in ${minutesText(ending[0]!.expiresAt)}.]`
-        : `[Hiraishi: grants end soon: ${ending.map(grant => `${grant.host} in ${minutesText(grant.expiresAt)}`).join(', ')}.]`;
+        ? `[Hiraishi: the grant for ${named(ending[0]!)} ends in ${minutesText(ending[0]!.expiresAt)}.]`
+        : `[Hiraishi: grants end soon: ${ending.map(grant => `${named(grant)} in ${minutesText(grant.expiresAt)}`).join(', ')}.]`;
     };
     try {
     const result = await session.request({ op: 'bash', command, timeout: options.timeout }, { signal: options.signal ?? signal, onData: options.onData, ...(onDenials ? { onDenials } : {}), ...(onUses ? { onUses } : {}) });
     // The destinations this command was refused, then the refusals that belonged to no single command. When neither is
     // known, the general guidance is all there is; when they are, the per-destination lines carry the routes.
-    if (result.networkDenied) {
-      onNetworkDenied?.();
-      const own = result.denials ?? [], shared = result.unattributed ?? [];
+    if (result.networkDenied) onNetworkDenied?.();
+    const own = result.denials ?? [], shared = result.unattributed ?? [];
+    // A refusal that belonged to no single command reaches this call even when this call itself was admitted, so the
+    // report follows the refusals rather than the admission.
+    if (own.length || shared.length || result.networkDenied) {
       const text = own.length || shared.length ? networkRefusalReport(own, shared, session.delegated) : networkDenialGuidance(session.delegated);
       options.onData(Buffer.from(`\n${text}\n`));
     }
