@@ -74,6 +74,9 @@ export class SandboxSession {
   // for the same host. The runner holds the copy that admits; this one is what the auditor sees, what a new runner
   // receives again, and what the session screen will read. It never decides admission.
   private grants = new Map<string, NetworkGrant>();
+  // Who decided each row. Host-side only: the runner admits a grant, it does not judge it, and only a row the auditor
+  // decided can be extended, so the origin must not travel with the grant or be lost when a row is replaced.
+  private origins = new Map<string, 'auditor' | 'user'>();
   // Destinations the user refused in this session. The runner refuses them like the deny list; this copy is what
   // reaches a child through {grants} and what the request tool checks before asking anyone.
   private denied = new Set<string>();
@@ -168,16 +171,26 @@ export class SandboxSession {
    * same channel as the requests, so a request sent afterwards already sees it. A failed send is dropped; the grant
    * stays in this list and the next launch delivers it.
    */
-  grantNetwork(host: string, expiresAt: number, effect: NetworkGrant['effect']): void {
+  grantNetwork(host: string, expiresAt: number, effect: NetworkGrant['effect'], by: 'auditor' | 'user'): void {
     if (normalizeHost(host) !== host || !Number.isFinite(expiresAt) || expiresAt <= Date.now()) throw new Error('Invalid network grant');
     if (effect !== 'get' && effect !== 'send') throw new Error('Invalid network grant');
+    if (by !== 'auditor' && by !== 'user') throw new Error('Invalid network grant');
     const grant: NetworkGrant = { host, expiresAt, effect };
     this.grants.set(grantKey(host, effect), grant);
+    this.origins.set(grantKey(host, effect), by);
     if (this.state === 'ready' && this.runner?.connected) this.runner.send({ type: 'grant', grant }, () => {});
   }
   /** The grants still in force. The rows stay after their expiry: a refusal for one of them says so. */
   activeGrants(now = Date.now()): NetworkGrant[] {
     return [...this.grants.values()].filter(grant => grant.expiresAt > now);
+  }
+  /**
+   * One row whether or not it has run out, with who decided it: an extension is applied from the grant's own expiry and
+   * only to a row the auditor decided. A row whose origin is unknown counts as the user's, so it cannot be extended.
+   */
+  grantFor(host: string, effect: NetworkGrant['effect']): (NetworkGrant & { by: 'auditor' | 'user' }) | undefined {
+    const row = this.grants.get(grantKey(host, effect));
+    return row ? { ...row, by: this.origins.get(grantKey(host, effect)) ?? 'user' } : undefined;
   }
   /**
    * Remember a destination the user refused and have the live runner refuse it in every mode, like the deny list. There

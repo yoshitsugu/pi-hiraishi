@@ -173,6 +173,32 @@ export class Records {
     this.write('auditor', { target: recordText(target), failure: recordText(failure, 32), attempts: Math.max(1, Math.round(attempts)) });
   }
 
+  /**
+   * One decision about extending the grant of a get. `minutes` is what the agent asked for and `expiresAt` is where the
+   * grant ends after it (unchanged when the extension was refused); `extensions` is how often it has been extended.
+   */
+  extend(target: string, decision: { stage: string; decider: string; result: string; reason?: string; minutes: number; expiresAt: number; extensions: number }) {
+    this.write('extend', {
+      target: recordText(target), stage: decision.stage, decider: decision.decider, result: decision.result,
+      ...(decision.reason ? { reason: recordText(decision.reason, 64) } : {}),
+      minutes: Math.max(0, Math.round(decision.minutes * 100) / 100),
+      expiresAt: new Date(decision.expiresAt).toISOString(),
+      extensions: Math.max(0, Math.round(decision.extensions)),
+    });
+  }
+
+  /**
+   * One decision about the destinations the auditor may admit: what the agent asked for, how many were added, and the
+   * limit afterwards. The target is the name of the session's working directory, as the auditor is told it.
+   */
+  quota(target: string, decision: { stage: string; decider: string; result: string; reason?: string; requested: number; added: number; limit: number }) {
+    this.write('quota', {
+      target: recordText(target), stage: decision.stage, decider: decision.decider, result: decision.result,
+      ...(decision.reason ? { reason: recordText(decision.reason, 64) } : {}),
+      requested: Math.max(1, Math.round(decision.requested)), added: Math.max(0, Math.round(decision.added)), limit: Math.max(0, Math.round(decision.limit)),
+    });
+  }
+
   /** `dialogKind` tells the two kinds apart: one the user reads a destination or an argument for, one a script. */
   dialog(dialog: string, decision: string, waitMs: number, dialogKind: 'view' | 'read' = 'view') {
     this.write('dialog', { dialog, decision: recordText(decision, 80), waitMs: Math.max(0, Math.round(waitMs)), dialogKind });

@@ -71,8 +71,10 @@ const recordGrantUse = (host: string, stage: 'connect' | 'request') => {
   if (stage === 'connect') row.connections += 1;
   row.lastUsedAt = now;
   usage.set(host, row);
-  if (running.size === 1) {
-    const id = [...running.keys()][0]!;
+  // Every command that is running is told, because the host cannot attribute a use that happened while several commands
+  // ran, and it merges the runner's running totals, so the same report twice counts once. A use with no command running
+  // is not reported: no result is coming that could carry it.
+  for (const id of running.keys()) {
     const used = usedGrants.get(id) ?? new Set<string>();
     used.add(host); usedGrants.set(id, used);
   }

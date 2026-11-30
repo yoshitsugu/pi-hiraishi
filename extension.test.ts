@@ -1,7 +1,8 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from 'node:fs';
-import hiraishi, { executed } from './hiraishi.ts';
+import hiraishi, { executed, noteRefusal } from './hiraishi.ts';
+import { Records } from './records.ts';
 import type { ExtensionAPI } from '@earendil-works/pi-coding-agent';
 
 function harness(flags: Record<string, string | boolean> = {}, session: { file?: string; dir?: string; noSessionManager?: boolean } = {}) {
@@ -345,4 +346,17 @@ test('a permission dialog that ends without an answer is recorded once', async (
     assert.equal(one[0]!.data.decision, 'none', 'no answer is recorded as none');
     await dismissed.handlers.get('session_shutdown')();
   } finally { if (old === undefined) delete process.env.HIRAISHI_CONFIG; else process.env.HIRAISHI_CONFIG = old; rmSync(root, { recursive: true, force: true }); }
+});
+
+test('a refusal no command could claim reaches the judgment record and the record the auditor checks', () => {
+  const entries: any[] = [];
+  const records = new Records();
+  records.attach((_type, data) => entries.push(data));
+  const kept: unknown[] = [];
+  const request = { noteDenials: (_session: unknown, denials: unknown) => kept.push(denials) };
+  noteRefusal(records, request as any, {} as any, { kind: 'network', target: 'blocked.invalid', code: 'not-listed' });
+  assert.equal(entries.length, 1);
+  assert.equal(entries[0]!.kind, 'denial');
+  assert.deepEqual(entries[0]!.items, [{ denied: 'network', target: 'blocked.invalid', reason: 'not-listed', count: 1 }]);
+  assert.deepEqual(kept, [[{ kind: 'network', target: 'blocked.invalid', code: 'not-listed', count: 1 }]]);
 });

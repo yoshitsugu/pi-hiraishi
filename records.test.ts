@@ -221,3 +221,21 @@ test('a refusal is read by what it says, whatever order the records were written
   // The last record is the subagent's, which is exactly why a refusal is never read by position.
   assert.equal(denials.at(-1)!.tool, 'hiraishi_subagent');
 });
+
+test('an extension and a quota add are their own records, carrying the decision and the numbers', () => {
+  const { records, entries } = collector();
+  records.extend('pkg.invalid', { stage: 'auditor', decider: 'auditor', result: 'allow', reason: 'auditor', minutes: 30, expiresAt: Date.UTC(2026, 10, 30, 12), extensions: 2 });
+  records.quota('project', { stage: 'user', decider: 'user', result: 'deny', reason: 'quota-denied', requested: 3, added: 0, limit: 20 });
+  assert.equal(entries.length, 2);
+  const extend = entries[0]!;
+  assert.deepEqual(Object.fromEntries(Object.entries(extend).filter(([key]) => key !== 'at')), {
+    kind: 'extend', target: 'pkg.invalid', stage: 'auditor', decider: 'auditor', result: 'allow', reason: 'auditor',
+    minutes: 30, expiresAt: '2026-11-30T12:00:00.000Z', extensions: 2,
+  });
+  assert.equal(typeof extend.at, 'string');
+  const quota = entries[1]!;
+  assert.deepEqual(Object.fromEntries(Object.entries(quota).filter(([key]) => key !== 'at')), {
+    kind: 'quota', target: 'project', stage: 'user', decider: 'user', result: 'deny', reason: 'quota-denied',
+    requested: 3, added: 0, limit: 20,
+  });
+});

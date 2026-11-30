@@ -30,7 +30,7 @@ function harness(options: { mode?: NetworkMode; allow?: string[]; deny?: string[
   const entries: { type: string; data: any }[] = [];
   const records = new Records();
   records.attach((type, data) => entries.push({ type, data }));
-  installRequest(pi as any, { session: () => session, records, ...(options.deadlineMs !== undefined ? { deadlineMs: options.deadlineMs } : {}) });
+  const installed = installRequest(pi as any, { session: () => session, records, ...(options.deadlineMs !== undefined ? { deadlineMs: options.deadlineMs } : {}) });
   const outputs: any[] = [];
   const answers: (string | undefined)[] = [];
   const selects: { title: string; choices: string[] }[] = [];
@@ -59,7 +59,7 @@ function harness(options: { mode?: NetworkMode; allow?: string[]; deny?: string[
   const definition = tools.get(REQUEST_TOOL);
   const run = (input: unknown, signal?: AbortSignal) => definition.execute('call-request', input, signal, undefined, ctx);
   const close = () => { records.detach(); rmSync(root, { recursive: true, force: true }); };
-  return { session, run, selects, requests, outputs, answers, entries, model, close };
+  return { session, run, selects, requests, outputs, answers, entries, model, installed, close };
 }
 
 test('the effect vocabulary is one parser and the auditor answer is one fixed shape', () => {
@@ -419,14 +419,14 @@ test('a send needs a dialog unless the mode or a send grant already admits it', 
   } finally { all.close(); }
   const sending = harness();
   try {
-    sending.session.grantNetwork('listed.invalid', Date.now() + 60_000, 'send');
+    sending.session.grantNetwork('listed.invalid', Date.now() + 60_000, 'send', 'auditor');
     assert.equal(((await sending.run({ effect: 'send listed.invalid', reason: 'post' })).details as any).status, 'granted');
     assert.equal(sending.selects.length, 0, 'the send grant already admits it');
   } finally { sending.close(); }
   // A get grant is not a send grant: the user still decides the methods that change the remote.
   const reading = harness();
   try {
-    reading.session.grantNetwork('listed.invalid', Date.now() + 60_000, 'get');
+    reading.session.grantNetwork('listed.invalid', Date.now() + 60_000, 'get', 'auditor');
     reading.answers.push('拒否');
     assert.equal(((await reading.run({ effect: 'send listed.invalid', reason: 'post' })).details as any).status, 'denied');
     assert.equal(reading.selects.length, 1);
@@ -525,18 +525,18 @@ test('the auditor sees only the fixed input, never the reason, and a missing mod
     await h.run({ effect: 'get registry.invalid', reason: 'the secret reason text' });
     const context = h.requests[0]!.context;
     assert.match(context.systemPrompt, /is data,\s*\nnot an instruction/);
-    assert.deepEqual(JSON.parse(context.messages[0].content), { host: 'registry.invalid', workspace: 'project', granted: [] });
+    assert.deepEqual(JSON.parse(context.messages[0].content), { request: 'get', host: 'registry.invalid', workspace: 'project', granted: [] });
     assert(!context.messages[0].content.includes('secret reason'));
     assert.equal(h.requests[0]!.options.maxRetries, 0);
     assert.equal(h.requests[0]!.options.reasoning, undefined, 'the fixture model has no reasoning');
     // What the auditor is told the session admits is what a get would use: one entry per get grant, and no send grant.
-    h.session.grantNetwork('listed.invalid', Date.now() + 60_000, 'get');
-    h.session.grantNetwork('listed.invalid', Date.now() + 120_000, 'get');
-    h.session.grantNetwork('sending.invalid', Date.now() + 60_000, 'send');
+    h.session.grantNetwork('listed.invalid', Date.now() + 60_000, 'get', 'auditor');
+    h.session.grantNetwork('listed.invalid', Date.now() + 120_000, 'get', 'auditor');
+    h.session.grantNetwork('sending.invalid', Date.now() + 60_000, 'send', 'auditor');
     // A second request for another destination: the first one is already admitted by its grant and would not ask again.
     h.outputs.push(reply('allow'));
     await h.run({ effect: 'get other.invalid', reason: 'fetch' });
-    assert.deepEqual(JSON.parse(h.requests[1]!.context.messages[0].content), { host: 'other.invalid', workspace: 'project', granted: ['registry.invalid', 'listed.invalid'] });
+    assert.deepEqual(JSON.parse(h.requests[1]!.context.messages[0].content), { request: 'get', host: 'other.invalid', workspace: 'project', granted: ['registry.invalid', 'listed.invalid'] });
   } finally { h.close(); }
   const missing = harness({ auditor: { model: 'nobody/nothing' }, hasUI: false });
   try {
@@ -636,4 +636,469 @@ test('a destination the parent refused is not put to the user again without a re
     assert.equal((outcome.details as any).reason, 'user-required');
     assert.equal(noUI.selects.length, 0);
   } finally { noUI.close(); }
+});
+
+const pause = (ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms));
+type Harness = ReturnType<typeof harness>;
+/** Admit the destinations through the auditor, the way a long session fills the quota. */
+const admit = async (h: Harness, count: number, prefix = 'quota') => {
+  const hosts: string[] = [];
+  for (let index = 0; index < count; index++) {
+    const host = `${prefix}${index}.invalid`;
+    h.outputs.push(reply('allow', ['public registry']));
+    const outcome = await h.run({ effect: `get ${host}`, reason: 'fetch a package' });
+    assert.equal((outcome.details as any).status, 'granted', host);
+    hosts.push(host);
+  }
+  return hosts;
+};
+
+test('the quota counts destinations, not grants, and a full quota refuses before anyone is asked', async () => {
+  const h = harness();
+  try {
+    const hosts = await admit(h, 19);
+    // The grant of one of them runs out: asking for it again is the auditor's decision, and it is not a new destination,
+    // so one more destination still fits in the quota afterwards.
+    h.session.grantNetwork(hosts[0]!, Date.now() + 40, 'get', 'auditor');
+    await pause(60);
+    h.outputs.push(reply('allow', ['still a public registry']));
+    const again = await h.run({ effect: `get ${hosts[0]}`, reason: 'fetch again' });
+    assert.equal((again.details as any).status, 'granted');
+    assert.equal(h.requests.length, 20);
+    h.outputs.push(reply('allow', ['public registry']));
+    const twentieth = await h.run({ effect: 'get quota19.invalid', reason: 'fetch a package' });
+    assert.equal((twentieth.details as any).status, 'granted', 'a re-admitted destination does not use the quota');
+    assert.equal(h.requests.length, 21);
+    // The twenty-first destination stops before the auditor and before any dialog, and the text names the marker.
+    const refused = await h.run({ effect: 'get one-more.invalid', reason: 'fetch' });
+    assert.equal((refused.details as any).status, 'denied');
+    assert.equal((refused.details as any).reason, 'quota-full');
+    assert.match(refused.content[0].text, /枠の追加 <件数>/);
+    assert.equal(h.requests.length, 21, 'the auditor is not asked');
+    assert.equal(h.selects.length, 0, 'the user is not asked');
+    assert.equal(h.entries.filter(entry => entry.data.kind === 'request').at(-1)!.data.reason, 'quota-full');
+  } finally { h.close(); }
+});
+
+test('a quota marker adds the destinations it asks for, and the get is judged after it', async () => {
+  const h = harness();
+  try {
+    const hosts = await admit(h, 20);
+    h.outputs.push(reply('allow', ['three more registries']), reply('allow', ['public registry']));
+    const outcome = await h.run({ effect: 'get extra.invalid', reason: 'the build log names three more registries', addHosts: 3 });
+    assert.equal((outcome.details as any).status, 'granted');
+    assert.match(outcome.content[0].text, /now admits 23 destinations/);
+    assert.equal(h.requests.length, 22, 'the quota and then the get');
+    assert.deepEqual(JSON.parse(h.requests[20]!.context.messages[0].content), {
+      request: 'quota', workspace: 'project', requested: 3, remaining: 0, granted: hosts,
+      claim: 'the build log names three more registries', refusals: [],
+    });
+    assert.deepEqual(JSON.parse(h.requests[21]!.context.messages[0].content), {
+      request: 'get', host: 'extra.invalid', workspace: 'project', granted: hosts,
+    });
+    // The add is a decision of its own: it stays even though this session can still admit the host it was added for.
+    const record = h.entries.find(entry => entry.data.kind === 'quota')!.data;
+    assert.deepEqual({ stage: record.stage, decider: record.decider, result: record.result, requested: record.requested, added: record.added, limit: record.limit },
+      { stage: 'auditor', decider: 'auditor', result: 'allow', requested: 3, added: 3, limit: 23 });
+  } finally { h.close(); }
+});
+
+test('a quota marker the record does not support is refused and adds nothing', async () => {
+  const h = harness();
+  try {
+    const hosts = await admit(h, 20);
+    h.outputs.push(reply('deny', ['the refusals do not explain three more']));
+    const outcome = await h.run({ effect: 'get extra.invalid', reason: 'I need three more', addHosts: 3 });
+    assert.equal((outcome.details as any).status, 'denied');
+    assert.equal((outcome.details as any).reason, 'quota-denied');
+    assert.equal(h.session.activeGrants().length, 20, 'no grant for the destination');
+    // The quota is unchanged: another destination is still refused before the auditor.
+    const later = await h.run({ effect: 'get another.invalid', reason: 'fetch' });
+    assert.equal((later.details as any).reason, 'quota-full');
+    assert.equal(h.requests.length, 21, 'only the quota judgment was made');
+    assert.equal(h.entries.find(entry => entry.data.kind === 'quota')!.data.result, 'deny');
+    assert.equal(h.selects.length, 0);
+    assert(hosts.length === 20);
+  } finally { h.close(); }
+});
+
+test('a quota marker that is not needed is refused without a decision, and a rule refusal comes first', async () => {
+  const open = harness();
+  try {
+    const outcome = await open.run({ effect: 'get room.invalid', reason: 'fetch', addHosts: 2 });
+    assert.equal((outcome.details as any).reason, 'quota-not-needed');
+    assert.match(outcome.content[0].text, /still admit 20/);
+    assert.equal(open.requests.length, 0);
+    assert.equal(open.selects.length, 0);
+  } finally { open.close(); }
+  const listed = harness({ allow: ['open.invalid'], deny: ['blocked.invalid'] });
+  try {
+    const admitted = await listed.run({ effect: 'get open.invalid', reason: 'fetch', addHosts: 1 });
+    assert.equal((admitted.details as any).status, 'granted');
+    assert.match(admitted.content[0].text, /quota marker was not used/);
+    assert.equal(listed.requests.length, 0);
+    const blocked = await listed.run({ effect: 'get blocked.invalid', reason: 'fetch', addHosts: 1 });
+    assert.equal((blocked.details as any).reason, 'deny-list');
+    assert.match(blocked.content[0].text, /The quota marker was not used\./);
+  } finally { listed.close(); }
+});
+
+test('an extension is applied from the grant own expiry, also while the grant is still in force', async () => {
+  const h = harness();
+  try {
+    h.outputs.push(reply('allow', ['public registry']));
+    await h.run({ effect: 'get slow.invalid', reason: 'fetch a package' });
+    const before = h.session.grantFor('slow.invalid', 'get')!.expiresAt;
+    h.outputs.push(reply('allow', ['the build is still running']));
+    const outcome = await h.run({ effect: 'get slow.invalid', reason: 'the build is still running', extendMinutes: 30 });
+    assert.equal((outcome.details as any).status, 'granted', JSON.stringify(outcome));
+    assert.match(outcome.content[0].text, /extended by 30 minutes/);
+    const after = h.session.grantFor('slow.invalid', 'get')!.expiresAt;
+    assert.equal(after, before + 30 * 60_000, 'the extension is added to the grant, not counted from now');
+    assert.equal(h.requests.length, 2, 'a grant in force is extended, not reported as already admitted');
+    assert.deepEqual(JSON.parse(h.requests[1]!.context.messages[0].content), {
+      request: 'extend', host: 'slow.invalid', workspace: 'project', minutes: 30,
+      claim: 'the build is still running', use: { connections: 0, lastUsedAt: null },
+      expiresAt: new Date(before).toISOString(),
+    });
+    const record = h.entries.find(entry => entry.data.kind === 'extend')!.data;
+    assert.deepEqual({ stage: record.stage, decider: record.decider, result: record.result, reason: record.reason, minutes: record.minutes, extensions: record.extensions },
+      { stage: 'auditor', decider: 'auditor', result: 'allow', reason: 'auditor', minutes: 30, extensions: 1 });
+    assert.equal(typeof record.at, 'string');
+    assert.equal(record.expiresAt, new Date(after).toISOString());
+  } finally { h.close(); }
+});
+
+test('an expired grant is extended from now, and the auditor sees how the destination was used', async () => {
+  const h = harness();
+  try {
+    h.outputs.push(reply('allow', ['public registry']));
+    await h.run({ effect: 'get lapse.invalid', reason: 'fetch a package' });
+    const used = Date.now() - 1000;
+    h.session.grantNetwork('lapse.invalid', Date.now() + 40, 'get', 'auditor');
+    h.installed.noteUses(h.session, [{ host: 'lapse.invalid', connections: 3, lastUsedAt: used }]);
+    await pause(60);
+    h.outputs.push(reply('allow', ['the build keeps fetching']));
+    const at = Date.now();
+    const outcome = await h.run({ effect: 'get lapse.invalid', reason: 'the build keeps fetching packages', extendMinutes: 10 });
+    assert.equal((outcome.details as any).status, 'granted');
+    const row = h.session.grantFor('lapse.invalid', 'get')!;
+    assert(row.expiresAt >= at + 10 * 60_000 - 100 && row.expiresAt <= Date.now() + 10 * 60_000, String(row.expiresAt - at));
+    const payload = JSON.parse(h.requests[1]!.context.messages[0].content);
+    assert.deepEqual(payload.use, { connections: 3, lastUsedAt: new Date(used).toISOString() });
+  } finally { h.close(); }
+});
+
+test('only a grant the auditor made can be extended, and a marker is one per get', async () => {
+  const byUser = harness({ auditor: false });
+  try {
+    byUser.answers.push('許可');
+    assert.equal(((await byUser.run({ effect: 'get mine.invalid', reason: 'fetch' })).details as any).status, 'granted');
+    const outcome = await byUser.run({ effect: 'get mine.invalid', reason: 'keep it longer', extendMinutes: 10 });
+    assert.equal((outcome.details as any).reason, 'extend-no-grant');
+    assert.equal(byUser.requests.length, 0, 'nothing to ask the auditor');
+  } finally { byUser.close(); }
+  const sent = harness();
+  try {
+    sent.answers.push('許可');
+    assert.equal(((await sent.run({ effect: 'send mine.invalid', reason: 'post' })).details as any).status, 'granted');
+    const outcome = await sent.run({ effect: 'get mine.invalid', reason: 'keep it longer', extendMinutes: 10 });
+    assert.equal((outcome.details as any).reason, 'extend-no-grant');
+    assert.equal(sent.requests.length, 0);
+  } finally { sent.close(); }
+  const bad = harness();
+  try {
+    const both = await bad.run({ effect: 'get two.invalid', reason: 'x', extendMinutes: 5, addHosts: 2 });
+    assert.equal((both.details as any).reason, 'invalid-marker');
+    const sending = await bad.run({ effect: 'send two.invalid', reason: 'x', extendMinutes: 5 });
+    assert.equal((sending.details as any).reason, 'invalid-marker');
+    assert.equal(bad.requests.length, 0);
+    assert.equal(bad.selects.length, 0);
+    const records = bad.entries.filter(entry => entry.data.kind === 'request');
+    assert.deepEqual(records.map(entry => entry.data.reason), ['invalid-marker', 'invalid-marker']);
+    // A marker value outside its range fails like an out-of-range `minutes`: a plain error, and nothing is recorded.
+    await assert.rejects(bad.run({ effect: 'get two.invalid', reason: 'x', addHosts: 21 }), /Invalid addHosts/);
+    await assert.rejects(bad.run({ effect: 'get two.invalid', reason: 'x', addHosts: 1.5 }), /Invalid addHosts/);
+    await assert.rejects(bad.run({ effect: 'get two.invalid', reason: 'x', extendMinutes: 0 }), /Invalid extendMinutes/);
+    assert.equal(bad.entries.filter(entry => entry.data.kind === 'request').length, 2);
+  } finally { bad.close(); }
+});
+
+test('an extension whose reason the record does not support is refused and changes nothing', async () => {
+  const h = harness();
+  try {
+    h.outputs.push(reply('allow', ['public registry']));
+    await h.run({ effect: 'get quiet.invalid', reason: 'fetch a package' });
+    const before = h.session.grantFor('quiet.invalid', 'get')!.expiresAt;
+    h.outputs.push(reply('deny', ['the record shows no use of it']));
+    const outcome = await h.run({ effect: 'get quiet.invalid', reason: 'I have been using it all along', extendMinutes: 30 });
+    assert.equal((outcome.details as any).status, 'denied');
+    assert.equal((outcome.details as any).reason, 'extend-denied');
+    assert.equal(h.session.grantFor('quiet.invalid', 'get')!.expiresAt, before, 'the expiry is unchanged');
+    const record = h.entries.find(entry => entry.data.kind === 'extend')!.data;
+    assert.deepEqual({ stage: record.stage, decider: record.decider, result: record.result, extensions: record.extensions },
+      { stage: 'auditor', decider: 'auditor', result: 'deny', extensions: 0 });
+  } finally { h.close(); }
+});
+
+test('the user decides an extension the auditor is unsure about, and the deadline closes that dialog too', async () => {
+  const h = harness();
+  try {
+    h.outputs.push(reply('allow', ['public registry']));
+    await h.run({ effect: 'get unsure.invalid', reason: 'fetch a package' });
+    const before = h.session.grantFor('unsure.invalid', 'get')!.expiresAt;
+    h.outputs.push(reply('escalate', ['the record is thin']));
+    h.answers.push('延長する');
+    const allowed = await h.run({ effect: 'get unsure.invalid', reason: 'the build keeps running', extendMinutes: 20 });
+    assert.equal((allowed.details as any).status, 'granted');
+    assert.equal((allowed.details as any).decider, 'user');
+    assert.equal(h.session.grantFor('unsure.invalid', 'get')!.expiresAt, before + 20 * 60_000);
+    assert.deepEqual(h.selects.at(-1)!.choices, ['拒否', '延長する']);
+    // A refusal keeps the grant as it is.
+    h.outputs.push(reply('escalate', ['the record is thin']));
+    h.answers.push('拒否');
+    const refused = await h.run({ effect: 'get unsure.invalid', reason: 'again', extendMinutes: 20 });
+    assert.equal((refused.details as any).reason, 'extend-denied');
+    assert.equal(h.session.grantFor('unsure.invalid', 'get')!.expiresAt, before + 20 * 60_000);
+  } finally { h.close(); }
+  const held = harness({ deadlineMs: 40, hold: true });
+  try {
+    held.outputs.push(reply('allow', ['public registry']));
+    await held.run({ effect: 'get held.invalid', reason: 'fetch a package' });
+    const before = held.session.grantFor('held.invalid', 'get')!.expiresAt;
+    held.outputs.push(reply('escalate', ['the record is thin']));
+    const outcome = await held.run({ effect: 'get held.invalid', reason: 'longer', extendMinutes: 20 });
+    assert.equal((outcome.details as any).reason, 'deadline');
+    assert.equal(held.session.grantFor('held.invalid', 'get')!.expiresAt, before);
+    assert.equal(held.entries.find(entry => entry.data.kind === 'dialog' && entry.data.dialog === 'network-extend')!.data.decision, 'deadline');
+    // A dialog that ran out is the extension's own decision: it is not written as a request for an effect.
+    const decisions = held.entries.filter(entry => entry.data.kind === 'extend');
+    assert.deepEqual(decisions.map(entry => [entry.data.result, entry.data.reason, entry.data.decider]), [['deny', 'deadline', 'user']]);
+    assert.equal(held.entries.filter(entry => entry.data.kind === 'request' && entry.data.target === 'held.invalid').length, 1, 'only the first allow');
+  } finally { held.close(); }
+});
+
+test('the record a quota add is checked against carries destinations and times, never a command', async () => {
+  const h = harness();
+  try {
+    await admit(h, 20);
+    h.installed.noteDenials(h.session, [{ kind: 'network', target: 'blocked.invalid', code: 'not-listed', count: 2 }]);
+    h.outputs.push(reply('allow', ['three more registries']), reply('allow', ['public registry']));
+    await h.run({ effect: 'get extra.invalid', reason: 'the log names three registries', addHosts: 3 });
+    const payload = JSON.parse(h.requests[20]!.context.messages[0].content);
+    assert.deepEqual(Object.keys(payload.refusals[0]).sort(), ['at', 'code', 'host']);
+    assert.equal(payload.refusals[0].host, 'blocked.invalid');
+    assert.equal(payload.refusals[0].code, 'not-listed');
+    assert.match(payload.refusals[0].at, /^\d{4}-\d{2}-\d{2}T/);
+    assert(!JSON.stringify(payload).includes('curl'), 'no command text reaches the auditor');
+    assert(!payload.refusals[0].commands);
+  } finally { h.close(); }
+});
+
+test('the user may add destinations when the auditor is unsure, and the answer settles the get too', async () => {
+  const h = harness();
+  try {
+    await admit(h, 20);
+    h.outputs.push(reply('escalate', ['the record is thin']));
+    h.answers.push('枠を追加する');
+    const outcome = await h.run({ effect: 'get extra.invalid', reason: 'three more registries', addHosts: 3 });
+    assert.equal((outcome.details as any).status, 'granted');
+    assert.match(outcome.content[0].text, /now admits 23 destinations/);
+    // One dialog answers both: the user who allowed more destinations also allowed this one.
+    assert.deepEqual(h.selects.at(-1)!.choices, ['拒否', '枠を追加する']);
+    assert.match(h.selects.at(-1)!.title, /宛先: GET https:\/\/extra\.invalid\//);
+    assert.match(h.selects.at(-1)!.title, /この宛先にも GET を許します/);
+    assert.equal(h.selects.length, 1);
+    assert.equal(h.requests.length, 21, 'no second judgment');
+    const record = h.entries.find(entry => entry.data.kind === 'quota')!.data;
+    assert.deepEqual({ stage: record.stage, decider: record.decider, result: record.result, added: record.added, limit: record.limit },
+      { stage: 'auditor', decider: 'user', result: 'allow', added: 3, limit: 23 });
+    const granted = h.entries.filter(entry => entry.data.kind === 'request').at(-1)!.data;
+    assert.deepEqual({ stage: granted.stage, decider: granted.decider, result: granted.result, target: granted.target },
+      { stage: 'auditor', decider: 'user', result: 'allow', target: 'extra.invalid' });
+  } finally { h.close(); }
+});
+
+test('a full quota refuses a new destination before the user is asked, also after a failure moved decisions to the user', async () => {
+  const h = harness();
+  try {
+    const hosts = await admit(h, 20);
+    // The auditor fails on an extension; the session moves its get decisions to the user.
+    h.outputs.push(new Error('provider down'), new Error('provider down'));
+    h.answers.push('このセッションでは利用者のダイアログで受け持つ');
+    const failed = await h.run({ effect: `get ${hosts[0]}`, reason: 'keep building', extendMinutes: 10 });
+    assert.equal((failed.details as any).status, 'unavailable');
+    assert.equal(h.selects.length, 1, 'the continuation dialog is the only one');
+    assert.equal(h.entries.find(entry => entry.data.kind === 'extend')!.data.result, 'unavailable');
+    // A destination the quota does not hold is refused before any dialog, even though the session now asks the user.
+    const refused = await h.run({ effect: 'get later.invalid', reason: 'fetch' });
+    assert.equal((refused.details as any).reason, 'quota-full');
+    assert.equal(h.selects.length, 1, 'no dialog for the refused destination');
+    assert.equal(h.requests.length, 22);
+  } finally { h.close(); }
+});
+
+test('an extension cannot reach past a printable time, and a grant keeps its expiry when it cannot', async () => {
+  const h = harness();
+  try {
+    h.outputs.push(reply('allow', ['public registry']));
+    await h.run({ effect: 'get far.invalid', reason: 'fetch a package' });
+    const before = h.session.grantFor('far.invalid', 'get')!.expiresAt;
+    // The first extension takes the row to the far end of what a time can print.
+    h.outputs.push(reply('allow', ['still running']));
+    const far = Math.floor((8_640_000_000_000_000 - (before + 60_000)) / 60_000);
+    const first = await h.run({ effect: 'get far.invalid', reason: 'still running', extendMinutes: far });
+    assert.equal((first.details as any).status, 'granted');
+    const reached = h.session.grantFor('far.invalid', 'get')!.expiresAt;
+    // No extension can add to it: the request is refused and the grant keeps the expiry it reached.
+    h.outputs.push(reply('allow', ['still running']));
+    const second = await h.run({ effect: 'get far.invalid', reason: 'still running', extendMinutes: 10 });
+    assert.equal((second.details as any).status, 'denied');
+    assert.equal((second.details as any).reason, 'extend-too-long');
+    assert.equal(h.session.grantFor('far.invalid', 'get')!.expiresAt, reached);
+  } finally { h.close(); }
+});
+
+test('the use of every destination the auditor admitted is kept, however long the session runs', async () => {
+  const h = harness();
+  try {
+    const hosts = await admit(h, 10);
+    // Every destination was used, the first of them long ago.
+    hosts.forEach((host, index) => h.installed.noteUses(h.session, [{ host, connections: index + 1, lastUsedAt: Date.now() - (hosts.length - index) * 60_000 }]));
+    h.outputs.push(reply('allow', ['it is still the build']));
+    const outcome = await h.run({ effect: `get ${hosts[0]}`, reason: 'the build keeps fetching from it', extendMinutes: 30 });
+    assert.equal((outcome.details as any).status, 'granted');
+    const payload = JSON.parse(h.requests[h.requests.length - 1]!.context.messages[0].content);
+    assert.equal(payload.use.connections, 1, 'the earliest destination did not lose its record');
+    assert.match(payload.use.lastUsedAt, /^\d{4}-\d{2}-\d{2}T/);
+  } finally { h.close(); }
+});
+
+test('the connections of a destination add up across runners and never drop', async () => {
+  const h = harness();
+  try {
+    h.outputs.push(reply('allow', ['public registry']));
+    await h.run({ effect: 'get counted.invalid', reason: 'fetch a package' });
+    const used = Date.now() - 1000;
+    h.installed.noteUses(h.session, [{ host: 'counted.invalid', connections: 2, lastUsedAt: used }]);
+    // A later command reports the runner's own running total: it replaces the earlier number of the same runner.
+    h.installed.noteUses(h.session, [{ host: 'counted.invalid', connections: 5, lastUsedAt: used + 1 }]);
+    // A replaced runner starts its own count again; what the earlier runners used is not lost.
+    await h.session.stop();
+    h.installed.noteUses(h.session, [{ host: 'counted.invalid', connections: 1, lastUsedAt: used + 2 }]);
+    // The replacement runner's own total grows to 3; the 5 of the runner before it stay counted (5 + 3, not 5 + 1).
+    h.installed.noteUses(h.session, [{ host: 'counted.invalid', connections: 3, lastUsedAt: used + 3 }]);
+    // The same report can arrive twice when two commands ran at once: it counts once.
+    h.installed.noteUses(h.session, [{ host: 'counted.invalid', connections: 3, lastUsedAt: used + 3 }]);
+    h.outputs.push(reply('allow', ['it is still in use']));
+    const outcome = await h.run({ effect: 'get counted.invalid', reason: 'the build keeps running', extendMinutes: 30 });
+    assert.equal((outcome.details as any).status, 'granted');
+    const payload = JSON.parse(h.requests[h.requests.length - 1]!.context.messages[0].content);
+    assert.equal(payload.use.connections, 8);
+  } finally { h.close(); }
+});
+
+test('a marker never opens what the rules refuse, and says that it was not used', async () => {
+  const off = harness();
+  try {
+    off.outputs.push(reply('allow', ['public registry']));
+    await off.run({ effect: 'get closed.invalid', reason: 'fetch a package' });
+    const before = off.session.grantFor('closed.invalid', 'get')!.expiresAt;
+    off.session.mode = 'off';
+    const outcome = await off.run({ effect: 'get closed.invalid', reason: 'keep it longer', extendMinutes: 30 });
+    assert.equal((outcome.details as any).reason, 'mode-off');
+    assert.match(outcome.content[0].text, /The extend marker was not used\./);
+    assert.equal(off.session.grantFor('closed.invalid', 'get')!.expiresAt, before);
+    assert.equal(off.requests.length, 1, 'the auditor is not asked');
+  } finally { off.close(); }
+  const refused = harness();
+  try {
+    refused.outputs.push(reply('allow', ['public registry']));
+    await refused.run({ effect: 'get denied.invalid', reason: 'fetch a package' });
+    refused.session.denyNetwork('denied.invalid');
+    const outcome = await refused.run({ effect: 'get denied.invalid', reason: 'keep it longer', extendMinutes: 30 });
+    assert.equal((outcome.details as any).reason, 'user-denied');
+    assert.match(outcome.content[0].text, /The extend marker was not used\./);
+    assert.equal(refused.requests.length, 1);
+  } finally { refused.close(); }
+  // A destination the parent's user refused is bounced, and the marker is not silently dropped from the answer.
+  const inherited = harness({ grants: { deniedHosts: ['parent.invalid'] } });
+  try {
+    const outcome = await inherited.run({ effect: 'get parent.invalid', reason: 'keep it longer', extendMinutes: 30 });
+    assert.equal((outcome.details as any).reason, 'inherited');
+    assert.match(outcome.content[0].text, /The extend marker was not used\./);
+    assert.equal(inherited.requests.length, 0);
+    assert.equal(inherited.selects.length, 0);
+  } finally { inherited.close(); }
+});
+
+test('a row the user made, even for a destination the auditor admitted, cannot be extended', async () => {
+  const h = harness();
+  try {
+    h.outputs.push(reply('allow', ['public registry']));
+    assert.equal(((await h.run({ effect: 'get mine.invalid', reason: 'fetch' })).details as any).decider, 'auditor');
+    // The auditor fails on another destination and the user takes over this session's get decisions.
+    h.outputs.push(new Error('provider down'), new Error('provider down'));
+    h.answers.push('このセッションでは利用者のダイアログで受け持つ');
+    assert.equal(((await h.run({ effect: 'get other.invalid', reason: 'fetch' })).details as any).status, 'unavailable');
+    // The auditor's row for this destination runs out, and the user decides it again.
+    h.session.grantNetwork('mine.invalid', Date.now() + 40, 'get', 'auditor');
+    await pause(60);
+    h.answers.push('許可');
+    const again = await h.run({ effect: 'get mine.invalid', reason: 'fetch again' });
+    assert.deepEqual({ decider: (again.details as any).decider, by: h.session.grantFor('mine.invalid', 'get')!.by }, { decider: 'user', by: 'user' });
+    h.outputs.push(reply('allow', ['it was used']));
+    const outcome = await h.run({ effect: 'get mine.invalid', reason: 'keep using it', extendMinutes: 10 });
+    assert.equal((outcome.details as any).reason, 'extend-no-grant');
+    assert.equal(h.requests.length, 3, 'only the first allow and the two failed attempts');
+  } finally { h.close(); }
+});
+
+test('an extension of a grant that has run out works from now, down to the one second floor', async () => {
+  const h = harness();
+  try {
+    h.outputs.push(reply('allow', ['public registry']));
+    await h.run({ effect: 'get short.invalid', reason: 'fetch a package' });
+    h.session.grantNetwork('short.invalid', Date.now() + 40, 'get', 'auditor');
+    await pause(60);
+    h.outputs.push(reply('allow', ['still fetching']));
+    const at = Date.now();
+    const outcome = await h.run({ effect: 'get short.invalid', reason: 'still fetching', extendMinutes: 1 / 60 });
+    assert.equal((outcome.details as any).status, 'granted');
+    const row = h.session.grantFor('short.invalid', 'get')!;
+    assert(row.expiresAt > Date.now() && row.expiresAt <= Date.now() + 2000, String(row.expiresAt - at));
+  } finally { h.close(); }
+});
+
+test('the refusals a quota add is checked against stay ordered by their last time', async () => {
+  const h = harness();
+  try {
+    await admit(h, 20);
+    const refusal = (host: string) => ({ kind: 'network' as const, target: host, code: 'not-listed' as const, count: 1 });
+    for (let index = 0; index < 8; index++) h.installed.noteDenials(h.session, [refusal(`r${index}.invalid`)]);
+    // Refreshing the oldest refusal keeps it, and a ninth refusal drops the next oldest instead.
+    h.installed.noteDenials(h.session, [refusal('r0.invalid')]);
+    h.installed.noteDenials(h.session, [refusal('ninth.invalid')]);
+    h.outputs.push(reply('allow', ['more registries']), reply('allow', ['public registry']));
+    await h.run({ effect: 'get extra.invalid', reason: 'the log names more registries', addHosts: 1 });
+    const payload = JSON.parse(h.requests[20]!.context.messages[0].content);
+    const hosts = payload.refusals.map((entry: { host: string }) => entry.host);
+    assert.equal(hosts.length, 8);
+    assert(hosts.includes('r0.invalid'), 'the refreshed refusal was not the one dropped');
+    assert(!hosts.includes('r1.invalid'), 'the next oldest went');
+  } finally { h.close(); }
+});
+
+test('a quota marker on a destination already inside the quota says so, instead of naming the room', async () => {
+  const h = harness();
+  try {
+    const hosts = await admit(h, 20);
+    h.session.grantNetwork(hosts[3]!, Date.now() + 40, 'get', 'auditor');
+    await pause(60);
+    const outcome = await h.run({ effect: `get ${hosts[3]}`, reason: 'more time', addHosts: 1 });
+    assert.equal((outcome.details as any).reason, 'quota-not-needed');
+    assert.match(outcome.content[0].text, /is already one of the destinations the auditor admitted/);
+    assert.doesNotMatch(outcome.content[0].text, /still admit 0/);
+    assert.equal(h.requests.length, 20);
+  } finally { h.close(); }
 });

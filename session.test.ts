@@ -214,25 +214,29 @@ test('a file tool keeps the refusals that belonged to no command for the wrapper
 test('a grant joins the session list without replacing the runner', () => {
   const active = session(validateConfig({ networkMode: 'allowlist' }));
   const epoch = active.epoch, now = Date.now();
-  active.grantNetwork('listed.invalid', now + 60_000, 'get');
+  active.grantNetwork('listed.invalid', now + 60_000, 'get', 'auditor');
   assert.equal(active.epoch, epoch);
   assert.deepEqual(active.activeGrants(now), [{ host: 'listed.invalid', expiresAt: now + 60_000, effect: 'get' }]);
+  // The origin is the host's own: the row that travels to the runner does not carry it.
+  assert.equal(active.grantFor('listed.invalid', 'get')!.by, 'auditor');
   // Reading is the only collection: an expired grant is dropped, and it admits nothing either way.
   assert.deepEqual(active.activeGrants(now + 60_000), []);
   const extended = now + 120_000;
-  active.grantNetwork('listed.invalid', extended, 'get');
+  active.grantNetwork('listed.invalid', extended, 'get', 'auditor');
   // One row per destination and effect: a send grant must not shorten the get grant it shares the host with.
-  active.grantNetwork('listed.invalid', now + 180_000, 'send');
+  active.grantNetwork('listed.invalid', now + 180_000, 'send', 'auditor');
   assert.deepEqual(active.activeGrants(now).map(entry => [entry.effect, entry.expiresAt]).sort(),
     [['get', extended], ['send', now + 180_000]]);
-  active.grantNetwork('listed.invalid', extended, 'send');
+  active.grantNetwork('listed.invalid', extended, 'send', 'auditor');
   assert.deepEqual(active.activeGrants(now).map(entry => [entry.effect, entry.expiresAt]).sort(),
     [['get', extended], ['send', extended]], 'the same effect replaces only its own row');
   // A grant can only carry a destination the network rules would ever admit.
-  assert.throws(() => active.grantNetwork('127.0.0.1', extended, 'get'));
-  assert.throws(() => active.grantNetwork('LISTED.invalid', extended, 'get'));
+  assert.throws(() => active.grantNetwork('127.0.0.1', extended, 'get', 'auditor'));
+  assert.throws(() => active.grantNetwork('LISTED.invalid', extended, 'get', 'auditor'));
+  // The origin is part of the row: a row nobody decided cannot be stored.
+  assert.throws(() => active.grantNetwork('listed.invalid', extended, 'get', 'nobody' as never));
   // The session only hands over grants that can still admit something; an expiry is decided by the runner's hooks.
-  assert.throws(() => active.grantNetwork('expired.invalid', now - 1, 'get'));
+  assert.throws(() => active.grantNetwork('expired.invalid', now - 1, 'get', 'auditor'));
 });
 
 test('a refusal to send and a refusal of the destination are kept apart', () => {
@@ -272,4 +276,14 @@ test('a destination the user refused is remembered and handed to the live runner
   assert.deepEqual(active.deniedHosts(), ['refused.invalid']);
   assert.throws(() => active.denyNetwork('127.0.0.1'));
   assert.throws(() => active.denyNetwork('Refused.invalid'));
+});
+
+test('a grant row that has run out is still there, so an extension can start from its own expiry', async () => {
+  const active = session(validateConfig({ networkMode: 'allowlist' }));
+  active.grantNetwork('row.invalid', Date.now() + 30, 'get', 'auditor');
+  assert.deepEqual(active.activeGrants().map(grant => grant.host), ['row.invalid']);
+  await new Promise(resolve => setTimeout(resolve, 60));
+  assert.deepEqual(active.activeGrants(), []);
+  assert.equal(active.grantFor('row.invalid', 'get')?.host, 'row.invalid');
+  assert.equal(active.grantFor('row.invalid', 'send'), undefined);
 });

@@ -58,6 +58,12 @@ export function canonicalPath(path: string): string {
 /** The most destinations one configuration list may carry. The bridge and the parser use this same number. */
 export const HOST_LIST_LIMIT = 64;
 /**
+ * The most destinations the auditor may admit in one session, and the most one quota request may add. Provisional, and
+ * not settings: the session screen, the results and the documents read these two numbers.
+ */
+export const AUDITOR_HOST_LIMIT = 20;
+export const QUOTA_STEP_LIMIT = 20;
+/**
  * The most refusals a parent may carry to a child. The list travels inside one argv element, and Linux caps a single
  * argument at MAX_ARG_STRLEN (128 KiB): 400 host names of the longest legal length (253 characters) plus quoting stay
  * under 105 KiB, leaving room for the rest of {grants}. The bridge and the parser share this number; longer stops the child.
@@ -437,7 +443,10 @@ export const networkDenialGuidance = (delegated = false) => delegated ? SUBAGENT
 export type NetworkStage = 'connect' | 'request';
 /** The refusals a child starts with: the parent's own and the ones this session's user made, without duplicates. */
 export const inheritedRefusals = (configured: readonly string[], refused: readonly string[]): string[] => [...new Set([...configured, ...refused])];
-/** A destination a decision admitted for a while: `send` admits every method, `get` only GET and HEAD. Memory only. */
+/**
+ * A destination a decision admitted for a while: `send` admits every method, `get` only GET and HEAD. Memory only. Who
+ * decided the row is the host's own business and does not travel with it: the runner admits a grant, it does not judge it.
+ */
 export type NetworkGrant = { host: string; expiresAt: number; effect: 'get' | 'send' };
 /** Why a destination was refused. The request tool asks the auditor only for `not-listed`. */
 export type NetworkDenialCode = 'mode-off' | 'destination' | 'user-denied' | 'user-denied-send' | 'deny-list' | 'inherited' | 'expired' | 'port' | 'tunnel' | 'upgrade' | 'body' | 'method' | 'not-listed' | 'no-target';
@@ -446,7 +455,7 @@ export type NetworkRefusal = { code: NetworkDenialCode; target: string; count?: 
 /** What a refused destination means and what still opens it, per classification. One line per code, one place to edit. */
 export const networkDenialActions: Record<NetworkDenialCode, string> = {
   'not-listed': 'not in the allow list. The host can be added to network.allow in the configuration, asked for with hiraishi_request where that tool is available, or admitted by raising the mode to http-get (GET and HEAD) or http-all (any method); the user raises the mode.',
-  expired: 'the grant for it has expired. Ask hiraishi_request for the same effect again (get, or send for the methods that change the remote) where that tool is available.',
+  expired: 'the grant for it has expired. Ask hiraishi_request for the same effect again (get, or send for the methods that change the remote) where that tool is available; a get the auditor granted can be extended instead, with the marker 延長 <minutes> and a reason.',
   'deny-list': 'on network.deny. No mode and no grant opens it.',
   'user-denied': 'refused by the user in this session. Do not ask for it again in this session.',
   'user-denied-send': 'refused for sending by the user in this session; GET and HEAD to it are still admitted. Do not ask to send to it again, and do not repeat the method that was refused.',

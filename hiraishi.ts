@@ -13,7 +13,7 @@ import { installHostBridge, HOST_TOOL } from './host-bridge.ts';
 import { installRequest, REQUEST_TOOL } from './request.ts';
 import { SubagentSandboxes } from './subagent-sandbox.ts';
 import { installFooter } from './footer.ts';
-import type { DenialCount, NetworkUse } from './protocol.ts';
+import type { DenialCount, NetworkDenial, NetworkUse } from './protocol.ts';
 import { Records } from './records.ts';
 
 // The session log is where the judgment record lives, so a log the sandbox could rewrite has to end the session.
@@ -32,6 +32,15 @@ export async function executed<T extends { content: readonly unknown[] }>(tool: 
     const notes = tool === 'bash' ? '' : refusalNotes();
     throw notes ? new Error(`${(error as Error).message}\n${notes}`) : error;
   }
+}
+
+/**
+ * One refusal as the runner reported it, written to the judgment record and kept for the auditor that checks a quota add.
+ * It reaches both even when no single command could claim it, so a refusal without a command is not lost to the check.
+ */
+export function noteRefusal(records: Records, request: Pick<ReturnType<typeof installRequest>, 'noteDenials'>, session: SandboxSession, denial: NetworkDenial) {
+  records.denial(denial.kind, denial.target, denial.code);
+  request.noteDenials(session, [{ ...denial, count: 1 }]);
 }
 
 export default function hiraishi(pi: ExtensionAPI) {
@@ -138,8 +147,8 @@ export default function hiraishi(pi: ExtensionAPI) {
       try {
         // The refusals this request reports belong to this call, so they carry its id and command.
         const { definition: built, refusalNotes } = definitionFor(definition.name, active, active.cwd, signal, () => { networkDenied = true; },
-          denials => records.denials(denials, { tool: definition.name, call: id, ...(command !== undefined ? { command } : {}) }),
-          uses => { for (const use of uses) records.grant('network-use', use.host, { connections: use.connections, lastUsedAt: new Date(use.lastUsedAt).toISOString() }); });
+          denials => { records.denials(denials, { tool: definition.name, call: id, ...(command !== undefined ? { command } : {}) }); request.noteDenials(active, denials); },
+          uses => { for (const use of uses) records.grant('network-use', use.host, { connections: use.connections, lastUsedAt: new Date(use.lastUsedAt).toISOString() }); request.noteUses(active, uses); });
         const result = await executed(definition.name, () => built.execute(id, input as never, signal, onUpdate as never, toolContext), refusalNotes);
         active.assertEpoch(epoch);
         if (active !== current(ctx)) throw new Error('Session changed; discard this result');
@@ -261,7 +270,7 @@ export default function hiraishi(pi: ExtensionAPI) {
       try { records.settings(readFileSync(configPath, 'utf8')); } catch { records.settings(''); }
       hostCommands = config.hostCommands ?? [];
       const active = new SandboxSession(canonicalPath(ctx.cwd), configPath, config, getAgentDir(), delegated, config.maxNetworkMode);
-      active.onDenial = denial => records.denial(denial.kind, denial.target, denial.code);
+      active.onDenial = denial => noteRefusal(records, request, active, denial);
       session = active;
       await active.start();
       records.session('start', active.mode, active.ceilingMode);

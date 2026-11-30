@@ -785,7 +785,7 @@ integration('a refusal to send keeps the reads to that host and still refuses th
 integration('off stops a grant that is still in force', async () => {
   const f = await fixture({ network: { allow: [] } });
   try {
-    f.session.grantNetwork('granted.invalid', Date.now() + 120_000, 'get');
+    f.session.grantNetwork('granted.invalid', Date.now() + 120_000, 'get', 'auditor');
     admitted(await grantFetch(f.session, 'granted.invalid'), 'the grant is live before off');
     await f.session.changeMode('off');
     refusedBecause(await grantFetch(f.session, 'granted.invalid'), 'off refuses the destination whatever grant exists');
@@ -795,7 +795,7 @@ integration('off stops a grant that is still in force', async () => {
 integration('returning to the allowlist restores a grant across a runner rebuild', async () => {
   const f = await fixture({ network: { allow: [] } });
   try {
-    f.session.grantNetwork('granted.invalid', Date.now() + 120_000, 'get');
+    f.session.grantNetwork('granted.invalid', Date.now() + 120_000, 'get', 'auditor');
     admitted(await grantFetch(f.session, 'granted.invalid'), 'the grant is live before the mode changes');
     await f.session.changeMode('off');
     refusedBecause(await grantFetch(f.session, 'granted.invalid'), 'off refuses it');
@@ -807,7 +807,7 @@ integration('returning to the allowlist restores a grant across a runner rebuild
 integration('an expired grant is still reported as expired after a mode change rebuilds the runner', async () => {
   const f = await fixture({ network: { allow: [] } });
   try {
-    f.session.grantNetwork('lapsed.invalid', Date.now() + 2000, 'get');
+    f.session.grantNetwork('lapsed.invalid', Date.now() + 2000, 'get', 'auditor');
     admitted(await grantFetch(f.session, 'lapsed.invalid'), 'the grant is live before it runs out');
     await new Promise(resolve => setTimeout(resolve, 2500));
     // The row is sent to the new runner although it has expired: the row is what tells the refusal apart from a miss.
@@ -817,7 +817,7 @@ integration('an expired grant is still reported as expired after a mode change r
     refusedBecause(result, 'the grant expired');
     // The refusal names the destination, that the grant expired, and the route that still reaches it: asking for the
     // same effect again. `send` is named because an expired send grant is refused the same way.
-    assert.match(result.output, /lapsed\.invalid: the grant for it has expired\. Ask hiraishi_request for the same effect again \(get, or send for the methods that change the remote\) where that tool is available\./);
+    assert.match(result.output, /lapsed\.invalid: the grant for it has expired\. Ask hiraishi_request for the same effect again \(get, or send for the methods that change the remote\) where that tool is available; a get the auditor granted can be extended instead, with the marker 延長 <minutes> and a reason\./);
   } finally { await f.cleanup(); }
 });
 

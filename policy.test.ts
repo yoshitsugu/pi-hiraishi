@@ -673,6 +673,8 @@ test('a refusal report counts the destinations and caps the lines so the command
   assert.doesNotMatch(mixed, /more destinations/);
   // The conditional tool and the one route that still opens a port.
   assert.match(networkDenialActions.expired, /hiraishi_request.*same effect again.*where that tool is available/);
+  // An expired grant says how to keep the window instead of opening a new one: the extension marker, with a reason.
+  assert.match(networkDenialActions.expired, /extended instead, with the marker 延長 <minutes> and a reason/);
   assert.match(networkDenialActions.inherited, /hiraishi_request.*with a reason.*where that tool is available/);
 });
 
