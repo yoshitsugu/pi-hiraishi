@@ -4,19 +4,23 @@ import { homedir, tmpdir } from 'node:os';
 import { dirname, isAbsolute, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { once } from 'node:events';
-import { linkHomeGrants, networkRank, normalizeHost, sandboxPaths, srtPackageRoot, within, type Config, type NetworkGrant, type NetworkMode } from './policy.ts';
+import { linkHomeGrants, networkRank, networkRefusalReport, normalizeHost, sandboxPaths, srtPackageRoot, within, type Config, type NetworkGrant, type NetworkMode } from './policy.ts';
 import type { DenialCount, FileRequest, NetworkDenial, NetworkUse, Request, Response, RunnerInit } from './protocol.ts';
 
 // The directory this package runs from: the runner entry point and the runtime the sandbox must never write to.
 const runtimeRoot = dirname(fileURLToPath(import.meta.url));
+/** The result of one request as the host hands it to a tool: the runner's message, plus what no command could claim. */
+export type ResultMessage = Extract<Response, {type: 'result'}> & { unattributed?: DenialCount[] };
 interface Pending {
-  resolve: (message: Extract<Response, {type: 'result'}>) => void;
+  resolve: (message: ResultMessage) => void;
   reject: (error: Error) => void;
   onData?: (data: Buffer) => void;
   /** The refusals this request caused, handed over before the request settles. */
   onDenials?: (denials: DenialCount[]) => void;
   /** The grants this request used, handed over before the request settles. */
   onUses?: (uses: NetworkUse[]) => void;
+  /** Refusals that belonged to no single running command, counted by destination and reason while this one ran. */
+  unattributed: Map<string, DenialCount>;
   cleanup: () => void;
 }
 // Everything a runner message can mean once the session is up. A refusal is reported to the session as it happens, so it
@@ -27,12 +31,24 @@ export interface RunnerMessageState {
   pending: Map<number, Pending>;
   processes: Map<number, number>;
   onDenial?: (denial: NetworkDenial) => void;
+  /** Whether this session is a child: its refusals end with the line that sends the work back to the caller. */
+  delegated?: boolean;
 }
 export function routeRunnerMessage(message: RunnerNotification, state: RunnerMessageState): void {
   if (message.type === 'spawned') { state.processes.set(message.id, message.pid); return; }
   if (message.type === 'reaped') { state.processes.delete(message.id); return; }
-  // A refusal that belongs to no request: nothing was running, or several commands were.
-  if (message.type === 'denial') { state.onDenial?.(message.denial); return; }
+  // A refusal that belongs to no request: nothing was running, or several commands were. Each command that was running
+  // gets it, marked as belonging to none, so the tool result says why it could not be the command's own.
+  if (message.type === 'denial') {
+    const key = `${message.denial.kind}\t${message.denial.target}\t${message.denial.code}`;
+    for (const pending of state.pending.values()) {
+      const counted = pending.unattributed.get(key) ?? { ...message.denial, count: 0 };
+      counted.count += 1;
+      pending.unattributed.set(key, counted);
+    }
+    state.onDenial?.(message.denial);
+    return;
+  }
   const pending = state.pending.get(message.id);
   if (!pending) return;
   if (message.type === 'data') { pending.onData?.(Buffer.from(message.data, 'base64')); return; }
@@ -42,7 +58,14 @@ export function routeRunnerMessage(message: RunnerNotification, state: RunnerMes
   // command's outcome, and no stack or arrival order is involved.
   if (message.denials?.length) pending.onDenials?.(message.denials);
   if (message.uses?.length) pending.onUses?.(message.uses);
-  message.error ? pending.reject(new Error(message.error)) : pending.resolve(message);
+  // A failed call still carries what it was refused and what no single command could claim: the error text is all the
+  // model sees in that case.
+  const shared = [...pending.unattributed.values()];
+  if (message.error) {
+    const text = message.denials?.length || shared.length ? `${message.error}\n${networkRefusalReport(message.denials ?? [], shared, state.delegated)}` : message.error;
+    return pending.reject(new Error(text));
+  }
+  pending.resolve(shared.length ? { ...message, unattributed: shared } : message);
 }
 export class SandboxSession {
   private runner?: ChildProcess;
@@ -148,10 +171,9 @@ export class SandboxSession {
     this.grants.set(host, grant);
     if (this.state === 'ready' && this.runner?.connected) this.runner.send({ type: 'grant', grant }, () => {});
   }
-  /** The grants still in force, dropping the expired ones. Reading is the only collection they get. */
+  /** The grants still in force. The rows stay after their expiry: a refusal for one of them says so. */
   activeGrants(now = Date.now()): NetworkGrant[] {
-    for (const [host, grant] of this.grants) if (grant.expiresAt <= now) this.grants.delete(host);
-    return [...this.grants.values()];
+    return [...this.grants.values()].filter(grant => grant.expiresAt > now);
   }
   /**
    * Remember a destination the user refused and have the live runner refuse it in every mode, like the deny list. There
@@ -166,7 +188,8 @@ export class SandboxSession {
   /** The destinations the user refused in this session. */
   deniedHosts(): string[] { return [...this.denied]; }
   private sendNetworkState(child: ChildProcess) {
-    for (const grant of this.activeGrants()) child.send({ type: 'grant', grant }, () => {});
+    // Every row, expired ones too: the new runner needs them to tell an expired grant from a destination never granted.
+    for (const grant of this.grants.values()) child.send({ type: 'grant', grant }, () => {});
     for (const host of this.denied) child.send({ type: 'deny', host }, () => {});
   }
   private async failedTransition(error: unknown): Promise<never> {
@@ -244,7 +267,10 @@ export class SandboxSession {
         if (message.type === 'ready') { this.sendNetworkState(child); finish(); return; }
         // A refusal is reported whenever it happens; results of a replaced runner are not.
         if (message.type !== 'denial' && generation !== this.generation) return;
-        routeRunnerMessage(message, { pending: this.pending, processes: this.processes, ...(this.onDenial ? { onDenial: this.onDenial } : {}) });
+        // A refusal is reported whenever it happens, so it reaches the record even for a runner that has just been
+        // replaced; the results of a replaced runner never get here, and a mode change empties the pending requests, so a
+        // refusal has no live request to be attached to either.
+        routeRunnerMessage(message, { pending: this.pending, processes: this.processes, delegated: this.delegated, ...(this.onDenial ? { onDenial: this.onDenial } : {}) });
       });
       child.send({ ...init, paths });
       this.runnerInitialized = true;
@@ -295,11 +321,11 @@ export class SandboxSession {
     if (options.signal?.aborted) return Promise.reject(new Error('Tool execution cancelled'));
     if (request.op === 'bash' && request.timeout !== undefined && (!Number.isFinite(request.timeout) || request.timeout <= 0 || request.timeout > 3600)) return Promise.reject(new Error('Invalid timeout'));
     const id = ++this.nextId; const child = this.runner!;
-    return new Promise<Extract<Response, {type: 'result'}>>((resolve, reject) => {
+    return new Promise<ResultMessage>((resolve, reject) => {
       const cancel = () => { if (child.connected) child.send({ id: ++this.nextId, op: 'cancel', target: id }, () => {}); };
       const cleanup = () => options.signal?.removeEventListener('abort', cancel);
       options.signal?.addEventListener('abort', cancel, { once: true });
-      this.pending.set(id, { resolve, reject, onData: options.onData, onDenials: options.onDenials, onUses: options.onUses, cleanup });
+      this.pending.set(id, { resolve, reject, onData: options.onData, onDenials: options.onDenials, onUses: options.onUses, unattributed: new Map(), cleanup });
       child.send({ ...request, id }, error => { if (error) { this.pending.delete(id); cleanup(); reject(error); } });
     });
   }

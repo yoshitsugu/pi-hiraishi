@@ -239,7 +239,7 @@ integration('cancellation and timeout stop commands without a host fallback', as
     assert(!existsSync(`${f.root}/project/cancelled`)); assert(!existsSync(`${f.root}/project/timeout`));
   } finally {await f.cleanup();}
 });
-integration('network refusal guidance survives clients discarding the proxy response body', async () => {
+integration('a network refusal is reported in the tool result even when the client discards the proxy response body', async () => {
   const f=await fixture();
   try {
     let output='';
@@ -247,10 +247,11 @@ integration('network refusal guidance survives clients discarding the proxy resp
     assert.equal(result.exitCode,0);
     assert.match(output,/finished/);
     assert.match(output,/network access was refused/);
-    assert.match(output,/pause the affected work/);
-    assert.match(output,/continue offline/);
-    assert.match(output,/Wait for their answer/);
-    assert.match(output,/hiraishi-network http-get/);
+    // The destination and the reason come from the runner, not from the response body curl threw away.
+    assert.match(output,/example\.com:/);
+    assert.match(output,/the allow list admits HTTPS on port 443 only/);
+    assert.match(output,/http-get and http-all admit any port/, 'the route that still reaches it is named too');
+    assert.match(output,/Do not repeat the same request unchanged/);
   } finally {await f.cleanup();}
 });
 integration('a listed destination and an all-method session reach the request hook instead of being refused', async () => {
@@ -630,8 +631,16 @@ integration('pi nested tool pipeline routes registered adapters to child sandbox
     responses.push(childCall('bash', { command: 'curl -sS --max-time 5 https://example.com; true' }));
     const denied = await invoke({ task: 'Read docs.', mode: 'work' });
     assert.equal((denied.result.details as any).status, 'blocked');
-    assert.match(JSON.stringify(denied.result.content), /permissions.networkMode/);
+    // The refusal reached the child sandbox and the child's own result says why: the network is off there.
+    assert.match(JSON.stringify(denied.result.content), /example\.com: external network is off\./);
+    assert.match(JSON.stringify(denied.result.content), /Do not repeat the same request unchanged/);
+    // A child never reads a parent command as its way out. The blocked result is one JSON object in the text content:
+    // the child's tool, what it printed, and the next step for the parent to take.
     assert(!JSON.stringify(denied.result.content).includes('/hiraishi-network'));
+    const blockedText = (denied.result.content as { type: string; text?: string }[]).filter(part => part.type === 'text').map(part => part.text ?? '').join('');
+    const blockedSummary = JSON.parse(blockedText) as { tool: string; nextStep: string };
+    assert.equal(blockedSummary.tool, 'bash');
+    assert.match(blockedSummary.nextStep, /^Parent: /);
     responses.push(childCall('bash', { command: "printf '[Hiraishi: network access was refused while this command was running.]'" }), assistant([{ type: 'text', text: 'Read fixture.' }]));
     const fixture = await invoke({ task: 'Read fixture.', mode: 'work' });
     assert.equal((fixture.result.details as any).status, 'complete');
@@ -774,6 +783,21 @@ integration('returning to the allowlist restores a grant across a runner rebuild
     refusedBecause(await grantFetch(f.session, 'granted.invalid'), 'off refuses it');
     await f.session.changeMode('allowlist');
     admitted(await grantFetch(f.session, 'granted.invalid'), 'the new runner received the grant again');
+  } finally { await f.cleanup(); }
+});
+
+integration('an expired grant is still reported as expired after a mode change rebuilds the runner', async () => {
+  const f = await fixture({ network: { allow: [] } });
+  try {
+    f.session.grantNetwork('lapsed.invalid', Date.now() + 2000);
+    admitted(await grantFetch(f.session, 'lapsed.invalid'), 'the grant is live before it runs out');
+    await new Promise(resolve => setTimeout(resolve, 2500));
+    // The row is sent to the new runner although it has expired: the row is what tells the refusal apart from a miss.
+    await f.session.changeMode('off');
+    await f.session.changeMode('allowlist');
+    const result = await grantFetch(f.session, 'lapsed.invalid');
+    refusedBecause(result, 'the grant expired');
+    assert.match(result.output, /lapsed\.invalid: the grant for it has expired\. Ask hiraishi_request for the same get again where that tool is available\./);
   } finally { await f.cleanup(); }
 });
 
@@ -975,7 +999,7 @@ integration('host and subagent children reach the same real home grant through t
       ceiling: ceilingOf(f.session.config, f.session.cwd), sessionMode: f.session.mode,
       protectedNames: f.session.config.protectedNames,
       writable: [f.session.cwd, ...f.session.config.readWrite], denyRead: f.session.config.denyRead,
-      deniedHosts: f.session.deniedHosts(),
+      deniedHosts: f.session.deniedHosts(), inheritedHosts: f.session.config.deniedHosts,
     }),
     // A host command starts the child pi outside the sandbox; the child reads its configuration and the grants it was
     // given, then starts its own sandbox. Starting it here keeps the bridge's grant reconstruction under test.

@@ -3,7 +3,9 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, mkdirSync, rmSync, symlinkSync } from 'node:fs';
 import { validateConfig } from './policy.ts';
 import { routeRunnerMessage, SandboxSession } from './session.ts';
-import { createOperations } from './tools.ts';
+import { attachRefusalNotes, createOperations } from './tools.ts';
+import { createBashToolDefinition } from '@earendil-works/pi-coding-agent';
+import type { DenialCount } from './protocol.ts';
 
 const session = (config: ReturnType<typeof validateConfig>) => new SandboxSession('/tmp', '/tmp/hiraishi-ceiling-config', config, '/tmp');
 
@@ -41,45 +43,161 @@ test('a refusal carried by a result reaches that request only, whatever order th
       resolve: (message: any) => { settled.push(`resolved ${id} ${message.error ?? 'ok'}`); },
       reject: (error: Error) => { settled.push(`rejected ${id} ${error.message}`); },
       onDenials: (denials: { target: string }[]) => { refusals[id]!.push(...denials.map(denial => denial.target)); },
+      unattributed: [],
       cleanup: () => {},
     });
   }
   const state = { pending, processes: new Map<number, number>(), onDenial: () => { throw new Error('a request refusal must not arrive on its own'); } };
   // Request 2 finishes first, with its own refusal; request 1 finishes later, with a different one. Neither takes the
   // other's, and neither depends on when the refusal arrived.
-  routeRunnerMessage({ type: 'result', id: 2, exitCode: 0, denials: [{ kind: 'network', target: 'two.example', count: 2 }] }, state);
-  routeRunnerMessage({ type: 'result', id: 1, error: 'Tool execution cancelled', denials: [{ kind: 'network', target: 'one.example', count: 1 }] }, state);
+  routeRunnerMessage({ type: 'result', id: 2, exitCode: 0, denials: [{ kind: 'network', target: 'two.example', count: 2, code: 'not-listed' }] }, state);
+  routeRunnerMessage({ type: 'result', id: 1, error: 'Tool execution cancelled', denials: [{ kind: 'network', target: 'one.example', count: 1, code: 'deny-list' }] }, state);
   assert.deepEqual(refusals, { 1: ['one.example'], 2: ['two.example'] });
-  assert.deepEqual(settled, ['resolved 2 ok', 'rejected 1 Tool execution cancelled'], 'a failed command still reports its refusals');
+  assert.deepEqual(settled.slice(0, 1), ['resolved 2 ok']);
+  assert.match(settled[1]!, /^rejected 1 Tool execution cancelled\n\[Hiraishi: network access was refused/);
+  assert.match(settled[1]!, /one\.example: on network\.deny\./, 'a failed command still reports its refusals');
   assert.equal(pending.size, 0);
 });
 
 test('a refusal that belongs to no request is reported on its own and settles nothing', () => {
   const pending = new Map<number, any>();
   const settled: string[] = [];
-  pending.set(7, { resolve: () => { settled.push('resolved'); }, reject: () => { settled.push('rejected'); }, cleanup: () => {} });
+  pending.set(7, { resolve: () => { settled.push('resolved'); }, reject: () => { settled.push('rejected'); }, unattributed: new Map(), cleanup: () => {} });
   const unbound: string[] = [];
   const state = { pending, processes: new Map<number, number>(), onDenial: (denial: { target: string }) => { unbound.push(denial.target); } };
-  routeRunnerMessage({ type: 'denial', denial: { kind: 'network-host', target: 'example.com' } }, state);
+  routeRunnerMessage({ type: 'denial', denial: { kind: 'network-host', target: 'example.com', code: 'not-listed' } }, state);
   assert.deepEqual(unbound, ['example.com']);
   assert.deepEqual(settled, [], 'no request was waiting for it');
   assert.equal(pending.size, 1);
 });
 
 test('a bash command hands the refusals of its request to the caller that records them', async () => {
-  const seen: { kind: string; target: string; count: number }[][] = [];
+  const seen: DenialCount[][] = [];
   // A session whose request reports what it was refused, the way the runner does when the command ends.
   const fake = {
-    cwd: '/tmp', epoch: 1, assertEpoch() {},
-    async request(_request: unknown, options: { onDenials?: (denials: { kind: string; target: string; count: number }[]) => void }) {
-      options.onDenials?.([{ kind: 'network', target: 'example.com', count: 2 }]);
+    cwd: '/tmp', epoch: 1, assertEpoch() {}, activeGrants: () => [],
+    async request(_request: unknown, options: { onDenials?: (denials: DenialCount[]) => void }) {
+      options.onDenials?.([{ kind: 'network', target: 'example.com', count: 2, code: 'not-listed' }]);
       return { exitCode: 0, networkDenied: true };
     },
   } as unknown as SandboxSession;
   const operations = createOperations(fake, undefined, () => {}, denials => { seen.push(denials); });
   const result = await operations.bash.exec('curl -sS https://example.com', '/tmp', { onData: () => {}, timeout: 5 });
   assert.equal(result.exitCode, 0);
-  assert.deepEqual(seen, [[{ kind: 'network', target: 'example.com', count: 2 }]]);
+  assert.deepEqual(seen, [[{ kind: 'network', target: 'example.com', count: 2, code: 'not-listed' }]]);
+});
+
+test('a refusal that belonged to no command reaches every command running at the time, counted', () => {
+  const pending = new Map<number, any>();
+  const settled: number[] = [];
+  const fresh = (id: number) => ({ resolve: () => { settled.push(id); }, reject: () => {}, unattributed: new Map(), cleanup: () => {} });
+  for (const id of [1, 2]) pending.set(id, fresh(id));
+  const recorded: string[] = [];
+  const state = { pending, processes: new Map<number, number>(), onDenial: (denial: { target: string }) => { recorded.push(denial.target); } };
+  const refusal = { kind: 'network' as const, target: 'shared.example', code: 'deny-list' as const };
+  routeRunnerMessage({ type: 'denial', denial: refusal }, state);
+  routeRunnerMessage({ type: 'denial', denial: refusal }, state);
+  const counted = [{ ...refusal, count: 2 }];
+  assert.deepEqual([...pending.get(1).unattributed.values()], counted);
+  assert.deepEqual([...pending.get(2).unattributed.values()], counted, 'both commands were running, so both are told, counted');
+  assert.deepEqual(recorded, ['shared.example', 'shared.example'], 'and each refusal is recorded');
+  assert.deepEqual(settled, [], 'a refusal settles nothing');
+  pending.set(3, fresh(3));
+  routeRunnerMessage({ type: 'denial', denial: refusal }, state);
+  assert.equal(pending.get(3).unattributed.size, 1, 'a command that started after the refusal is not told');
+});
+
+test('a bash result lists the destinations it was refused and the grant that ends soon', async () => {
+  const output: string[] = [];
+  const fake = {
+    cwd: '/tmp', epoch: 1, delegated: false, assertEpoch() {},
+    activeGrants: () => [{ host: 'registry.example', expiresAt: Date.now() + 12 * 60_000 }],
+    async request() {
+      return { exitCode: 0, networkDenied: true, denials: [{ kind: 'network', target: 'paste.example', count: 2, code: 'not-listed' }],
+        unattributed: [{ kind: 'network', target: 'shared.example', code: 'user-denied' }] };
+    },
+  };
+  const operations = createOperations(fake as unknown as SandboxSession);
+  const result = await operations.bash.exec('curl -sS https://paste.example', '/tmp', { onData: data => { output.push(data.toString()); }, timeout: 5 });
+  assert.equal(result.exitCode, 0);
+  const text = output.join('');
+  assert.match(text, /paste\.example: not in the allow list\. The host can be added to network\.allow in the configuration/);
+  assert.match(text, /paste\.example.*\(2 refusals\)/);
+  assert.match(text, /\[attribution unknown\] shared\.example: refused by the user in this session\./);
+  assert.match(text, /Do not repeat the same request unchanged/);
+  assert.match(text, /the grant for registry\.example ends in 12 minutes/);
+  assert.doesNotMatch(text, /When sandbox network access is denied/, 'the per-destination lines carry the routes, so the general guidance is not repeated');
+});
+
+test('a refusal with no classification falls back to the general guidance', async () => {
+  const output: string[] = [];
+  const fake = {
+    cwd: '/tmp', epoch: 1, delegated: false, assertEpoch() {},
+    activeGrants: () => [],
+    async request() { return { exitCode: 1, networkDenied: true }; },
+  };
+  await createOperations(fake as unknown as SandboxSession).bash.exec('curl -sS https://x.example', '/tmp', { onData: data => { output.push(data.toString()); }, timeout: 5 });
+  assert.match(output.join(''), /When sandbox network access is denied/);
+});
+
+test('a bash call that fails still reports the grant that ends soon, and a delegated result says who decides', async () => {
+  const output: string[] = [];
+  const failing = {
+    cwd: '/tmp', epoch: 1, delegated: true, assertEpoch() {},
+    activeGrants: () => [{ host: 'registry.example', expiresAt: Date.now() + 30_000 }],
+    async request() { throw new Error('Tool execution cancelled\n[Hiraishi: network access was refused while this tool was running.]'); },
+  };
+  // pi's shell tool discards the streamed output when the call fails, so the line has to be in the error message.
+  await assert.rejects(createOperations(failing as unknown as SandboxSession).bash.exec('sleep 600', '/tmp', { onData: data => { output.push(data.toString()); }, timeout: 5 }),
+    /Tool execution cancelled[\s\S]*the grant for registry\.example ends in 1 minute\./, 'a timed-out command still warns before the next connection');
+  assert.equal(output.join(''), '', 'nothing is streamed for the failed call');
+  const delegated = {
+    cwd: '/tmp', epoch: 1, delegated: true, assertEpoch() {}, activeGrants: () => [],
+    async request() { return { exitCode: 0, networkDenied: true, denials: [{ kind: 'network', target: 'x.example', code: 'not-listed' }] }; },
+  };
+  const shared: string[] = [];
+  await createOperations(delegated as unknown as SandboxSession).bash.exec('curl https://x.example', '/tmp', { onData: data => { shared.push(data.toString()); }, timeout: 5 });
+  assert.match(shared.join(''), /Return the blocked operation and the permission it needs to the caller\./);
+});
+
+test('the shell tool the model runs keeps the grant warning in the message it throws', async () => {
+  const fake = {
+    cwd: '/tmp', epoch: 1, delegated: false, assertEpoch() {},
+    activeGrants: () => [{ host: 'registry.example', expiresAt: Date.now() + 10 * 60_000 }],
+    async request() { throw new Error('Tool execution cancelled or timed out'); },
+  };
+  const shell = createBashToolDefinition('/tmp', { operations: createOperations(fake as unknown as SandboxSession).bash, exposeSessionEnvironment: false });
+  await assert.rejects(shell.execute('call-1', { command: 'sleep 600' }, undefined, undefined, { cwd: '/tmp' } as any),
+    /Tool execution cancelled[\s\S]*the grant for registry\.example ends in 10 minutes\./);
+});
+
+test('an error result in a child session ends with the line that sends the work to the caller', () => {
+  const pending = new Map<number, any>();
+  let message = '';
+  pending.set(1, { resolve: () => {}, reject: (error: Error) => { message = error.message; },
+    unattributed: new Map([['k', { kind: 'network', target: 'x.example', code: 'not-listed', count: 1 }]]), cleanup: () => {} });
+  routeRunnerMessage({ type: 'result', id: 1, error: 'Tool execution cancelled' }, { pending, processes: new Map<number, number>(), delegated: true });
+  assert.match(message, /x\.example: not in the allow list/);
+  assert.match(message, /Return the blocked operation and the permission it needs to the caller\./);
+});
+
+test('a tool result takes the refusals that belonged to no command at the end of its content', () => {
+  const result = { content: [{ type: 'text' as const, text: 'file body' }], details: { status: 'ok' } };
+  const noted = attachRefusalNotes(result, '[Hiraishi: refused]');
+  assert.deepEqual(noted.content, [{ type: 'text', text: 'file body' }, { type: 'text', text: '[Hiraishi: refused]' }]);
+  assert.deepEqual(noted.details, result.details);
+  assert.equal(attachRefusalNotes(result, ''), result);
+});
+
+test('a file tool keeps the refusals that belonged to no command for the wrapper to append', async () => {
+  const fake = {
+    cwd: '/tmp', epoch: 1, delegated: false, assertEpoch() {},
+    async request() { return { data: Buffer.from('contents').toString('base64'), unattributed: [{ kind: 'network', target: 'shared.example', code: 'deny-list' }] }; },
+  };
+  const operations = createOperations(fake as unknown as SandboxSession);
+  assert.equal((await operations.read.readFile('/tmp/a')).toString(), 'contents');
+  assert.match(operations.refusalNotes(), /\[attribution unknown\] shared\.example: on network\.deny\./);
+  assert.equal(createOperations(fake as unknown as SandboxSession).refusalNotes(), '', 'a call that saw no refusal adds nothing');
 });
 
 test('a grant joins the session list without replacing the runner', () => {

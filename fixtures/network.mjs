@@ -91,9 +91,10 @@ try {
       assert.equal(post.status,mode==='http-get'?403:200);assert.equal(post.reused,true);
       if(mode==='http-get') {
         assert.match(post.body,/network mode http-get/);
-        assert.match(post.body,/pause the affected work/);
-        assert.match(post.body,/continue offline/);
-        assert.match(post.body,/http-all/);
+        // The reason and the next step travel in the body, whatever the guidance says word for word: the method that was
+        // refused, and a closing that never asks the model to wait on the user.
+        assert.match(post.body,/POST is not allowed; only GET and HEAD are admitted/);
+        assert.match(post.body,/never change permissions yourself, and do not repeat the same request unchanged/i);
       }
       for(const method of ['PUT','DELETE']) {
         const next=await tlsAgent();

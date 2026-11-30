@@ -7,17 +7,32 @@ import {
 } from '@earendil-works/pi-coding-agent';
 import { canonicalPath, ceilingOf, ceilingViolations, isNetworkMode, loadConfig, mergeGrants, NETWORK_DENIAL_GUIDANCE, ObsoleteSettingError, parseGrants, restrictGrants, startedByCaller, within, type Config, type NetworkMode } from './policy.ts';
 import { SandboxSession } from './session.ts';
-import { createOperations } from './tools.ts';
+import { attachRefusalNotes, createOperations } from './tools.ts';
 import { installSubagent } from './subagent.ts';
 import { installHostBridge, HOST_TOOL } from './host-bridge.ts';
 import { installRequest, REQUEST_TOOL } from './request.ts';
 import { SubagentSandboxes } from './subagent-sandbox.ts';
 import { installFooter } from './footer.ts';
-import type { NetworkUse } from './protocol.ts';
+import type { DenialCount, NetworkUse } from './protocol.ts';
 import { Records } from './records.ts';
 
 // The session log is where the judgment record lives, so a log the sandbox could rewrite has to end the session.
 class SessionLogError extends Error {}
+
+/**
+ * Run one tool body and attach the refusals that belonged to no single command. A file tool has nowhere to print them
+ * while it runs, and a failed call has no result to append to, so there they go into the error message. (bash prints
+ * them as it runs and puts the ones a failed call kept into the error message itself.)
+ */
+export async function executed<T extends { content: readonly unknown[] }>(tool: string, run: () => Promise<T>, refusalNotes: () => string): Promise<T> {
+  try {
+    const result = await run();
+    return tool === 'bash' ? result : attachRefusalNotes(result, refusalNotes());
+  } catch (error) {
+    const notes = tool === 'bash' ? '' : refusalNotes();
+    throw notes ? new Error(`${(error as Error).message}\n${notes}`) : error;
+  }
+}
 
 export default function hiraishi(pi: ExtensionAPI) {
   const configPath = resolve(process.env.HIRAISHI_CONFIG ?? join(getAgentDir(), 'hiraishi', 'config.json'));
@@ -32,7 +47,7 @@ export default function hiraishi(pi: ExtensionAPI) {
   // not offer the session-log API at all) records nothing and has no log to protect.
   let sessionLog: string | undefined;
   let recordFailureShown = false;
-  const children = new SubagentSandboxes(undefined, (child, denial) => records.denial(denial.kind, denial.target, `network mode ${child.mode}`));
+  const children = new SubagentSandboxes(undefined, (_child, denial) => records.denial(denial.kind, denial.target, denial.code));
   const sourcePath = fileURLToPath(import.meta.url);
   const schemas = new Map<string, object>();
   const owns = (name: string) => {
@@ -89,16 +104,19 @@ export default function hiraishi(pi: ExtensionAPI) {
     throw new Error('Hiraishi permission request refused by the user');
   };
   const definitionFor = (name: string, active: SandboxSession, cwd: string, signal?: AbortSignal, onNetworkDenied?: () => void,
-    onDenials?: (denials: { kind: string; target: string; count: number }[]) => void,
+    onDenials?: (denials: DenialCount[]) => void,
     onUses?: (uses: NetworkUse[]) => void) => {
-    const op = createOperations(active, signal, onNetworkDenied, onDenials, onUses);
-    switch (name) {
-      case 'read': return createReadToolDefinition(cwd, { operations: op.read });
-      case 'write': return createWriteToolDefinition(cwd, { operations: op.write });
-      case 'edit': return createEditToolDefinition(cwd, { operations: op.edit });
-      case 'bash': return createBashToolDefinition(cwd, { operations: op.bash, exposeSessionEnvironment: false });
-      default: throw new Error(`Unsupported tool: ${name}`);
-    }
+    const operations = createOperations(active, signal, onNetworkDenied, onDenials, onUses);
+    const definition: ToolDefinition<any, any, any> = (() => {
+      switch (name) {
+        case 'read': return createReadToolDefinition(cwd, { operations: operations.read });
+        case 'write': return createWriteToolDefinition(cwd, { operations: operations.write });
+        case 'edit': return createEditToolDefinition(cwd, { operations: operations.edit });
+        case 'bash': return createBashToolDefinition(cwd, { operations: operations.bash, exposeSessionEnvironment: false });
+        default: throw new Error(`Unsupported tool: ${name}`);
+      }
+    })();
+    return { definition, refusalNotes: operations.refusalNotes };
   };
   // Only bash carries a command, and a nested call may carry no input at all, so nothing is read without checking.
   const commandOf = (input: unknown): string | undefined => {
@@ -119,10 +137,10 @@ export default function hiraishi(pi: ExtensionAPI) {
       records.enter(id, definition.name, command);
       try {
         // The refusals this request reports belong to this call, so they carry its id and command.
-        const result = await definitionFor(definition.name, active, active.cwd, signal, () => { networkDenied = true; },
-          denials => records.denials(denials, { tool: definition.name, call: id, ...(command !== undefined ? { command } : {}) }, `network mode ${active.mode}`),
-          uses => { for (const use of uses) records.grant('network-use', use.host, { connections: use.connections, lastUsedAt: new Date(use.lastUsedAt).toISOString() }); })
-          .execute(id, input as never, signal, onUpdate as never, toolContext);
+        const { definition: built, refusalNotes } = definitionFor(definition.name, active, active.cwd, signal, () => { networkDenied = true; },
+          denials => records.denials(denials, { tool: definition.name, call: id, ...(command !== undefined ? { command } : {}) }),
+          uses => { for (const use of uses) records.grant('network-use', use.host, { connections: use.connections, lastUsedAt: new Date(use.lastUsedAt).toISOString() }); });
+        const result = await executed(definition.name, () => built.execute(id, input as never, signal, onUpdate as never, toolContext), refusalNotes);
         active.assertEpoch(epoch);
         if (active !== current(ctx)) throw new Error('Session changed; discard this result');
         return networkDenied ? { ...result, details: { ...result.details, networkDenied: true } } : result;
@@ -145,6 +163,7 @@ export default function hiraishi(pi: ExtensionAPI) {
         protectedNames: parent.config.protectedNames,
         writable: [parent.cwd, ...parent.config.readWrite], denyRead: parent.config.denyRead,
         deniedHosts: parent.deniedHosts(),
+        inheritedHosts: parent.config.deniedHosts,
       };
     },
     records,
@@ -242,7 +261,7 @@ export default function hiraishi(pi: ExtensionAPI) {
       try { records.settings(readFileSync(configPath, 'utf8')); } catch { records.settings(''); }
       hostCommands = config.hostCommands ?? [];
       const active = new SandboxSession(canonicalPath(ctx.cwd), configPath, config, getAgentDir(), delegated, config.maxNetworkMode);
-      active.onDenial = denial => records.denial(denial.kind, denial.target, `network mode ${active.mode}`);
+      active.onDenial = denial => records.denial(denial.kind, denial.target, denial.code);
       session = active;
       await active.start();
       records.session('start', active.mode, active.ceilingMode);

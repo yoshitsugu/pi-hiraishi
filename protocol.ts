@@ -1,4 +1,4 @@
-import type { Config, NetworkGrant, NetworkMode, SandboxPathSets } from './policy.ts';
+import type { Config, NetworkGrant, NetworkMode, NetworkRefusal, SandboxPathSets } from './policy.ts';
 export interface RunnerInit {
   cwd: string; configPath: string; config: Config; mode: NetworkMode; runtimeRoot: string; srtRoot: string;
   paths: SandboxPathSets; temp: string; home: string; agentDir: string; delegated?: boolean;
@@ -8,8 +8,8 @@ export type FileRequest = { op: FileOperation; path: string; content?: string };
 export type Request = { id: number; op: 'bash'; command: string; timeout?: number } |
   ({ id: number } & FileRequest) |
   { id: number; op: 'cancel'; target: number } | { id: number; op: 'shutdown' };
-/** A network refusal the sandbox reported, with the destination it was for. */
-export type NetworkDenial = { kind: 'network' | 'network-host'; target: string };
+/** A network refusal the sandbox reported, with the destination and the classification of the rule that refused it. */
+export type NetworkDenial = NetworkRefusal & { kind: 'network' | 'network-host' };
 /** A grant the host hands to a live runner. Request messages carry no `type`, so this cannot be mistaken for one. */
 export type GrantMessage = { type: 'grant'; grant: NetworkGrant };
 /** A destination the user refused; the runner refuses it in every mode until the session ends. */

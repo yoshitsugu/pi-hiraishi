@@ -3,7 +3,7 @@ import { statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { isAbsolute } from 'node:path';
 import type { ExtensionAPI, ExtensionToolContext, ToolInfo } from '@earendil-works/pi-coding-agent';
-import { canonicalPath, ceilingViolations, exceedsNetworkCeiling, HOST_LIST_LIMIT, networkRank, parseGrants, within, type Ceiling, type Config, type Grants, type HostCommand, type HostOperation, type NetworkMode } from './policy.ts';
+import { canonicalPath, ceilingViolations, exceedsNetworkCeiling, inheritedRefusals, INHERITED_LIST_LIMIT, networkRank, parseGrants, within, type Ceiling, type Config, type Grants, type HostCommand, type HostOperation, type NetworkMode } from './policy.ts';
 import type { Records } from './records.ts';
 
 export const HOST_TOOL = 'hiraishi_host';
@@ -18,6 +18,8 @@ export interface HostScope {
   denyRead: string[];
   /** Destinations the user refused in this session; a child bounces a first request for them. */
   deniedHosts: string[];
+  /** Destinations the user refused in the session that started this one; they travel on to a grandchild. */
+  inheritedHosts: string[];
 }
 export interface HostExec { (bin: string, args: string[], options: { timeout: number; cwd: string; env?: string[]; signal?: AbortSignal }): Promise<{ output: string; failed: boolean; aborted?: boolean }> }
 export interface HostOptions {
@@ -304,6 +306,13 @@ export function installHostBridge(pi: ExtensionAPI, options: HostOptions) {
   // The child reads its own config baseline, so every delegated grant is intersected with it and rewritten as an exact
   // set. That keeps the child inside this session even when the caller used replace, and it never widens the ceiling.
   const childGrants = (requested: Grants | undefined, scope: HostScope, request: Request, networkCeiling: NetworkMode, workspace?: string) => {
+    // The refusals travel whole or not at all: silently dropping the newest ones would let a child ask again for a
+    // destination this session's user refused. More than one argv element can carry is a fault, so the child does not start.
+    // Both lists travel: what this session refused and what it inherited from its own parent, so the rule reaches a
+    // grandchild as well.
+    const refused = inheritedRefusals(scope.inheritedHosts, scope.deniedHosts);
+    if (refused.length > INHERITED_LIST_LIMIT)
+      throw new Refused(`This session refused ${refused.length} destinations, more than the ${INHERITED_LIST_LIMIT} a child can carry; start a new session to delegate.`);
     if (requested?.hostCommands !== undefined)
       throw new Error('Invalid {grants}: hostCommands cannot be selected by the caller; only commands marked delegable in the configuration are passed to a child.');
     const baseline = options.baseline();
@@ -329,7 +338,7 @@ export function installHostBridge(pi: ExtensionAPI, options: HostOptions) {
       noHostCommands: true,
       ...(delegable.length ? { hostCommands: delegable } : {}),
       parent: { protectedNames: [...new Set(scope.protectedNames)] },
-      ...(scope.deniedHosts.length ? { deniedHosts: scope.deniedHosts.slice(0, HOST_LIST_LIMIT) } : {}),
+      ...(refused.length ? { deniedHosts: refused } : {}),
     });
   };
 
@@ -433,10 +442,6 @@ export function installHostBridge(pi: ExtensionAPI, options: HostOptions) {
     }
     if (used.has('{grants}')) {
       values.set('{grants}', [childGrants(requested, scope, request, childCeiling, workspace)]);
-      // The list is capped where it is built, so the child's parser never sees more than it accepts; the destinations
-      // beyond the cap stay refused in this session and are only missing from what the child was told.
-      const dropped = scope.deniedHosts.length - Math.min(scope.deniedHosts.length, HOST_LIST_LIMIT);
-      if (dropped > 0) records?.grant('network-denied-hosts', commandName, { carried: HOST_LIST_LIMIT, dropped });
     }
     if (cwd !== undefined) values.set('{cwd}', [cwd]);
     const argv = template.flatMap(entry => {

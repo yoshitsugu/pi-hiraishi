@@ -40,6 +40,16 @@ test('a child that starts in allowlist mode uses the session destination lists',
   assert.deepEqual(h.created[0]!.config.networkDeny, ['tracker.example']);
 });
 
+test('a child inherits the parent destinations and the destinations the parent refused', async () => {
+  const h = harness();
+  const inherited = Array.from({ length: 40 }, (_, index) => `inherited-${index}.example`);
+  const refused = Array.from({ length: 30 }, (_, index) => `refused-${index}.example`);
+  h.parent.config.deniedHosts = inherited;
+  h.parent.deniedHosts = () => [...refused, 'refused-0.example'];
+  await h.sandboxes.open(h.parent, h.ctx, defaults, new AbortController().signal);
+  assert.deepEqual(h.created[0]!.config.deniedHosts, [...inherited, ...refused]);
+});
+
 test('separate children retain denies but do not inherit parent grants or leak scope', async () => {
   const h = harness();
   const first = await h.sandboxes.open(h.parent, h.ctx, defaults, new AbortController().signal);

@@ -36,6 +36,9 @@ export class Records {
   // Refusals are counted, not written one by one: a command that is refused a thousand times is one entry with a count.
   private counts = new Map<string, { attribution: Attribution; count: number; items: Map<string, { denied: string; target: string; reason: string; count: number }> }>();
 
+  // One destination is one item: the same host refused for two reasons is two items, in either record path.
+  private static itemKey(item: { denied: string; target: string; reason: string }) { return `${item.denied}\t${item.target}\t${item.reason}`; }
+
   /** The sink is what makes recording possible at all; without one (--no-session) entries are dropped. */
   attach(sink: RecordsSink) { this.sink = sink; this.calls.clear(); this.counts.clear(); }
   detach() { this.sink = undefined; this.calls.clear(); this.counts.clear(); }
@@ -100,24 +103,26 @@ export class Records {
       this.write('denial', { count: 1, items: [item] }, attribution);
       return;
     }
-    const key = JSON.stringify(attribution);
-    const bucket = this.counts.get(key) ?? { attribution, count: 0, items: new Map() };
-    const counted = bucket.items.get(`${item.denied}\t${item.target}`) ?? { ...item, count: 0 };
+    const bucketKey = JSON.stringify(attribution);
+    const bucket = this.counts.get(bucketKey) ?? { attribution, count: 0, items: new Map() };
+    const itemKey = Records.itemKey(item);
+    const counted = bucket.items.get(itemKey) ?? { ...item, count: 0 };
     counted.count += 1;
-    bucket.items.set(`${item.denied}\t${item.target}`, counted);
+    bucket.items.set(itemKey, counted);
     bucket.count += 1;
-    this.counts.set(key, bucket);
+    this.counts.set(bucketKey, bucket);
   }
 
   /**
    * Record the refusals one request reported, counted, with the attribution of the call that made it. A request says
-   * which refusals it caused, so nothing here depends on when they arrive.
+   * which refusals it caused, so nothing here depends on when they arrive. Each refusal carries the short
+   * classification of the rule that refused it; the mode is already in the session records.
    */
-  denials(entries: readonly { kind: string; target: string; count: number }[], who: Attribution | {}, reason: string) {
+  denials(entries: readonly { kind: string; target: string; count: number; code: string }[], who: Attribution | {}) {
     for (const entry of entries) {
       const attribution = this.normalize(who);
       const item = {
-        denied: recordText(entry.kind, 64), target: recordText(entry.target), reason: recordText(reason), count: Math.max(1, Math.round(entry.count)),
+        denied: recordText(entry.kind, 64), target: recordText(entry.target), reason: recordText(entry.code), count: Math.max(1, Math.round(entry.count)),
       };
       const running = typeof attribution.call === 'string' && attribution.call !== '' && this.calls.has(attribution.call);
       if (!running) {
@@ -126,7 +131,7 @@ export class Records {
       }
       const key = JSON.stringify(attribution);
       const bucket = this.counts.get(key) ?? { attribution, count: 0, items: new Map() };
-      const itemKey = `${item.denied}\t${item.target}`;
+      const itemKey = Records.itemKey(item);
       const counted = bucket.items.get(itemKey) ?? { ...item, count: 0 };
       counted.count += item.count;
       bucket.items.set(itemKey, counted);

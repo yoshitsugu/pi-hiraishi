@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from 'node:fs';
-import hiraishi from './hiraishi.ts';
+import hiraishi, { executed } from './hiraishi.ts';
 import type { ExtensionAPI } from '@earendil-works/pi-coding-agent';
 
 function harness(flags: Record<string, string | boolean> = {}, session: { file?: string; dir?: string; noSessionManager?: boolean } = {}) {
@@ -26,14 +26,27 @@ function harness(flags: Record<string, string | boolean> = {}, session: { file?:
   hiraishi(pi);
   return { handlers, tools, commands, notices, ctx, flagDefs, flagValues, counters, entries };
 }
+test('a file tool result takes the refusals that belonged to no command, and a failed call keeps them in its error', async () => {
+  const body = { content: [{ type: 'text' as const, text: 'file body' }], details: { status: 'ok' } };
+  const noted = await executed('read', async () => body, () => '[Hiraishi: refused]');
+  assert.deepEqual(noted.content.map(part => part.text), ['file body', '[Hiraishi: refused]']);
+  assert.deepEqual(noted.details, body.details);
+  // A failed call has no result to append to: the notes travel in the error message instead.
+  await assert.rejects(executed('edit', async () => { throw new Error('EACCES: write failed'); },
+    () => '[Hiraishi: refused]'), /EACCES: write failed\n\[Hiraishi: refused\]/);
+  // bash prints its own lines as it runs; the wrapper leaves its result alone.
+  const bash = await executed('bash', async () => body, () => '[Hiraishi: refused]');
+  assert.equal(bash, body);
+});
+
 test('extension replaces all basic tools and exposes network changes only as a human command', () => {
   const h=harness();
   assert.deepEqual([...h.tools.keys()],['read','write','edit','bash','hiraishi_subagent','hiraishi_host','hiraishi_request']);
   assert(h.commands.has('hiraishi-network'));
   const guidance=h.tools.get('bash').promptGuidelines.join(' ');
-  assert.match(guidance,/pause the affected work/);
-  assert.match(guidance,/continue offline/);
-  assert.match(guidance,/Wait for their answer/);
+  assert.match(guidance,/network\.allow/);
+  assert.match(guidance,/hiraishi_request/);
+  assert.match(guidance,/never change permissions yourself/);
   assert(!h.tools.has('hiraishi_review'));
   assert(!h.tools.has('hiraishi-network'));
   for(const event of ['session_before_switch','session_before_fork','session_before_tree','session_shutdown','session_start','session_tree','user_bash']) assert(h.handlers.has(event));

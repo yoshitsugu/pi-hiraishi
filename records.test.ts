@@ -48,9 +48,9 @@ test('the refusals a request reports are counted and attributed to the call that
   records.enter('call-9/1/1', 'bash', 'curl -sS https://example.com');
   // The request itself says what it was refused, so nothing depends on when it arrived.
   records.denials([
-    { kind: 'network', target: 'example.com', count: 3 },
-    { kind: 'network', target: 'other.example', count: 1 },
-  ], { tool: 'bash', call: 'call-9/1/1', command: 'curl -sS https://example.com' }, 'network mode off');
+    { kind: 'network', target: 'example.com', count: 3, code: 'not-listed' },
+    { kind: 'network', target: 'other.example', count: 1, code: 'deny-list' },
+  ], { tool: 'bash', call: 'call-9/1/1', command: 'curl -sS https://example.com' });
   assert.equal(entries.length, 0, 'the call writes its refusals when it ends');
   records.leave('call-9/1/1');
   const denial = entries[0]!;
@@ -59,10 +59,25 @@ test('the refusals a request reports are counted and attributed to the call that
   assert.equal(denial.command, 'curl -sS https://example.com');
   assert.equal(denial.count, 4);
   assert.deepEqual(denial.items, [
-    { denied: 'network', target: 'example.com', reason: 'network mode off', count: 3 },
-    { denied: 'network', target: 'other.example', reason: 'network mode off', count: 1 },
-  ]);
+    { denied: 'network', target: 'example.com', reason: 'not-listed', count: 3 },
+    { denied: 'network', target: 'other.example', reason: 'deny-list', count: 1 },
+  ], 'each refusal keeps its own classification: the mode is in the session records');
   records.leave('call-9/1');
+});
+
+test('two reasons for the same destination stay two counted items', () => {
+  const { records, entries } = collector();
+  records.enter('call-1', 'bash', 'curl http://a.example; curl https://a.example');
+  records.denials([
+    { kind: 'network', target: 'a.example', count: 1, code: 'port' },
+    { kind: 'network', target: 'a.example', count: 2, code: 'not-listed' },
+  ], { tool: 'bash', call: 'call-1' });
+  records.leave('call-1');
+  assert.deepEqual(entries[0]!.items, [
+    { denied: 'network', target: 'a.example', reason: 'port', count: 1 },
+    { denied: 'network', target: 'a.example', reason: 'not-listed', count: 2 },
+  ]);
+  assert.equal(entries[0]!.count, 3);
 });
 
 test('a call that is refused many times is one entry with a count, and the target list is capped', () => {
@@ -193,7 +208,7 @@ test('a refusal is read by what it says, whatever order the records were written
   // about the subagent is written after the one about the command.
   records.enter('call-9/1', 'hiraishi_subagent');
   records.enter('call-9/1/1', 'bash', 'curl -sS https://example.com');
-  records.denials([{ kind: 'network', target: 'example.com', count: 1 }], { tool: 'bash', call: 'call-9/1/1', command: 'curl -sS https://example.com' }, 'network mode off');
+  records.denials([{ kind: 'network', target: 'example.com', count: 1, code: 'not-listed' }], { tool: 'bash', call: 'call-9/1/1', command: 'curl -sS https://example.com' });
   records.leave('call-9/1/1');
   records.denial('subagent', 'bash', 'blocked');
   records.leave('call-9/1');

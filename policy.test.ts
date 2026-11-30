@@ -1,8 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { chmodSync, existsSync, mkdtempSync, mkdirSync, readdirSync, readlinkSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
-import type { FilterRequestCallback, RequestInfo } from '@anthropic-ai/sandbox-runtime';
-import { runtimePolicy as buildRuntimePolicy, countRefusals, normalizeHost, networkVerdict, validateConfig, parseJsonc, parseGrants, ceilingViolations, ceilingOf, exceedsNetworkCeiling, mergeGrants, networkRank, expand, restrictGrants, validateWorkspace, sandboxPaths, linkHomeGrants, startedByCaller, SandboxPathError, ObsoleteSettingError } from './policy.ts';
+import { runtimePolicy as buildRuntimePolicy, normalizeHost, networkVerdict, networkRefusalReport, networkDenialActions, NETWORK_DENIAL_GUIDANCE, SUBAGENT_NETWORK_DENIAL_GUIDANCE, INHERITED_LIST_LIMIT, validateConfig, parseJsonc, parseGrants, ceilingViolations, ceilingOf, exceedsNetworkCeiling, mergeGrants, networkRank, expand, restrictGrants, validateWorkspace, sandboxPaths, linkHomeGrants, startedByCaller, SandboxPathError, ObsoleteSettingError } from './policy.ts';
 
 // The runner always hands runtimePolicy the sets the session built; a policy test builds them the same way, from the same
 // input, so what is asserted about the SRT policy is what a session would launch.
@@ -38,15 +37,15 @@ test('open HTTP sessions refuse literal IPs and localhost before the SRT DNS exe
   const childDenied = networkVerdict({ mode: 'off', stage: 'connect', host: 'example.com', port: 443, allow: [], deny: [], delegated: true });
   assert.equal(childDenied.allow, false);
   if (!childDenied.allow) {
-    assert.match(childDenied.reason, /permissions.networkMode/);
+    assert.match(childDenied.reason, /hiraishi_request/);
     assert(!childDenied.reason.includes('/hiraishi-network'));
   }
   assert.equal(denied.allow, false);
   if (!denied.allow) {
     assert.match(denied.reason, /network mode off/);
-    assert.match(denied.reason, /pause the affected work/);
-    assert.match(denied.reason, /continue offline/);
-    assert.match(denied.reason, /Wait for their answer/);
+    assert.match(denied.reason, /network\.allow/);
+    assert.match(denied.reason, /hiraishi_request/);
+    assert.match(denied.reason, /never change permissions yourself/);
   }
 });
 test('SRT policy combines method filtering with TLS and opaque tunnel refusal', async () => {
@@ -78,7 +77,7 @@ test('SRT policy combines method filtering with TLS and opaque tunnel refusal', 
     const childDenied = await childPolicy.network.filterRequest!(new Request('https://example.com'), info);
     assert.equal(childDenied.action, 'deny');
     if (childDenied.action === 'deny') {
-      assert.match(childDenied.reason ?? '', /permissions.networkMode/);
+      assert.match(childDenied.reason ?? '', /hiraishi_request/);
       assert(!(childDenied.reason ?? '').includes('/hiraishi-network'));
     }
     assert.throws(() => runtimePolicy({ ...input, cwd: '/', mode: 'off' }));
@@ -594,24 +593,98 @@ test('one decision function admits only the configured destinations, in every mo
   assert.equal(query({ host: undefined }).allow, false, 'a destination the proxy did not report is refused');
   assert.equal(query({ method: 'CONNECT' }).allow, false);
   assert.equal(query({ method: 'POST' }).allow, false, 'allowlist never carries a body-bearing method');
-  assert.match(reason({ host: 'other.example', delegated: true }), /permissions.networkMode/);
+  assert.match(reason({ host: 'other.example', delegated: true }), /hiraishi_request/);
 });
 
-test('the refusal counter the runner installs hands the proxy info to the request hook', async () => {
-  const seen: (RequestInfo | undefined)[] = [];
-  const filter: FilterRequestCallback = async (request, info) => {
-    seen.push(info);
-    return request.method === 'GET' ? { action: 'allow' } : { action: 'deny', reason: 'not GET' };
-  };
-  const refused: Request[] = [];
-  const counted = countRefusals(filter, request => refused.push(request));
-  const info: RequestInfo = { target: { host: 'example.com', port: 443 }, scheme: 'https' };
-  assert.deepEqual(await counted(new Request('https://example.com/'), info), { action: 'allow' });
-  assert.deepEqual(seen[0], info, 'the destination and the scheme must reach the hook');
-  assert.equal(refused.length, 0);
-  await counted(new Request('https://example.com/', { method: 'POST' }), info);
-  assert.equal(refused.length, 1);
-  assert.equal(refused[0]!.method, 'POST');
+test('the request hook hands the proxy info to the rules and reports each refusal with its classification', async () => {
+  const root = mkdtempSync('/tmp/hiraishi-refusal-');
+  for (const d of ['project', 'session/temp', 'session/home']) mkdirSync(`${root}/${d}`, { recursive: true });
+  try {
+    const input = { cwd: `${root}/project`, temp: `${root}/session/temp`, home: `${root}/session/home`, configPath: `${root}/config`, runtimeRoot: '/opt/hiraishi', srtRoot: '/usr/lib/srt', config: validateConfig({}), mode: 'allowlist' as const };
+    const refusals: { code: string; stage: string; target: string }[] = [];
+    const hooks = { onRefusal: (code: string, target: string) => { refusals.push({ code, stage: 'request', target }); } };
+    const policy = runtimePolicy({ ...input, config: validateConfig({ network: { allow: ['example.com'] } }) }, hooks);
+    const info = { target: { host: 'example.com', port: 443 }, scheme: 'https' as const };
+    assert.deepEqual(await policy.network.filterRequest!(new Request('https://example.com/'), info), { action: 'allow' });
+    assert.deepEqual(refusals, [], 'an admitted request reports nothing');
+    // The destination the proxy reported decides, not the client's URL.
+    assert.equal((await policy.network.filterRequest!(new Request('https://example.com/'), { ...info, target: { host: 'other.example', port: 443 } })).action, 'deny');
+    assert.deepEqual(refusals, [{ code: 'not-listed', stage: 'request', target: 'other.example' }]);
+    refusals.length = 0;
+    assert.equal((await policy.network.filterRequest!(new Request('https://example.com/'), { ...info, target: { host: 'example.com', port: 80 }, scheme: 'http' })).action, 'deny');
+    assert.deepEqual(refusals, [{ code: 'port', stage: 'request', target: 'example.com' }]);
+    refusals.length = 0;
+    assert.equal((await policy.network.filterRequest!(new Request('https://example.com/', { method: 'POST' }), info)).action, 'deny');
+    assert.deepEqual(refusals, [{ code: 'method', stage: 'request', target: 'example.com' }]);
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test('a destination whose grant has run out is refused as expired, and asking again is the route', () => {
+  const now = 1_000_000;
+  const base = { mode: 'allowlist' as const, stage: 'request' as const, host: 'old.example', port: 443, method: 'GET', tls: true, allow: [] as string[], deny: [] as string[], now };
+  assert.equal((networkVerdict({ ...base, grants: [{ host: 'old.example', expiresAt: now }] }) as any).code, 'expired');
+  assert.equal((networkVerdict({ ...base, grants: [{ host: 'old.example', expiresAt: now - 1 }] }) as any).code, 'expired');
+  // No grant was ever made: the list is the reason, not an expiry.
+  assert.equal((networkVerdict({ ...base, grants: [], allow: [] }) as any).code, 'not-listed');
+  // A denial by the parent's user stays the heavier reason, even after a grant of this session expired.
+  assert.equal((networkVerdict({ ...base, inherited: ['old.example'], grants: [{ host: 'old.example', expiresAt: now - 1 }] }) as any).code, 'inherited');
+  // A live grant admits, and the same destination on port 80 does not become a grant use.
+  assert.deepEqual(networkVerdict({ ...base, grants: [{ host: 'old.example', expiresAt: now + 1 }] }), { allow: true, by: 'grant', host: 'old.example' });
+});
+
+test('the refusal text carries every destination, its reason and the one route that still reaches it', () => {
+  const text = networkRefusalReport(
+    [{ code: 'not-listed', target: 'registry.example', count: 3 }, { code: 'deny-list', target: 'tracker.example' }],
+    [{ code: 'expired', target: 'old.example' }]);
+  assert.match(text, /^\[Hiraishi: network access was refused while this tool was running\.\]$/m);
+  assert.match(text, /registry\.example: not in the allow list\. The host can be added to network\.allow in the configuration/);
+  assert.match(text, /registry\.example.*hiraishi_request where that tool is available/);
+  assert.match(text, /or admitted by raising the mode to http-get/);
+  assert.match(text, /\(3 refusals\)/);
+  assert.match(text, /tracker\.example: on network\.deny\./);
+  assert.match(text, /\[attribution unknown\] old\.example: the grant for it has expired\./);
+  assert.match(text, /same get again/);
+  assert.match(text, /Do not repeat the same request unchanged/);
+  // Every classification has a line, and none of the lines tells the agent to ask the user or to change the mode for a
+  // form no mode opens.
+  for (const [code, action] of Object.entries(networkDenialActions)) {
+    assert.ok(action.length > 10, code);
+    assert.doesNotMatch(action, /ask the user/, code);
+  }
+  // The shapes no mode opens say so; a port and a method are admitted by a higher mode, so they name the mode instead.
+  for (const code of ['destination', 'body', 'tunnel', 'upgrade', 'no-target'] as const)
+    assert.match(networkDenialActions[code], /No mode opens it/, code);
+  assert.match(networkDenialActions.port, /http-get and http-all admit any port/);
+  assert.match(networkDenialActions.method, /http-all admits any method/);
+  assert.doesNotMatch(networkDenialActions.port, /No mode opens it/);
+  assert.doesNotMatch(networkDenialActions.method, /No mode opens it/);
+});
+
+test('a refusal report counts the destinations and caps the lines so the command output stays readable', () => {
+  const many = Array.from({ length: 12 }, (_, index) => ({ code: 'not-listed' as const, target: `h${index}.example` }));
+  const text = networkRefusalReport(many);
+  assert.equal(text.split('\n').filter(line => line.startsWith('  h')).length, 8);
+  assert.match(text, /\.\.\.and 4 more destinations\./);
+  assert.match(text, /Do not repeat the same request unchanged/);
+  // The refusals that belonged to no command are listed after the call's own, with their count and the same cap.
+  const mixed = networkRefusalReport(many.slice(0, 4), [{ code: 'deny-list', target: 'shared.example', count: 3 }]);
+  assert.match(mixed, /\[attribution unknown\] shared\.example: on network\.deny\. .*\(3 refusals\)/);
+  assert.doesNotMatch(mixed, /more destinations/);
+  // The conditional tool and the one route that still opens a port.
+  assert.match(networkDenialActions.expired, /hiraishi_request.*where that tool is available/);
+  assert.match(networkDenialActions.inherited, /hiraishi_request.*with a reason.*where that tool is available/);
+});
+
+test('the guidance names the narrow routes and the child is sent to its own request tool', () => {
+  assert.match(NETWORK_DENIAL_GUIDANCE, /choose one: go on without the destination/);
+  assert.match(NETWORK_DENIAL_GUIDANCE, /network\.allow/);
+  assert.match(NETWORK_DENIAL_GUIDANCE, /hiraishi-network allowlist/);
+  assert.match(NETWORK_DENIAL_GUIDANCE, /hiraishi_request/);
+  assert.match(NETWORK_DENIAL_GUIDANCE, /never change permissions yourself/);
+  assert.doesNotMatch(NETWORK_DENIAL_GUIDANCE, /ask the user/);
+  assert.match(SUBAGENT_NETWORK_DENIAL_GUIDANCE, /hiraishi_request/);
+  assert.match(SUBAGENT_NETWORK_DENIAL_GUIDANCE, /auditor/);
+  assert.doesNotMatch(SUBAGENT_NETWORK_DENIAL_GUIDANCE, /hiraishi_subagent|permissions\.networkMode/);
 });
 
 test('grant merges keep the configured destination lists', () => {
@@ -660,7 +733,7 @@ test('a grant admits only what the rules leave: HTTPS 443, GET or HEAD, within i
   const request = { ...connect, stage: 'request' as const, method: 'GET', tls: true };
   assert.equal((networkVerdict({ ...request, mode: 'off', grants: grants(now + 1) }) as any).code, 'mode-off');
   assert.deepEqual(networkVerdict({ ...request, grants: grants(now + 1) }), { allow: true, by: 'grant', host: 'listed.invalid' });
-  assert.equal((networkVerdict({ ...request, grants: grants(now) }) as any).code, 'not-listed');
+  assert.equal((networkVerdict({ ...request, grants: grants(now) }) as any).code, 'expired');
   for (const query of [{ method: 'POST' }, { tls: false }, { port: 8443 }, { hasBody: true }, { hasBody: true, method: 'HEAD' }, { upgraded: true }, { method: 'CONNECT' }])
     assert.equal(networkVerdict({ ...request, ...query, grants: grants(now + 1) }).allow, false, JSON.stringify(query));
   // A mode that already admits the method does not use the grant, and does not need one.
@@ -722,6 +795,12 @@ test('a caller carries the parent refusals and the configuration cannot set them
   assert.deepEqual(restrictGrants(carried, parseGrants(JSON.stringify({ deniedHosts: ['other.invalid'] }))).deniedHosts, ['refused.invalid', 'other.invalid']);
   for (const bad of [['127.0.0.1'], ['localhost'], ['single'], 'x', [1], ['ok.invalid', 'a b']])
     assert.throws(() => parseGrants(JSON.stringify({ deniedHosts: bad })), /deniedHosts/, JSON.stringify(bad));
+  // The carried list has its own limit: the 64 of a configuration list is for a list an operator writes.
+  const many = Array.from({ length: INHERITED_LIST_LIMIT + 1 }, (_, index) => `${index}.refused.invalid`);
+  assert.equal(parseGrants(JSON.stringify({ deniedHosts: many.slice(0, INHERITED_LIST_LIMIT) })).deniedHosts?.length, INHERITED_LIST_LIMIT);
+  assert.throws(() => parseGrants(JSON.stringify({ deniedHosts: many })), /deniedHosts/);
+  // A configuration list keeps its own, smaller limit.
+  assert.throws(() => validateConfig({ network: { allow: many.slice(0, 65) } }), /up to 64/);
 });
 
 test('a destination the user refused is refused in every mode, before the mode and the grant', () => {

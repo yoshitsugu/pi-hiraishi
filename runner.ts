@@ -1,7 +1,7 @@
 import { spawn, type ChildProcess } from 'node:child_process';
 import { SandboxManager } from '@anthropic-ai/sandbox-runtime';
 import type { SandboxRuntimeConfig } from '@anthropic-ai/sandbox-runtime';
-import { countRefusals, networkVerdict, runtimePolicy, networkDenialGuidance } from './policy.ts';
+import { networkVerdict, runtimePolicy } from './policy.ts';
 import type { DenialCount, DenyMessage, GrantMessage, NetworkDenial, NetworkUse, Request, Response, RunnerInit } from './protocol.ts';
 
 const quote = (value: string) => "'" + value.replaceAll("'", "'\\''") + "'";
@@ -33,9 +33,6 @@ let init: RunnerInit | undefined;
 let policy: SandboxRuntimeConfig;
 let closing = false;
 let networkDenials = 0;
-// Only the destination host is kept: a scheme, a path or a query string can carry what the sandbox was trying to send,
-// and the host check reports a name without any of them, so both guards record the same shape.
-const requestHost = (url: string) => { try { return new URL(url).host.slice(0, 200); } catch { return ''; } };
 // The refusals of the command that is running, counted. They go back with that command's result, so the host never has to
 // match an arriving refusal to a call by timing, and two commands running at once cannot take each other's refusals. A
 // refusal with no single command to belong to is reported on its own and stays unattributed.
@@ -47,18 +44,16 @@ const denied = (denial: NetworkDenial) => {
     return;
   }
   const refusals = [...running.values()][0]!;
-  const key = `${denial.kind}\t${denial.target}`;
+  const key = `${denial.kind}\t${denial.target}\t${denial.code}`;
   const counted = refusals.get(key) ?? { ...denial, count: 0 };
   counted.count += 1;
   refusals.set(key, counted);
 };
-// The grants the session handed over. Expired rows are dropped when the hooks look at the table; there is no timer,
-// because a grant must stop admitting new connections and new requests, not cut a transfer that is under way.
+// The grants the session handed over, expired rows included: a row that is past its expiry admits nothing, and its
+// presence is what lets a refusal say "expired" instead of "not listed". There is no timer, because a grant must stop
+// admitting new connections and new requests, not cut a transfer that is under way.
 const grants = new Map<string, { expiresAt: number; connections: number; lastUsedAt: number }>();
-const activeGrants = (now: number) => {
-  for (const [host, grant] of grants) if (grant.expiresAt <= now) grants.delete(host);
-  return [...grants].map(([host, grant]) => ({ host, expiresAt: grant.expiresAt }));
-};
+const grantList = () => [...grants].map(([host, grant]) => ({ host, expiresAt: grant.expiresAt }));
 // Which grants the command that is running used. Usage travels with that command's result, so it carries the command it
 // belongs to; connections are counted, requests only move the last-used time.
 const usedGrants = new Map<number, Set<string>>();
@@ -126,7 +121,7 @@ async function execute(request: Exclude<Request, { op: 'cancel' | 'shutdown' }>)
     const data = request.op === 'bash' ? undefined : (JSON.parse(text) as { data?: string }).data;
     uses = usesOf(request.id);
     send({ type: 'result', id: request.id, exitCode: code, ...(data ? { data } : {}), networkDenied: networkDenials !== initialDenials, ...(refusals.size ? { denials: [...refusals.values()] } : {}), ...(uses.length ? { uses } : {}) });
-  } catch (error) { uses = usesOf(request.id); send({ type: 'result', id: request.id, error: String((error as Error).message) + (networkDenials !== initialDenials ? `\n${networkDenialGuidance(state.delegated)}` : ''), networkDenied: networkDenials !== initialDenials, ...(refusals.size ? { denials: [...refusals.values()] } : {}), ...(uses.length ? { uses } : {}) }); }
+  } catch (error) { uses = usesOf(request.id); send({ type: 'result', id: request.id, error: String((error as Error).message), networkDenied: networkDenials !== initialDenials, ...(refusals.size ? { denials: [...refusals.values()] } : {}), ...(uses.length ? { uses } : {}) }); }
   finally {
     if (timer) clearTimeout(timer);
     // A completed shell can leave descendants behind; never let them retain a namespace or proxy connection.
@@ -154,13 +149,15 @@ process.on('message', (message: RunnerInit | Request | GrantMessage | DenyMessag
       const dependencies = SandboxManager.checkDependencies();
       const missing = dependencies.errors.filter(e => !(init!.config.socatPath && e === 'socat not installed'));
       if (missing.length || dependencies.warnings.length) throw new Error([...missing, ...dependencies.warnings].join('; '));
-      policy = runtimePolicy(init!, { grants: () => activeGrants(Date.now()), deniedHosts: () => [...userDenied], onGrantUse: (host, stage) => recordGrantUse(host, stage) });
-      policy.network.filterRequest = countRefusals(policy.network.filterRequest!, request => denied({ kind: 'network', target: requestHost(request.url) }));
+      policy = runtimePolicy(init!, {
+        grants: grantList, deniedHosts: () => [...userDenied], onGrantUse: (host, stage) => recordGrantUse(host, stage),
+        onRefusal: (code, target) => denied({ kind: 'network', target, code }),
+      });
       await SandboxManager.initialize(policy, async ({ host, port }) => {
         const now = Date.now();
-        const verdict = networkVerdict({ mode: init!.mode, stage: 'connect', host, port, allow: init!.config.networkAllow, deny: init!.config.networkDeny, deniedHosts: [...userDenied], inherited: init!.config.deniedHosts, grants: activeGrants(now), now, delegated: init!.delegated });
+        const verdict = networkVerdict({ mode: init!.mode, stage: 'connect', host, port, allow: init!.config.networkAllow, deny: init!.config.networkDeny, deniedHosts: [...userDenied], inherited: init!.config.deniedHosts, grants: grantList(), now, delegated: init!.delegated });
         if (verdict.allow) { if (verdict.by === 'grant') recordGrantUse(verdict.host, 'connect'); return true; }
-        denied({ kind: 'network-host', target: host.slice(0, 200) });
+        denied({ kind: 'network-host', target: host.slice(0, 200), code: verdict.code });
         return { allow: false, reason: verdict.reason };
       }, false);
       // A root read deny also masks SRT's early socket mounts; re-expose only its own relay endpoints.
@@ -178,7 +175,8 @@ process.on('message', (message: RunnerInit | Request | GrantMessage | DenyMessag
   }
   if ((message as GrantMessage).type === 'grant') {
     const grant = (message as GrantMessage).grant;
-    if (typeof grant.host !== 'string' || !Number.isFinite(grant.expiresAt) || grant.expiresAt <= Date.now()) return;
+    // A past expiry is kept as well: the row admits nothing, and it is what makes a later refusal say "expired".
+    if (typeof grant.host !== 'string' || !Number.isFinite(grant.expiresAt)) return;
     // A grant sent again for the same host keeps what was counted; the expiry is the one the session decided.
     const prior = grants.get(grant.host);
     grants.set(grant.host, { expiresAt: grant.expiresAt, connections: prior?.connections ?? 0, lastUsedAt: prior?.lastUsedAt ?? 0 });

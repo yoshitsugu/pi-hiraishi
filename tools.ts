@@ -1,15 +1,30 @@
 import type { BashOperations, ReadOperations, WriteOperations, EditOperations } from '@earendil-works/pi-coding-agent';
-import { networkDenialGuidance } from './policy.ts';
+import { networkDenialGuidance, networkRefusalReport, type NetworkRefusal } from './policy.ts';
 import type { DenialCount, FileOperation, NetworkUse } from './protocol.ts';
 import type { SandboxSession } from './session.ts';
+
+// A grant this close to its expiry is worth a line in the result: a long command can start inside it and be refused by
+// the next connection.
+const GRANT_WARNING_MS = 15 * 60_000;
+const minutesLeft = (expiresAt: number) => Math.max(1, Math.ceil((expiresAt - Date.now()) / 60_000));
+const minutesText = (expiresAt: number) => { const minutes = minutesLeft(expiresAt); return `${minutes} minute${minutes === 1 ? '' : 's'}`; };
+
+/** A tool result with the refusals that belonged to no single command at the end of its content. */
+export function attachRefusalNotes<T extends { content: readonly unknown[] }>(result: T, notes: string): T {
+  return notes ? { ...result, content: [...result.content, { type: 'text' as const, text: notes }] } as T : result;
+}
 
 export function createOperations(session: SandboxSession, signal?: AbortSignal, onNetworkDenied?: () => void, onDenials?: (denials: DenialCount[]) => void,
   onUses?: (uses: NetworkUse[]) => void) {
   const epoch = session.epoch;
+  // Refusals that belonged to no single running command, gathered by this tool call's requests. A file tool has nowhere
+  // to print them while it runs, so the tool wrapper appends them to the result.
+  const unattributed: NetworkRefusal[] = [];
   const file = async (op: FileOperation, path: string, content?: string) => {
     session.assertEpoch(epoch);
     if (content !== undefined && Buffer.byteLength(content) > 32 * 1024 * 1024) throw new Error('File exceeds 32 MiB');
     const result = await session.request({ op, path, ...(content !== undefined ? { content: Buffer.from(content).toString('base64') } : {}) }, { signal });
+    if (result.unattributed?.length) unattributed.push(...result.unattributed);
     return Buffer.from(result.data ?? '', 'base64');
   };
   const readFile = (path: string) => file('read', path);
@@ -27,12 +42,34 @@ export function createOperations(session: SandboxSession, signal?: AbortSignal, 
   const bash: BashOperations = { exec: async (command, cwd, options) => {
     session.assertEpoch(epoch);
     if (cwd !== session.cwd) throw new Error('Working directory changed; start a new Hiraishi session');
+    // One line while a grant is close to its expiry, so a long command can be planned (or split) before the next
+    // connection is refused. A failed call needs it most, and pi's shell tool throws the streamed output away then, so
+    // the line travels in the error message instead.
+    const soon = () => {
+      const ending = session.activeGrants().filter(grant => grant.expiresAt - Date.now() < GRANT_WARNING_MS);
+      if (!ending.length) return '';
+      return ending.length === 1
+        ? `[Hiraishi: the grant for ${ending[0]!.host} ends in ${minutesText(ending[0]!.expiresAt)}.]`
+        : `[Hiraishi: grants end soon: ${ending.map(grant => `${grant.host} in ${minutesText(grant.expiresAt)}`).join(', ')}.]`;
+    };
+    try {
     const result = await session.request({ op: 'bash', command, timeout: options.timeout }, { signal: options.signal ?? signal, onData: options.onData, ...(onDenials ? { onDenials } : {}), ...(onUses ? { onUses } : {}) });
+    // The destinations this command was refused, then the refusals that belonged to no single command. When neither is
+    // known, the general guidance is all there is; when they are, the per-destination lines carry the routes.
     if (result.networkDenied) {
       onNetworkDenied?.();
-      options.onData(Buffer.from(`\n[Hiraishi: network access was refused while this command was running.] ${networkDenialGuidance(session.delegated)}\n`));
+      const own = result.denials ?? [], shared = result.unattributed ?? [];
+      const text = own.length || shared.length ? networkRefusalReport(own, shared, session.delegated) : networkDenialGuidance(session.delegated);
+      options.onData(Buffer.from(`\n${text}\n`));
     }
+    const line = soon();
+    if (line) options.onData(Buffer.from(`\n${line}\n`));
     return { exitCode: result.exitCode ?? 1 };
+    } catch (error) {
+      const line = soon();
+      throw line ? new Error(`${(error as Error).message}\n${line}`) : error;
+    }
   } };
-  return { read, write, edit, bash };
+  const refusalNotes = () => unattributed.length ? networkRefusalReport([], unattributed, session.delegated) : '';
+  return { read, write, edit, bash, refusalNotes };
 }
