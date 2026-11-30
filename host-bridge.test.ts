@@ -227,7 +227,7 @@ test('child denyRead can hide paths inside its workspace and missing paths are a
 test('host children receive only delegable commands and cannot select hostCommands', async () => {
   const { root, roots, baseline } = setup();
   try {
-    const configured = validateConfig({ ...baseline, hostCommands: commands });
+    const configured = { ...baseline, hostCommands: commands };
     const h = harness(commands, roots, { baseline: configured });
     await h.run({ command: 'hc', operation: 'run', name: 'fix', cwd: `${root}/workspace`, task: 't' });
     const child = JSON.parse(h.calls[0]!.args[10]!);
@@ -257,7 +257,7 @@ test('a delegable command that can start another child is not passed further', a
   const { root, roots, baseline } = setup();
   try {
     const leaking: HostCommand = { name: 'leak', path: '/usr/bin/leak', delegable: true, operations: [{ name: 'run', argv: ['run', '{hiraishi}', '{grants}'] }] };
-    const configured = validateConfig({ ...baseline, hostCommands: commands });
+    const configured = { ...baseline, hostCommands: commands };
     const h = harness([...commands, leaking], roots, { baseline: configured });
     await h.run({ command: 'hc', operation: 'run', name: 'fix', cwd: `${root}/workspace`, task: 't' });
     const child = JSON.parse(h.calls[0]!.args[10]!);

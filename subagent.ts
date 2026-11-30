@@ -25,7 +25,7 @@ const parameters = {
       provider: { type: 'string', minLength: 1 }, id: { type: 'string', minLength: 1 },
     }, description: 'Any model registered with pi. Omit to use the parent model. No provider fallback.' },
     permissions: { type: 'object', additionalProperties: false, required: ['reason'], properties: {
-      networkMode: { type: 'string', enum: ['off', 'http-get', 'http-all'] },
+      networkMode: { type: 'string', enum: ['off', 'allowlist', 'http-get', 'http-all'] },
       readOnly: { type: 'array', maxItems: 64, items: { type: 'string' } },
       readWrite: { type: 'array', maxItems: 64, items: { type: 'string' } },
       denyRead: { type: 'array', maxItems: 64, items: { type: 'string' }, description: 'Additional files or directories this child cannot read. Unioned with the session denyRead and cannot remove entries. Missing paths are accepted.' },
@@ -99,7 +99,7 @@ async function runSubagentBody(input: unknown, ctx: ExtensionToolContext, curren
   let sandbox: Awaited<ReturnType<OpenSubagentSandbox>> | undefined;
   try {
     if (combined.aborted || !current()) return result('cancelled', 'Subagent cancelled or parent authorization changed.');
-    const requestedConfig = p.permissions ? validateConfig({ networkMode: p.permissions.networkMode, readOnly: p.permissions.readOnly, readWrite: p.permissions.readWrite, denyRead: p.permissions.denyRead }) : undefined;
+    const requestedConfig = p.permissions ? validateConfig({ networkMode: p.permissions.networkMode ?? 'off', readOnly: p.permissions.readOnly, readWrite: p.permissions.readWrite, denyRead: p.permissions.denyRead }) : undefined;
     const workspace = p.permissions?.workspace ? validateWorkspace(p.permissions.workspace, ctx.cwd) : undefined;
     const restrictions: Pick<SubagentPermissions, 'denyRead' | 'workspace'> = {
       ...(requestedConfig?.denyRead.length ? { denyRead: requestedConfig.denyRead } : {}),

@@ -1,7 +1,8 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { chmodSync, existsSync, mkdtempSync, mkdirSync, readdirSync, readlinkSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
-import { runtimePolicy as buildRuntimePolicy, allowsHost, hostDecision, validateConfig, parseJsonc, parseGrants, ceilingViolations, ceilingOf, exceedsNetworkCeiling, mergeGrants, networkRank, expand, restrictGrants, validateWorkspace, sandboxPaths, linkHomeGrants, SandboxPathError, ObsoleteSettingError } from './policy.ts';
+import type { FilterRequestCallback, RequestInfo } from '@anthropic-ai/sandbox-runtime';
+import { runtimePolicy as buildRuntimePolicy, countRefusals, normalizeHost, networkVerdict, validateConfig, parseJsonc, parseGrants, ceilingViolations, ceilingOf, exceedsNetworkCeiling, mergeGrants, networkRank, expand, restrictGrants, validateWorkspace, sandboxPaths, linkHomeGrants, SandboxPathError, ObsoleteSettingError } from './policy.ts';
 
 // The runner always hands runtimePolicy the sets the session built; a policy test builds them the same way, from the same
 // input, so what is asserted about the SRT policy is what a session would launch.
@@ -26,22 +27,22 @@ test('sandbox paths refuse a missing input with a typed error instead of resolvi
 
 test('configuration rejects unknown settings and malformed grants', () => {
   for (const value of [null, [], { endpoint: 'https://classifier' }, { networkMode: 'all' }, { readOnly: ['relative'] }, { readWrite: ['/'] , unknown: true }, { denyRead: ['/tmp/*'] }, { socatPath: 'socat' }]) assert.throws(() => validateConfig(value));
-  assert.deepEqual(validateConfig({}), { networkMode: 'off', maxNetworkMode: 'http-all', readOnly: [], readWrite: [], maxReadOnly: [], maxReadWrite: [], denyRead: [], protectedNames: ['.git', '.pi'] });
+  assert.deepEqual(validateConfig({}), { networkMode: 'allowlist', maxNetworkMode: 'http-all', networkAllow: [], networkDeny: [], readOnly: [], readWrite: [], maxReadOnly: [], maxReadWrite: [], denyRead: [], protectedNames: ['.git', '.pi'] });
   assert.deepEqual(parseJsonc('{/*comment*/ "url":"http://example.com", // comment\n"value":1}'), { url: 'http://example.com', value: 1 });
 });
 test('open HTTP sessions refuse literal IPs and localhost before the SRT DNS exemption', () => {
-  for (const host of ['localhost','LOCALHOST.','a.localhost','127.0.0.1','127.1','2130706433','0x7f000001','169.254.169.254','[::1]','::ffff:127.0.0.1','[::ffff:169.254.169.254]','1.1.1.1']) assert.equal(allowsHost('http-all', host), false, host);
-  assert.equal(allowsHost('http-get', 'example.com'), true);
-  assert.equal(allowsHost('off', 'example.com'), false);
-  const denied = hostDecision('off', 'example.com');
-  const childDenied = hostDecision('off', 'example.com', true);
-  assert.notEqual(childDenied, true);
-  if (childDenied !== true) {
+  for (const host of ['localhost','LOCALHOST.','a.localhost','127.0.0.1','127.1','2130706433','0x7f000001','169.254.169.254','[::1]','::ffff:127.0.0.1','[::ffff:169.254.169.254]','1.1.1.1']) assert.equal(normalizeHost(host), undefined, host);
+  assert.equal(normalizeHost('example.com'), 'example.com');
+  for (const host of ['*.example.com', 'example.com?', 'a*b.example.com']) assert.equal(normalizeHost(host), undefined, host);
+  const denied = networkVerdict({ mode: 'off', stage: 'connect', host: 'example.com', port: 443, allow: [], deny: [] });
+  const childDenied = networkVerdict({ mode: 'off', stage: 'connect', host: 'example.com', port: 443, allow: [], deny: [], delegated: true });
+  assert.equal(childDenied.allow, false);
+  if (!childDenied.allow) {
     assert.match(childDenied.reason, /permissions.networkMode/);
     assert(!childDenied.reason.includes('/hiraishi-network'));
   }
-  assert.notEqual(denied, true);
-  if (denied !== true) {
+  assert.equal(denied.allow, false);
+  if (!denied.allow) {
     assert.match(denied.reason, /network mode off/);
     assert.match(denied.reason, /pause the affected work/);
     assert.match(denied.reason, /continue offline/);
@@ -53,6 +54,8 @@ test('SRT policy combines method filtering with TLS and opaque tunnel refusal', 
   for (const d of ['project','session','session/temp','session/home']) mkdirSync(`${root}/${d}`);
   try {
     const input = { cwd: `${root}/project`, temp: `${root}/session/temp`, home: `${root}/session/home`, configPath: `${root}/config`, runtimeRoot: '/opt/hiraishi', srtRoot: '/usr/lib/srt', config: validateConfig({}) };
+    // The proxy always reports the destination and the scheme; the callback judges those, not the client's URL.
+    const info = { target: { host: 'example.com', port: 443 }, scheme: 'https' as const };
     for (const mode of ['off', 'http-get', 'http-all'] as const) {
       const p = runtimePolicy({ ...input, mode });
       assert.equal(p.network.refuseOpaqueTunnels, true);
@@ -60,13 +63,19 @@ test('SRT policy combines method filtering with TLS and opaque tunnel refusal', 
       assert.deepEqual(p.network.tlsTerminate?.excludeDomains, []);
       assert(p.network.deniedResolvedAddresses?.includes('10.0.0.0/8'));
       for (const method of ['GET','HEAD','POST','PUT','DELETE']) {
-        const result = await p.network.filterRequest!(new Request('https://example.com', { method }));
+        const result = await p.network.filterRequest!(new Request('https://example.com', { method }), info);
         assert.equal(result.action, mode === 'http-all' || mode === 'http-get' && ['GET','HEAD'].includes(method) ? 'allow' : 'deny');
       }
-      assert.equal((await p.network.filterRequest!(new Request('https://example.com', { headers: { Upgrade: 'websocket' } }))).action, 'deny');
+      assert.equal((await p.network.filterRequest!(new Request('https://example.com', { headers: { Upgrade: 'websocket' } }), info)).action, 'deny');
     }
+    const allowlisted = runtimePolicy({ ...input, mode: 'allowlist', config: validateConfig({ network: { allow: ['example.com'] } }) });
+    assert.equal((await allowlisted.network.filterRequest!(new Request('https://example.com'), info)).action, 'allow');
+    assert.equal((await allowlisted.network.filterRequest!(new Request('https://example.com'), { ...info, target: { host: 'other.example', port: 443 } })).action, 'deny');
+    assert.equal((await allowlisted.network.filterRequest!(new Request('https://example.com'), { ...info, target: { host: 'example.com', port: 80 }, scheme: 'http' })).action, 'deny');
+    assert.equal((await allowlisted.network.filterRequest!(new Request('https://example.com', { method: 'POST' }), info)).action, 'deny');
+    assert.equal((await allowlisted.network.filterRequest!(new Request('https://example.com'), { ...info, unshownBody: async () => true })).action, 'deny');
     const childPolicy = runtimePolicy({ ...input, mode: 'off', delegated: true });
-    const childDenied = await childPolicy.network.filterRequest!(new Request('https://example.com'));
+    const childDenied = await childPolicy.network.filterRequest!(new Request('https://example.com'), info);
     assert.equal(childDenied.action, 'deny');
     if (childDenied.action === 'deny') {
       assert.match(childDenied.reason ?? '', /permissions.networkMode/);
@@ -412,7 +421,7 @@ test('configured path ceilings accept grants without granting them to the sessio
     assert.deepEqual(restricted.readOnly, [`${root}/docs`]);
 
     const command = { name: 'hc', path: '/usr/bin/hc', starts: 'run', operations: [{ name: 'run', argv: ['run', '{grants}'] }] };
-    const delegated = mergeGrants(validateConfig({ ...baseline, hostCommands: [command] }), parseGrants(JSON.stringify({ noHostCommands: true })));
+    const delegated = mergeGrants({ ...baseline, hostCommands: [command] }, parseGrants(JSON.stringify({ noHostCommands: true })));
     assert.equal(delegated.hostCommands, undefined);
     assert.deepEqual(delegated.maxReadOnly, [], 'a delegated child must not inherit its own configuration ceiling');
     assert.deepEqual(delegated.maxReadWrite, []);
@@ -519,4 +528,98 @@ test('a protected entry the walk can find but not inspect is still denied', () =
     assert.equal(denied.includes(`${root}/extra/pointer/.git`), true);
     assert.equal(denied.includes(`${root}/extra/pointer`), false);
   } finally { chmodSync(`${root}/extra/listed`, 0o755); chmodSync(`${root}/extra/pointer/.git`, 0o644); rmSync(root, { recursive: true, force: true }); }
+});
+
+test('the network configuration takes destination lists and refuses anything that is not a public name', () => {
+  const configured = validateConfig({ network: { allow: ['Registry.NPMJS.org.', 'registry.npmjs.org'], deny: ['Tracker.Example'] } });
+  assert.deepEqual(configured.networkAllow, ['registry.npmjs.org']);
+  assert.deepEqual(configured.networkDeny, ['tracker.example']);
+  assert.deepEqual(validateConfig({ network: {} }).networkAllow, []);
+  assert.equal(validateConfig({ networkMode: 'off' }).networkMode, 'off');
+  assert.equal(validateConfig({}).networkMode, 'allowlist');
+  assert.equal(validateConfig({ maxNetworkMode: 'off' }).networkMode, 'off', 'a lowered ceiling alone must not contradict the default mode');
+  assert.equal(validateConfig({ maxNetworkMode: 'http-get' }).networkMode, 'allowlist');
+  assert(networkRank('off') < networkRank('allowlist'));
+  assert(networkRank('allowlist') < networkRank('http-get'));
+  assert.equal(exceedsNetworkCeiling('allowlist', 'off'), true);
+  assert.equal(exceedsNetworkCeiling('allowlist', 'allowlist'), false);
+  assert.equal(exceedsNetworkCeiling('http-get', 'allowlist'), true);
+  assert.throws(() => validateConfig({ networkMode: 'http-get', maxNetworkMode: 'allowlist' }), /cannot exceed/);
+  for (const value of [
+    { network: 'example.com' }, { network: [] }, { network: null }, { network: { allow: 'example.com' } },
+    { network: { allow: [1] } }, { network: { allow: ['127.0.0.1'] } }, { network: { deny: ['localhost'] } },
+    { network: { allow: ['singlelabel'] } }, { network: { allow: ['a.example.com:8443'] } },
+    { network: { allow: ['https://example.com'] } }, { network: { allow: ['.example.com'] } },
+    { network: { allow: ['a..example.com'] } }, { network: { allow: ['*.example.com'] } }, { network: { deny: ['example.com?'] } }, { network: { allow: Array.from({ length: 65 }, (_, i) => `h${i}.example.com`) } },
+    { network: { allow: [], extra: true } },
+  ]) assert.throws(() => validateConfig(value));
+  assert.throws(() => parseGrants(JSON.stringify({ network: { allow: ['evil.example'] } })), /configuration-only/);
+  // The internal field names are not settings: a configuration cannot set the lists under them.
+  assert.throws(() => validateConfig({ networkAllow: ['registry.example'] }), /unknown setting networkAllow/);
+  assert.throws(() => validateConfig({ networkDeny: ['tracker.example'] }), /unknown setting networkDeny/);
+});
+
+test('one decision function admits only the configured destinations, in every mode', () => {
+  const allow = ['registry.example'];
+  const query = (over: Record<string, unknown> = {}) => networkVerdict({
+    mode: 'allowlist', stage: 'request', host: 'registry.example', port: 443, method: 'GET', tls: true, allow, deny: [], ...over,
+  } as Parameters<typeof networkVerdict>[0]);
+  const reason = (over: Record<string, unknown> = {}) => { const verdict = query(over); return verdict.allow ? '' : verdict.reason; };
+  assert.equal(query().allow, true);
+  assert.equal(query({ host: 'other.example' }).allow, false);
+  assert.equal(query({ stage: 'connect', port: 443 }).allow, true);
+  assert.equal(query({ stage: 'connect', host: 'other.example', port: 443 }).allow, false, 'a host outside the list is refused at the connection');
+  assert.match(reason({ stage: 'connect', host: 'other.example', port: 443 }), /not in the allow list/);
+  assert.equal(query({ stage: 'connect', port: 8443 }).allow, false);
+  assert.match(reason({ stage: 'connect', port: 8443 }), /port 443 only/);
+  assert.equal(query({ stage: 'connect', port: 8443, mode: 'http-get' }).allow, true, 'http-get keeps its own ports');
+  assert.equal(query({ stage: 'connect', port: 8443, mode: 'http-all' }).allow, true);
+  assert.equal(query({ stage: 'connect', host: '127.0.0.1' }).allow, false);
+  assert.match(reason({ stage: 'connect', host: '127.0.0.1' }), /public DNS hostname/);
+  assert.equal(query({ deny: ['registry.example'] }).allow, false, 'deny wins over the list');
+  assert.equal(query({ mode: 'http-all', deny: ['registry.example'] }).allow, false, 'deny wins in every mode');
+  assert.match(reason({ mode: 'http-all', deny: ['registry.example'] }), /deny list/);
+  assert.equal(query({ mode: 'http-all', host: 'any.example', method: 'POST' }).allow, true);
+  assert.equal(query({ mode: 'http-get', host: 'any.example', method: 'POST' }).allow, false);
+  for (const mode of ['allowlist', 'http-get', 'http-all'] as const) {
+    assert.equal(query({ mode, host: 'any.example', method: 'GET', hasBody: true }).allow, false, mode);
+    assert.match(reason({ mode, host: 'any.example', method: 'GET', hasBody: true }), /with a body/, mode);
+    assert.equal(query({ mode, host: 'any.example', method: 'HEAD', upgraded: true }).allow, false, mode);
+    assert.equal(query({ mode, host: 'localhost' }).allow, false, mode);
+  }
+  assert.equal(query({ mode: 'off' }).allow, false);
+  assert.match(reason({ mode: 'off' }), /external network is disabled/);
+  assert.equal(query({ tls: false, port: 80 }).allow, false, 'the list admits terminated HTTPS only');
+  assert.match(reason({ tls: false, port: 80 }), /port 443 only/);
+  assert.equal(query({ host: undefined }).allow, false, 'a destination the proxy did not report is refused');
+  assert.equal(query({ method: 'CONNECT' }).allow, false);
+  assert.equal(query({ method: 'POST' }).allow, false, 'allowlist never carries a body-bearing method');
+  assert.match(reason({ host: 'other.example', delegated: true }), /permissions.networkMode/);
+});
+
+test('the refusal counter the runner installs hands the proxy info to the request hook', async () => {
+  const seen: (RequestInfo | undefined)[] = [];
+  const filter: FilterRequestCallback = async (request, info) => {
+    seen.push(info);
+    return request.method === 'GET' ? { action: 'allow' } : { action: 'deny', reason: 'not GET' };
+  };
+  const refused: Request[] = [];
+  const counted = countRefusals(filter, request => refused.push(request));
+  const info: RequestInfo = { target: { host: 'example.com', port: 443 }, scheme: 'https' };
+  assert.deepEqual(await counted(new Request('https://example.com/'), info), { action: 'allow' });
+  assert.deepEqual(seen[0], info, 'the destination and the scheme must reach the hook');
+  assert.equal(refused.length, 0);
+  await counted(new Request('https://example.com/', { method: 'POST' }), info);
+  assert.equal(refused.length, 1);
+  assert.equal(refused[0]!.method, 'POST');
+});
+
+test('grant merges keep the configured destination lists', () => {
+  const baseline = validateConfig({ network: { allow: ['registry.example'], deny: ['tracker.example'] }, networkMode: 'allowlist' });
+  const merged = mergeGrants(baseline, parseGrants('{"networkMode":"allowlist"}'));
+  assert.deepEqual(merged.networkAllow, ['registry.example']);
+  assert.deepEqual(merged.networkDeny, ['tracker.example']);
+  const restricted = restrictGrants(baseline, parseGrants('{"noHostCommands":true}'));
+  assert.deepEqual(restricted.networkAllow, ['registry.example']);
+  assert.deepEqual(restricted.networkDeny, ['tracker.example']);
 });

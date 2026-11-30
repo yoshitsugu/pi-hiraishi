@@ -146,6 +146,28 @@ test('child-only denyRead and workspace narrow the child without approval', asyn
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
 
+test('a child that asks for no network keeps starting with the network off', async () => {
+  const root = mkdtempSync('/tmp/hiraishi-subagent-off-');
+  mkdirSync(`${root}/project/sub`, { recursive: true });
+  try {
+    for (const parentMode of ['off', 'allowlist', 'http-get'] as const) {
+      const h = harness([response([text('Done.')])]);
+      (h.ctx as any).cwd = `${root}/project`;
+      let received: any;
+      h.ctx.hasUI = true;
+      h.ctx.ui = { select: async () => { throw new Error('A child that asks for no network must not ask the user'); } } as any;
+      const result = await executeSubagent({ task: 'Review.', permissions: {
+        workspace: `${root}/project/sub`, reason: 'No network is needed for this review.' } },
+        h.ctx, () => true, undefined, async (ctx, permissions) => {
+          received = permissions;
+          return { executeTool: ctx.executeTool, close: async () => {} };
+        }, () => ({ networkMode: parentMode, readOnly: [], readWrite: [] }));
+      assert.equal(result.details.status, 'complete', parentMode);
+      assert.equal(received.networkMode, 'off', parentMode);
+    }
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
 test('declining a widening request keeps the narrowing permissions', async () => {
   const root = mkdtempSync('/tmp/hiraishi-subagent-decline-');
   mkdirSync(`${root}/project/sub`, { recursive: true });

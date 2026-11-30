@@ -24,7 +24,6 @@ pi install git:github.com/yoshitsugu/pi-hiraishi
 
 ```json
 {
-  "networkMode": "off",
   "maxNetworkMode": "http-all",
   "readOnly": [],
   "readWrite": [],
@@ -41,8 +40,9 @@ pi install git:github.com/yoshitsugu/pi-hiraishi
 | `readOnly` | 参照用リポジトリ、ドキュメント、skills、ツールチェーンなど（読み取りのみ）。 |
 | `readWrite` | キャッシュなど、ツールが変更してよいディレクトリ。 |
 | `denyRead` | `.env`など、読ませないファイルやディレクトリ。存在しないパスも指定できます。 |
-| `networkMode` | 起動時のネットワークモード（後述）。 |
-| `maxNetworkMode` | 実行中に引き上げられるモードの上限。既定は`http-all`で、人間がいつでも引き上げられます。 |
+| `networkMode` | 起動時のネットワークモード（後述）。既定は`allowlist`です。 |
+| `maxNetworkMode` | 実行中に引き上げられるモードの上限。モードの順は`off` < `allowlist` < `http-get` < `http-all`です。既定は`http-all`で、人間がいつでも引き上げられます。 |
+| `network` | 通信の宛先の一覧`allow`と`deny`（後述）。どちらも既定は空です。 |
 | `maxReadOnly`<br>`maxReadWrite` | 確認なしで許可できるパスの上限（次の段落）。 |
 
 `maxReadOnly`と`maxReadWrite`は、それ自体では何も許可しません。`--hiraishi-grants`、`hiraishi_subagent`、host commandの`{cwd}`を、確認ダイアログの前に照合するパスの上限を広げます。セッションの作業ディレクトリと、設定の`readOnly`、`readWrite`は、すでにこの上限の内側にあるため、それらへの要求も確認なしで通ります。それらの外にあるパスへの要求を確認なしで通したいときに、ここへ追加します。`maxReadWrite`は読み取りの上限にも含まれます。
@@ -68,14 +68,27 @@ socatがPATHにない場合は、`"socatPath": "/absolute/path/to/socat"`を指�
 
 ## ネットワーク
 
-人間が`/hiraishi-network <mode>`で切り替えます。引数なしで現在のモードを表示します。
+既定のモードは`allowlist`です。`network.allow`に書いたホストへ、HTTPS（443番）のGETとHEADだけが通ります。人間が`/hiraishi-network <mode>`で切り替えます。引数なしで現在のモードを表示します。
 
 | モード | 許可する通信 |
 | --- | --- |
-| `off` | 外部通信なし（既定）。 |
-| `http-get` | 公開DNSホスト名へのHTTP/HTTPSのGETとHEAD。 |
-| `http-all` | 公開DNSホスト名へのすべてのHTTPメソッド。 |
+| `off` | 外部通信なし。一覧の宛先も止まります。 |
+| `allowlist`（既定） | `network.allow`に書いたホストへの、HTTPS（443番）のGETとHEAD。 |
+| `http-get` | 公開DNSホスト名へのHTTP/HTTPSのGETとHEAD。ポートは問いません。 |
+| `http-all` | 公開DNSホスト名へのすべてのHTTPメソッド。ポートは問いません。 |
 
+`network.allow`と`network.deny`はホスト名の一覧で、既定はどちらも空です。
+
+```json
+"network": { "allow": ["registry.npmjs.org"], "deny": [] }
+```
+
+- `network.deny`に書いたホストは、どのモードでも、一覧が許す前に拒否します。
+- 一覧に書けるのは公開DNSホスト名だけです。スキーム、ポート、IPアドレス、`localhost`、単一ラベルの名前、ワイルドカードは書けません。
+- 一覧が通すのは443番のHTTPSだけです。平文のHTTPやほかのポートは`http-get`か`http-all`が要ります。
+- 本文つきのGETとHEADは、どのモードでも拒否します。
+- 一覧にないホストは拒否します。セッションからそれを要求する手段はまだありません。
+- `allowlist`では、外部のホストへ中継するもの（パスやURLをもとに取りに行くproxy、任意のリポジトリを返すCDN）は、`network.allow`に書いたときだけ通ります。
 - モデルのプロバイダーとの通信は、`off`でも使えます。
 - 次は拒否します：IPアドレスの直接指定、localhost、プライベートアドレス、ホストのUnixソケット、SSH、任意のTCP/UDP、SOCKS、WebSocketのUpgrade。
 - HTTPSはSRTのTLSプロキシで検査します。証明書ピンニングやmTLSを使うクライアントは動かないことがあります。

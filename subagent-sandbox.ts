@@ -36,7 +36,11 @@ export class SubagentSandboxes {
     if (denyRead !== undefined && !Array.isArray(denyRead)) throw new Error('Invalid denyRead: expected an array');
     const cwd = workspaceCwd ?? (workspace === undefined ? parent.cwd : validateWorkspace(workspace, parent.cwd));
     // The protected names are the session's, not the default: a child is protected exactly as its parent is.
-    const config = validateConfig({ ...grants, maxNetworkMode: grants.networkMode, denyRead: [...parent.config.denyRead, ...(denyRead ?? [])], protectedNames: parent.config.protectedNames, socatPath: parent.config.socatPath });
+    // The destination lists are the session's too: a child that starts in allowlist mode admits what its parent does.
+    const config: Config = {
+      ...validateConfig({ ...grants, maxNetworkMode: grants.networkMode, denyRead: [...parent.config.denyRead, ...(denyRead ?? [])], protectedNames: parent.config.protectedNames, socatPath: parent.config.socatPath }),
+      networkAllow: [...parent.config.networkAllow], networkDeny: [...parent.config.networkDeny],
+    };
     const child = this.create(parent, config, cwd);
     child.onDenial = denial => this.onDenial?.(child, denial);
     this.children.add(child);

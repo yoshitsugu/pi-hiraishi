@@ -1,11 +1,13 @@
 {
-  // The human can change this for the current session with /hiraishi-network.
-  "networkMode": "off",
+  // The network mode defaults to "allowlist": only the hosts in
+  // "network": { "allow": ["registry.npmjs.org"] } are reachable, over HTTPS
+  // with GET and HEAD. A person can change the mode for the current session
+  // with /hiraishi-network; write "networkMode" to start somewhere else.
   "readOnly": [],
   "readWrite": [],
   // Literal paths only. Include project-specific secrets here.
   "denyRead": [],
   // Names the sandbox may never write below the working directory or a readWrite grant.
-  "protectedNames": [".git", ".pi"],
+  "protectedNames": [".git", ".pi"]
   // "socatPath": "/absolute/path/to/socat"
 }

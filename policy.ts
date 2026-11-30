@@ -3,9 +3,9 @@ import { homedir } from 'node:os';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { isIP } from 'node:net';
 import { createRequire } from 'node:module';
-import type { SandboxRuntimeConfig } from '@anthropic-ai/sandbox-runtime';
+import type { FilterRequestCallback, SandboxRuntimeConfig } from '@anthropic-ai/sandbox-runtime';
 
-export type NetworkMode = 'off' | 'http-get' | 'http-all';
+export type NetworkMode = 'off' | 'allowlist' | 'http-get' | 'http-all';
 export type HostPlaceholder = '{name}' | '{cwd}' | '{task}' | '{grants}' | '{lines}' | '{timeout}' | '{hiraishi}';
 export const hostPlaceholders: readonly HostPlaceholder[] = ['{name}', '{cwd}', '{task}', '{grants}', '{lines}', '{timeout}', '{hiraishi}'];
 export interface HostOperation { name: string; argv: string[]; timeoutSeconds?: number }
@@ -13,6 +13,10 @@ export interface HostCommand { name: string; path: string; starts?: string; env?
 export interface Config {
   networkMode: NetworkMode;
   maxNetworkMode: NetworkMode;
+  /** Hosts the allowlist mode admits for GET and HEAD over HTTPS; empty by default. */
+  networkAllow: string[];
+  /** Hosts no mode admits; empty by default. */
+  networkDeny: string[];
   readOnly: string[];
   readWrite: string[];
   maxReadOnly: string[];
@@ -30,7 +34,7 @@ export const defaultProtectedNames: readonly string[] = ['.git', '.pi'];
 export class ObsoleteSettingError extends Error {
   constructor(message: string) { super(message); this.name = 'ObsoleteSettingError'; }
 }
-export const isNetworkMode = (value: unknown): value is NetworkMode => ['off', 'http-get', 'http-all'].includes(value as string);
+export const isNetworkMode = (value: unknown): value is NetworkMode => ['off', 'allowlist', 'http-get', 'http-all'].includes(value as string);
 export const within = (path: string, root: string) => path === root || path.startsWith(root.endsWith(sep) ? root : root + sep);
 export const expand = (path: string) => resolve(path.startsWith('~/') ? join(homedir(), path.slice(2)) : path);
 export function canonicalPath(path: string): string {
@@ -61,16 +65,31 @@ const literal = (path: string) => ({ path, literal: true as const });
 export function parseJsonc(text: string): unknown {
   return JSON.parse(text.replace(/"(?:\\.|[^"\\])*"|\/\*[\s\S]*?\*\/|\/\/[^\n\r]*/g, match => match.startsWith('/') ? ' ' : match));
 }
+// The startup mode a configuration implies when it names only a ceiling: the default mode, but never above the ceiling,
+// so a configuration that lowers `maxNetworkMode` alone is not refused for contradicting a default it did not set.
+const defaultNetworkMode = (ceiling: NetworkMode): NetworkMode =>
+  networkRank('allowlist') <= networkRank(ceiling) ? 'allowlist' : ceiling;
 export function validateConfig(value: unknown): Config {
   if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('Invalid Hiraishi configuration');
   const c = value as Record<string, unknown>;
   if ('allowCwdGitWrite' in c)
     throw new ObsoleteSettingError('The allowCwdGitWrite setting was removed: the sandbox cannot write .git or .pi, so changes to a repository go through a registered host command (hostCommands and hiraishi_host). Remove the setting from the Hiraishi configuration file.');
-  const unknown = Object.keys(c).filter(k => !['networkMode', 'maxNetworkMode', 'readOnly', 'readWrite', 'maxReadOnly', 'maxReadWrite', 'denyRead', 'protectedNames', 'socatPath', 'hostCommands'].includes(k));
+  const unknown = Object.keys(c).filter(k => !['networkMode', 'maxNetworkMode', 'network', 'readOnly', 'readWrite', 'maxReadOnly', 'maxReadWrite', 'denyRead', 'protectedNames', 'socatPath', 'hostCommands'].includes(k));
   if (unknown.length) throw new Error(`Invalid Hiraishi configuration: unknown setting ${unknown.join(', ')}`);
   if (c.networkMode !== undefined && !isNetworkMode(c.networkMode) || c.maxNetworkMode !== undefined && !isNetworkMode(c.maxNetworkMode))
-    throw new Error('Invalid Hiraishi configuration: networkMode and maxNetworkMode take off, http-get or http-all');
-  const result: Config = { networkMode: c.networkMode as NetworkMode ?? 'off', maxNetworkMode: c.maxNetworkMode as NetworkMode ?? 'http-all', readOnly: [], readWrite: [], maxReadOnly: [], maxReadWrite: [], denyRead: [], protectedNames: [...defaultProtectedNames] };
+    throw new Error('Invalid Hiraishi configuration: networkMode and maxNetworkMode take off, allowlist, http-get or http-all');
+  const maxNetworkMode = (c.maxNetworkMode as NetworkMode) ?? 'http-all';
+  const result: Config = { networkMode: defaultNetworkMode(maxNetworkMode), maxNetworkMode, networkAllow: [], networkDeny: [], readOnly: [], readWrite: [], maxReadOnly: [], maxReadWrite: [], denyRead: [], protectedNames: [...defaultProtectedNames] };
+  if (c.networkMode !== undefined) result.networkMode = c.networkMode as NetworkMode;
+  if (c.network !== undefined) {
+    const network = c.network;
+    if (!network || typeof network !== 'object' || Array.isArray(network)) throw new Error('Invalid network: expected an object with allow and deny');
+    const record = network as Record<string, unknown>;
+    const extra = Object.keys(record).filter(key => key !== 'allow' && key !== 'deny');
+    if (extra.length) throw new Error(`Invalid network: unknown setting ${extra.join(', ')}`);
+    result.networkAllow = validateHostList(record.allow, 'network.allow');
+    result.networkDeny = validateHostList(record.deny, 'network.deny');
+  }
   if (c.protectedNames !== undefined) result.protectedNames = validateProtectedNames(c.protectedNames);
   if (networkRank(result.networkMode) > networkRank(result.maxNetworkMode)) throw new Error('Invalid Hiraishi configuration: networkMode cannot exceed maxNetworkMode');
   for (const name of ['readOnly', 'readWrite', 'maxReadOnly', 'maxReadWrite', 'denyRead'] as const) {
@@ -167,7 +186,9 @@ export type Grants = Partial<Pick<Config, 'networkMode' | 'maxNetworkMode' | 're
 // configuration the child reads: a child that reads a different file must still keep what its parent protects.
 export interface ParentSession { protectedNames: string[] }
 export interface Ceiling { networkMode: NetworkMode; readOnly: string[]; readWrite: string[] }
-export const networkRank = (mode: NetworkMode) => mode === 'off' ? 0 : mode === 'http-get' ? 1 : 2;
+// Narrowest first: every ceiling check compares these ranks (off < allowlist < http-get < http-all).
+const networkModes = ['off', 'allowlist', 'http-get', 'http-all'] as const;
+export const networkRank = (mode: NetworkMode) => networkModes.indexOf(mode);
 /** A request above the mode the session has now needs the user's decision; everything else starts without asking. */
 export const exceedsNetworkCeiling = (requested: NetworkMode | undefined, limit: NetworkMode): boolean =>
   requested !== undefined && networkRank(requested) > networkRank(limit);
@@ -202,6 +223,7 @@ export function parseGrants(json: string): Grants {
   const raw = value as Record<string, unknown>;
   if ('socatPath' in raw) throw new Error('Invalid --hiraishi-grants: socatPath cannot be set from the command line');
   if ('maxReadOnly' in raw || 'maxReadWrite' in raw) throw new Error('Invalid --hiraishi-grants: maxReadOnly and maxReadWrite are configuration-only ceilings');
+  if ('network' in raw) throw new Error('Invalid --hiraishi-grants: the network allow and deny lists are configuration-only');
   const { replace, cwd: expectedCwd, noHostCommands, hostCommands, parent, ...rest } = raw;
   if (expectedCwd !== undefined && (typeof expectedCwd !== 'string' || !isAbsolute(expectedCwd))) throw new Error('Invalid --hiraishi-grants: cwd must be an absolute path');
   if (noHostCommands !== undefined && typeof noHostCommands !== 'boolean') throw new Error('Invalid --hiraishi-grants: noHostCommands must be a boolean');
@@ -285,6 +307,9 @@ export function mergeGrants(baseline: Config, grants: Grants): Config {
   return {
     networkMode: networkRank(start) <= networkRank(ceiling) ? start : ceiling,
     maxNetworkMode: ceiling,
+    // The destination lists carry over from the configuration alone: no grant may add a host.
+    networkAllow: baseline.networkAllow,
+    networkDeny: baseline.networkDeny,
     readOnly: grants.replace?.readOnly !== undefined ? unique(grants.replace.readOnly) : unique([...baseline.readOnly, ...(grants.readOnly ?? [])]),
     readWrite: grants.replace?.readWrite !== undefined ? unique(grants.replace.readWrite) : unique([...baseline.readWrite, ...(grants.readWrite ?? [])]),
     // A host-launched child gets exactly the grants the parent passed, so its own configuration cannot widen them.
@@ -315,23 +340,98 @@ export function restrictGrants(baseline: Config, grants: Grants): Config {
 const systemWriteRoots = ['/usr', '/bin', '/sbin', '/lib', '/lib64', '/etc', '/proc', '/sys', '/dev', '/run'];
 const systemReadPaths = ['/usr', '/bin', '/sbin', '/lib', '/lib64', '/etc/ssl', '/etc/pki', '/etc/ld.so.cache', '/etc/hosts', '/etc/resolv.conf', '/etc/nsswitch.conf'];
 export const privateAddressRanges = ['0.0.0.0/8', '10.0.0.0/8', '100.64.0.0/10', '127.0.0.0/8', '169.254.0.0/16', '172.16.0.0/12', '192.0.0.0/24', '192.0.2.0/24', '192.168.0.0/16', '198.18.0.0/15', '198.51.100.0/24', '203.0.113.0/24', '224.0.0.0/4', '240.0.0.0/4', '::/128', '::1/128', 'fc00::/7', 'fe80::/10', 'ff00::/8', '2001:db8::/32'];
-
-// SRT's resolved-address guard exempts literal IP destinations and localhost names.
-export function allowsHost(mode: NetworkMode, host: string): boolean {
-  if (mode === 'off') return false;
+// A list entry, and a destination the proxy reports, in the one spelling the network rules compare: lower case, no
+// trailing dot, no port. undefined for anything that is not a public DNS name — a literal IP, localhost, a single label,
+// or a value that carries a path, port or credentials. SRT's resolved-address guard exempts literal IPs and localhost,
+// so this check cannot be left to SRT.
+export function normalizeHost(host: unknown): string | undefined {
+  // A wildcard is not a host name: the URL parser would take it and the entry would silently match nothing.
+  if (typeof host !== 'string' || !host.length || /[*?\s]/.test(host)) return undefined;
   try {
-    const normalized = new URL(`http://${host.includes(':') && !host.startsWith('[') ? `[${host}]` : host}`).hostname.replace(/^\[|\]$/g, '').replace(/\.$/, '').toLowerCase();
-    return !isIP(normalized) && normalized !== 'localhost' && !normalized.endsWith('.localhost') && normalized.includes('.');
-  } catch { return false; }
+    const url = new URL(`http://${host.includes(':') && !host.startsWith('[') ? `[${host}]` : host}`);
+    if (url.port || url.pathname !== '/' || url.search || url.hash || url.username || url.password) return undefined;
+    const normalized = url.hostname.replace(/^\[|\]$/g, '').replace(/\.$/, '').toLowerCase();
+    if (normalized.length > 253 || normalized.startsWith('.') || isIP(normalized)) return undefined;
+    if (normalized === 'localhost' || normalized.endsWith('.localhost') || !normalized.includes('.')) return undefined;
+    if (normalized.split('.').some(label => !label || label.length > 63)) return undefined;
+    return normalized;
+  } catch { return undefined; }
+}
+function validateHostList(value: unknown, name: string): string[] {
+  if (value === undefined) return [];
+  if (!Array.isArray(value) || value.length > 64) throw new Error(`Invalid ${name}: expected an array of up to 64 hostnames`);
+  return [...new Set(value.map(entry => {
+    const host = normalizeHost(entry);
+    if (!host) throw new Error(`Invalid ${name}: each entry must be one public DNS hostname (no scheme, port, IP address or wildcard)`);
+    return host;
+  }))];
 }
 export const NETWORK_DENIAL_GUIDANCE = 'When sandbox network access is denied, if fresh information is needed or network access would make progress more efficient, pause the affected work instead of silently relying on memory or guesses. Explain the missing information and ask the user to choose: continue offline with explicit limitations, or enable the minimum necessary session network mode (/hiraishi-network http-get for GET/HEAD, /hiraishi-network http-all for other HTTP methods). Wait for their answer; never change permissions yourself. If delegated, return the choice to the parent. Do not suggest a mode change for destinations or protocols blocked in every mode.';
 
 export const SUBAGENT_NETWORK_DENIAL_GUIDANCE = 'Subagent network access was denied. Stop the affected work and return the exact operation and minimum necessary permission to the parent. The parent may retry hiraishi_subagent with permissions.networkMode=http-get for GET/HEAD or http-all for other HTTP methods when user authorization covers it; if unsure, set permissions.approval=user so the user can choose. Do not request extra permission for destinations or protocols blocked in every mode.';
 export const networkDenialGuidance = (delegated = false) => delegated ? SUBAGENT_NETWORK_DENIAL_GUIDANCE : NETWORK_DENIAL_GUIDANCE;
 
-export function hostDecision(mode: NetworkMode, host: string, delegated = false): true | { allow: false; reason: string } {
-  return allowsHost(mode, host) ? true : { allow: false, reason: `Hiraishi network mode ${mode}: ${mode === 'off' ? 'external network is disabled' : 'a public DNS hostname is required; literal IPs, localhost and single-label names are not permitted'}. ${networkDenialGuidance(delegated)}` };
+export type NetworkStage = 'connect' | 'request';
+/** Everything the network decision reads. The runner fills both call sites from the same session values. */
+export interface NetworkQuery {
+  mode: NetworkMode;
+  stage: NetworkStage;
+  /** Destination host as the proxy reports it (connect) or evaluated it (request). */
+  host: unknown;
+  port?: number;
+  method?: string;
+  /** A GET or HEAD that the client declared a body for; resolved by the caller from SRT's unshownBody. */
+  hasBody?: boolean;
+  upgraded?: boolean;
+  /** Whether the request came through terminated TLS; the lists and grants admit HTTPS only. */
+  tls?: boolean;
+  allow: readonly string[];
+  deny: readonly string[];
+  delegated?: boolean;
 }
+export type NetworkVerdict = { allow: true } | { allow: false; reason: string };
+const denyVerdict = (cause: string, delegated?: boolean): NetworkVerdict => ({ allow: false, reason: `${cause} ${networkDenialGuidance(delegated)}` });
+
+/**
+ * The one place a destination is admitted. Both SRT hooks call it: the connection hook (a CONNECT target, where the
+ * method is not known yet) and the request hook (after TLS termination, where the method and body are). Deny comes
+ * first: off, then a destination that is not a public DNS name, then the deny list, then the mode.
+ */
+export function networkVerdict(query: NetworkQuery): NetworkVerdict {
+  const label = `Hiraishi network mode ${query.mode}`;
+  if (query.mode === 'off') return denyVerdict(`${label}: external network is disabled.`, query.delegated);
+  const host = normalizeHost(query.host);
+  if (!host) return denyVerdict(`${label}: a public DNS hostname is required; literal IPs, localhost and single-label names are not permitted.`, query.delegated);
+  if (query.deny.includes(host)) return denyVerdict(`${label}: ${host} is on the deny list.`, query.delegated);
+  const listed = query.allow.includes(host);
+  if (query.stage === 'connect') {
+    if (query.mode !== 'allowlist') return { allow: true };
+    if (query.port !== 443) return denyVerdict(`${label}: the allow list admits HTTPS on port 443 only.`, query.delegated);
+    return listed ? { allow: true } : denyVerdict(`${label}: ${host} is not in the allow list.`, query.delegated);
+  }
+  if (query.method === 'CONNECT') return denyVerdict(`${label}: a CONNECT tunnel is not allowed.`, query.delegated);
+  if (query.upgraded) return denyVerdict(`${label}: an upgrade request is not allowed.`, query.delegated);
+  if (query.hasBody && (query.method === 'GET' || query.method === 'HEAD'))
+    return denyVerdict(`${label}: a GET or HEAD request with a body is not allowed.`, query.delegated);
+  const get = query.method === 'GET' || query.method === 'HEAD';
+  const methodDenied = () => denyVerdict(`${label}: ${query.method ?? 'this method'} is not allowed; only GET and HEAD are admitted.`, query.delegated);
+  if (query.mode === 'http-all') return { allow: true };
+  if (query.mode === 'http-get') return get ? { allow: true } : methodDenied();
+  if (query.port !== 443 || !query.tls) return denyVerdict(`${label}: the allow list admits HTTPS on port 443 only.`, query.delegated);
+  if (!get) return methodDenied();
+  return listed ? { allow: true } : denyVerdict(`${label}: ${host} is not in the allow list.`, query.delegated);
+}
+/**
+ * SRT calls the request hook with the parsed request and what the proxy knows about it (destination, scheme, an
+ * unshown body). The runner wraps the hook to count refusals, and the wrapper has to hand both arguments through:
+ * without `info` the hook cannot name the destination and refuses every request.
+ */
+export const countRefusals = (filter: FilterRequestCallback, refused: (request: Request) => void): FilterRequestCallback =>
+  async (request, info) => {
+    const decision = await filter(request, info);
+    if (decision.action === 'deny') refused(request);
+    return decision;
+  };
 export interface PolicyInput { cwd: string; configPath: string; runtimeRoot: string; srtRoot: string; temp: string; home: string; mode: NetworkMode; config: Config; agentDir?: string; delegated?: boolean; paths: SandboxPathSets }
 export interface SandboxPathInput { cwd: string; config: Config; temp: string; home: string; agentDir?: string; srtRoot: string; runtimeRoot: string; configPath: string }
 export type SandboxPathField = 'cwd' | 'config' | 'temp' | 'home' | 'agentDir' | 'srtRoot' | 'runtimeRoot' | 'configPath';
@@ -502,10 +602,15 @@ export function runtimePolicy(input: PolicyInput): SandboxRuntimeConfig {
       allowedDomains: [], deniedDomains: [], deniedResolvedAddresses: privateAddressRanges,
       allowAllUnixSockets: false, allowLocalBinding: false, refuseOpaqueTunnels: true, requireHostMatch: true,
       tlsTerminate: { excludeDomains: [] },
-      filterRequest: async request => {
-        const allowed = mode !== 'off' && !request.headers.has('upgrade') && request.method !== 'CONNECT' &&
-          (mode === 'http-all' || request.method === 'GET' || request.method === 'HEAD');
-        return allowed ? { action: 'allow' } : { action: 'deny', reason: `Hiraishi network mode ${mode}: request refused. ${networkDenialGuidance(input.delegated)}` };
+      filterRequest: async (request, info) => {
+        // A GET or HEAD can declare a body, and SRT then builds the Request without it: the callback has to ask.
+        const body = request.method === 'GET' || request.method === 'HEAD' ? await info?.unshownBody?.() : undefined;
+        const verdict = networkVerdict({
+          mode, stage: 'request', host: info?.target?.host, port: info?.target?.port, method: request.method,
+          hasBody: body === true, upgraded: request.headers.has('upgrade'), tls: info?.scheme === 'https',
+          allow: config.networkAllow, deny: config.networkDeny, delegated: input.delegated,
+        });
+        return verdict.allow ? { action: 'allow' } : { action: 'deny', reason: verdict.reason };
       },
     },
     ...(config.socatPath ? { socatPath: config.socatPath } : {}),

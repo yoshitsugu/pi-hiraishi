@@ -1,7 +1,7 @@
 import { spawn, type ChildProcess } from 'node:child_process';
 import { SandboxManager } from '@anthropic-ai/sandbox-runtime';
 import type { SandboxRuntimeConfig } from '@anthropic-ai/sandbox-runtime';
-import { hostDecision, runtimePolicy, networkDenialGuidance } from './policy.ts';
+import { countRefusals, networkVerdict, runtimePolicy, networkDenialGuidance } from './policy.ts';
 import type { DenialCount, NetworkDenial, Request, Response, RunnerInit } from './protocol.ts';
 
 const quote = (value: string) => "'" + value.replaceAll("'", "'\\''") + "'";
@@ -123,16 +123,12 @@ process.on('message', (message: RunnerInit | Request) => {
       const missing = dependencies.errors.filter(e => !(init!.config.socatPath && e === 'socat not installed'));
       if (missing.length || dependencies.warnings.length) throw new Error([...missing, ...dependencies.warnings].join('; '));
       policy = runtimePolicy(init!);
-      const filterRequest = policy.network.filterRequest!;
-      policy.network.filterRequest = async request => {
-        const decision = await filterRequest(request);
-        if (decision.action === 'deny') denied({ kind: 'network', target: requestHost(request.url) });
-        return decision;
-      };
-      await SandboxManager.initialize(policy, async ({ host }) => {
-        const decision = hostDecision(init!.mode, host, init!.delegated);
-        if (decision !== true) denied({ kind: 'network-host', target: host.slice(0, 200) });
-        return decision;
+      policy.network.filterRequest = countRefusals(policy.network.filterRequest!, request => denied({ kind: 'network', target: requestHost(request.url) }));
+      await SandboxManager.initialize(policy, async ({ host, port }) => {
+        const verdict = networkVerdict({ mode: init!.mode, stage: 'connect', host, port, allow: init!.config.networkAllow, deny: init!.config.networkDeny, delegated: init!.delegated });
+        if (verdict.allow) return true;
+        denied({ kind: 'network-host', target: host.slice(0, 200) });
+        return { allow: false, reason: verdict.reason };
       }, false);
       // A root read deny also masks SRT's early socket mounts; re-expose only its own relay endpoints.
       const sockets = [SandboxManager.getLinuxHttpSocketPath(), SandboxManager.getLinuxSocksSocketPath()].filter((p): p is string => !!p);

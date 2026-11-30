@@ -253,6 +253,35 @@ integration('network refusal guidance survives clients discarding the proxy resp
     assert.match(output,/hiraishi-network http-get/);
   } finally {await f.cleanup();}
 });
+integration('a listed destination and an all-method session reach the request hook instead of being refused', async () => {
+  // The proxy hands the request hook the destination and the scheme. If the runner drops them, every request is
+  // refused as an unknown destination, which is what this check watches for: the tool reports a refusal only when the
+  // runner counted one.
+  const f=await fixture();
+  const fetch=async (session: SandboxSession, url: string, method: string) => {
+    let output='';
+    await createOperations(session).bash.exec(`curl -sS -o /dev/null --max-time 10 -X ${method} ${url}; printf finished`,session.cwd,{onData:d=>output+=d,timeout:20});
+    return output;
+  };
+  try {
+    await f.session.stop();
+    const allowlisted=new SandboxSession(f.session.cwd,`${f.root}/config.json`,validateConfig({...(socatPath?{socatPath}:{}),network:{allow:['example.com']}}));
+    try {
+      await allowlisted.start();
+      assert.match(await fetch(allowlisted,'https://not-listed.example/','GET'),/network access was refused/,'the session does record refusals');
+      const listed=await fetch(allowlisted,'https://example.com/','GET');
+      assert.match(listed,/finished/);
+      assert(!listed.includes('network access was refused'),listed);
+    } finally {await allowlisted.stop();}
+    const all=new SandboxSession(f.session.cwd,`${f.root}/config.json`,validateConfig({...(socatPath?{socatPath}:{}),networkMode:'http-all'}));
+    try {
+      await all.start();
+      const post=await fetch(all,'https://example.com/','POST');
+      assert.match(post,/finished/);
+      assert(!post.includes('network access was refused'),post);
+    } finally {await all.stop();}
+  } finally {await f.cleanup();}
+});
 integration('direct TCP, Unix sockets, and proxy connections to internal services are refused', async () => {
   const server=createServer(socket=>socket.end('host service'));
   server.listen(0,'127.0.0.1');await once(server,'listening');
@@ -274,18 +303,6 @@ integration('initialization failure refuses tools and does not restore local ada
   const s=new SandboxSession(`${root}/project`,`${root}/config`,validateConfig({socatPath:`${root}/missing-socat`}));
   try {await assert.rejects(s.start());assert.equal(s.status,'failed');await assert.rejects(s.request({op:'bash',command:'touch bypass'}));assert(!existsSync(`${root}/project/bypass`));}
   finally{await s.stop();rmSync(root,{recursive:true,force:true});}
-});
-integration('SRT enforces methods on local HTTP and TLS-terminated HTTPS including keep-alive', async () => {
-  const root=mkdtempSync('/tmp/hiraishi-network-');
-  try {
-    const cert=spawnSync('/usr/bin/openssl',['req','-x509','-newkey','rsa:2048','-nodes','-keyout',`${root}/server.key`,'-out',`${root}/server.crt`,'-days','1','-subj','/CN=localhost','-addext','subjectAltName=DNS:localhost'],{encoding:'utf8'});
-    assert.equal(cert.status,0,cert.stderr);
-    const {spawn}=await import('node:child_process');
-    const child=spawn(process.execPath,['fixtures/network.mjs',root],{env:{PATH:process.env.PATH,HOME:process.env.HOME,HIRAISHI_TEST_SOCAT:socatPath,TMPDIR:root,NODE_EXTRA_CA_CERTS:`${root}/server.crt`},detached:true,stdio:['ignore','pipe','pipe']});
-    let output='';child.stdout.on('data',d=>output+=d);child.stderr.on('data',d=>output+=d);
-    const timer=setTimeout(()=>process.kill(-child.pid!,'SIGKILL'),15000);
-    try{const [code]=await once(child,'close');assert.equal(code,0,output);assert.match(output,/checks passed/);}finally{clearTimeout(timer);try{process.kill(-child.pid!,'SIGKILL')}catch(e){if((e as NodeJS.ErrnoException).code!=='ESRCH')throw e;}}
-  }finally{rmSync(root,{recursive:true,force:true});}
 });
 integration('explicit read grants, write grants, credential denies, and SRT private keys retain their boundaries', async () => {
   const f=await fixture();
@@ -382,7 +399,8 @@ integration('stop takes priority over startup and mode changes and coalesces con
     await s.stop();await interrupted;
     assert.equal(s.status,'stopped');assert.equal((s as any).runner,undefined);
     await assert.rejects(s.request({op:'bash',command:'touch bypass'}));
-    await s.start();assert.equal(s.mode,'off');
+    // The startup mode is the configuration's default, which is the allow list now.
+    await s.start();assert.equal(s.mode,'allowlist');
   } finally {await s.stop();rmSync(root,{recursive:true,force:true});}
 });
 
@@ -430,7 +448,7 @@ integration('subagents enforce independent defaults, explicit grants and inherit
   const f = await fixture();
   writeFileSync(`${f.root}/project/.env`, 'synthetic private value');
   const parent = new SandboxSession(f.session.cwd, `${f.root}/config.json`, validateConfig({
-    ...f.session.config, networkMode: 'http-all', readOnly: [`${f.root}/read-only`], readWrite: [`${f.root}/extra-write`], denyRead: [`${f.root}/project/.env`],
+    ...(socatPath ? { socatPath } : {}), networkMode: 'http-all', readOnly: [`${f.root}/read-only`], readWrite: [`${f.root}/extra-write`], denyRead: [`${f.root}/project/.env`],
   }));
   const children = new SubagentSandboxes();
   const ctx = { executeTool: async (_name: string, args: any) => {
@@ -469,7 +487,7 @@ integration('subagent workspace limits reads, writes and shell and unions denyRe
   writeFileSync(`${f.root}/project/other/sibling.txt`, 'sibling');
   symlinkSync(`${f.root}/outside`, `${f.root}/project/sub/escape`);
   const parent = new SandboxSession(f.session.cwd, `${f.root}/config.json`, validateConfig({
-    ...f.session.config, networkMode: 'off', denyRead: [`${f.root}/project/.parent-secret`],
+    ...(socatPath ? { socatPath } : {}), networkMode: 'off', denyRead: [`${f.root}/project/.parent-secret`],
   }));
   const children = new SubagentSandboxes();
   const ctx = { executeTool: async (name: string, args: any) => {

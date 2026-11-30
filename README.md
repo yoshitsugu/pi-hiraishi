@@ -23,7 +23,6 @@ Save settings to `~/.pi/agent/hiraishi/config.json` (or the same place under a c
 
 ```json
 {
-  "networkMode": "off",
   "maxNetworkMode": "http-all",
   "readOnly": [],
   "readWrite": [],
@@ -40,8 +39,9 @@ The session working directory is readable and writable, including deletion. Ever
 | `readOnly` | Reference repositories, documentation, skills and toolchains (read only). |
 | `readWrite` | Caches and other directories that tools may modify. |
 | `denyRead` | Files or directories to hide, such as `.env`. Missing paths are accepted. |
-| `networkMode` | The startup network mode (see below). |
-| `maxNetworkMode` | The highest mode that can be reached while running. Defaults to `http-all`, so a person can always raise the mode. |
+| `networkMode` | The startup network mode (see below). Defaults to `allowlist`. |
+| `maxNetworkMode` | The highest mode that can be reached while running. Modes are ordered `off` < `allowlist` < `http-get` < `http-all`. Defaults to `http-all`, so a person can always raise the mode. |
+| `network` | `allow` and `deny` host lists for the network (see below). Both are empty by default. |
 | `maxReadOnly`<br>`maxReadWrite` | Path ceilings for requests that need no confirmation (next paragraph). |
 
 `maxReadOnly` and `maxReadWrite` grant nothing by themselves. They widen the path ceiling that `--hiraishi-grants`, `hiraishi_subagent` and a host command's `{cwd}` are checked against before a dialog. The session working directory and the configured `readOnly` and `readWrite` grants are already inside that ceiling, so requests for them need no dialog. Add an entry here to accept, without asking, a request for a path outside them. `maxReadWrite` also counts as a read ceiling.
@@ -67,14 +67,27 @@ Apply changes with a new session or `/reload`.
 
 ## Network
 
-A person switches modes with `/hiraishi-network <mode>`. Without an argument it shows the current mode.
+The default mode is `allowlist`: only the hosts in `network.allow` are reachable, over HTTPS (port 443) and only with GET and HEAD. A person switches modes with `/hiraishi-network <mode>`; without an argument it shows the current mode.
 
 | Mode | Allowed traffic |
 | --- | --- |
-| `off` | No external access (default). |
-| `http-get` | HTTP/HTTPS GET and HEAD to public DNS hostnames. |
-| `http-all` | All HTTP methods to public DNS hostnames. |
+| `off` | No external access. The allow list is stopped too. |
+| `allowlist` (default) | GET and HEAD over HTTPS (port 443) to the hosts in `network.allow`. |
+| `http-get` | HTTP/HTTPS GET and HEAD to public DNS hostnames, on any port. |
+| `http-all` | All HTTP methods to public DNS hostnames, on any port. |
 
+`network.allow` and `network.deny` are host names and are empty by default:
+
+```json
+"network": { "allow": ["registry.npmjs.org"], "deny": [] }
+```
+
+- A host in `network.deny` is refused in every mode, before any list admits it.
+- The lists take public DNS host names only: no scheme, port, IP address, `localhost` or single-label name, and no wildcard.
+- The lists admit HTTPS on port 443 only. A plain HTTP request, or any other port, needs `http-get` or `http-all`.
+- A GET or HEAD that carries a body is refused in every mode.
+- A host that is not in the allow list is refused. Asking a session for one is not available yet.
+- In `allowlist`, a host that relays to another host (a proxy that fetches by path or URL, a CDN that serves any repository) is admitted only when you write it into `network.allow`.
 - Connections to the model provider work in every mode, including `off`.
 - Blocked: literal IPs, localhost, private addresses, host Unix sockets, SSH, arbitrary TCP/UDP, SOCKS and WebSocket upgrades.
 - HTTPS is inspected through SRT's TLS proxy. Clients that pin certificates or use mTLS may fail.

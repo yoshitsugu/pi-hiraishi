@@ -254,11 +254,11 @@ export default function hiraishi(pi: ExtensionAPI) {
   pi.on('session_start', (_event, ctx) => start(ctx));
   pi.on('session_tree', (_event, ctx) => start(ctx));
   pi.registerCommand('hiraishi-network', {
-    description: 'Show or change this session network mode: off, http-get, http-all. Changing stops running tools. Human command only.',
+    description: 'Show or change this session network mode: off, allowlist, http-get, http-all. Changing stops running tools. Human command only.',
     handler: async (args, ctx) => {
       const mode = args.trim();
-      if (!mode) { ctx.ui.notify(`Hiraishi: ${session?.status ?? 'unavailable'} · ${session?.mode ?? 'off'}. Usage: /hiraishi-network off|http-get|http-all`, 'info'); return; }
-      if (!isNetworkMode(mode)) { ctx.ui.notify('Choose off, http-get, or http-all.', 'error'); return; }
+      if (!mode) { ctx.ui.notify(`Hiraishi: ${session?.status ?? 'unavailable'} · ${session?.mode ?? 'off'}. Usage: /hiraishi-network off|allowlist|http-get|http-all`, 'info'); return; }
+      if (!isNetworkMode(mode)) { ctx.ui.notify('Choose off, allowlist, http-get, or http-all.', 'error'); return; }
       // The mode the user asked for is recorded even when it is already in force: choosing off again is still a choice,
       // and the sessions that were stopped with it have to be countable.
       records.grant('network-mode', mode);
