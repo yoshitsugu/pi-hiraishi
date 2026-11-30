@@ -1,8 +1,9 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, mkdirSync, rmSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { installHostBridge, HOST_TOOL, renderApproval, renderApprovalDetail, approvalChoices, displayWidth, type ApprovalInput, type HostExec } from './host-bridge.ts';
-import { canonicalPath, validateConfig, type Config, type HostCommand } from './policy.ts';
+import { canonicalPath, mergeGrants, parseGrants, validateConfig, type Config, type HostCommand } from './policy.ts';
+import { Records } from './records.ts';
 import type { ExtensionAPI, ExtensionToolContext } from '@earendil-works/pi-coding-agent';
 
 const commands: HostCommand[] = [
@@ -23,17 +24,19 @@ const commands: HostCommand[] = [
 
 interface Harness {
   calls: { bin: string; args: string[]; timeout: number; env?: string[] }[]; ctx: ExtensionToolContext;
-  setFailed(value: boolean): void; reset(): void;
+  setFailed(value: boolean): void; setAborted(value: boolean): void; setSessionMode(mode: 'off' | 'http-get' | 'http-all'): void; reset(): void;
   run(input: Record<string, unknown>, signal?: AbortSignal): Promise<{ details: { status: string }; content: { text: string }[] }>;
 }
 
-function harness(configured: HostCommand[], roots: string[], options: { baseline?: Config; denyRead?: string[]; ceiling?: { networkMode: 'off' | 'http-get' | 'http-all'; readOnly: string[]; readWrite: string[] }; ctx?: ExtensionToolContext; real?: boolean } = {}): Harness {
+function harness(configured: HostCommand[], roots: string[], options: { baseline?: Config; denyRead?: string[]; ceiling?: { networkMode: 'off' | 'http-get' | 'http-all'; readOnly: string[]; readWrite: string[] }; sessionMode?: 'off' | 'http-get' | 'http-all'; protectedNames?: string[]; ctx?: ExtensionToolContext; real?: boolean; records?: Records } = {}): Harness {
   const tools = new Map<string, any>();
   const calls: { bin: string; args: string[]; timeout: number; env?: string[] }[] = [];
   let failed = false;
+  let abortedAfterStart = false;
   const exec: HostExec = async (bin, args, execOptions) => {
     if (execOptions.signal?.aborted) return { output: '', failed: false, aborted: true };
     calls.push({ bin, args, timeout: execOptions.timeout, env: execOptions.env });
+    if (abortedAfterStart) return { output: 'partial', failed: false, aborted: true };
     return { output: failed ? 'boom' : 'ok', failed };
   };
   let loading = true;
@@ -46,11 +49,13 @@ function harness(configured: HostCommand[], roots: string[], options: { baseline
   } as unknown as ExtensionAPI;
   const baseline = options.baseline ?? validateConfig({});
   const ceiling = options.ceiling ?? { networkMode: 'http-get' as const, readOnly: [] as string[], readWrite: [] as string[] };
+  let sessionMode = options.sessionMode ?? ceiling.networkMode;
   const installed = installHostBridge(pi, {
     hiraishiPath: '/opt/hiraishi/hiraishi.ts',
     commands: () => configured,
     baseline: () => baseline,
-    scope: () => ({ ceiling, writable: roots, denyRead: options.denyRead ?? [] }),
+    scope: () => ({ ceiling, sessionMode, protectedNames: options.protectedNames ?? ['.git', '.pi'], writable: roots, denyRead: options.denyRead ?? [] }),
+    ...(options.records ? { records: options.records } : {}),
     ...(options.real ? {} : { exec }),
   });
   loading = false;
@@ -59,6 +64,8 @@ function harness(configured: HostCommand[], roots: string[], options: { baseline
     calls,
     ctx,
     setFailed: (value: boolean) => { failed = value; },
+    setAborted: (value: boolean) => { abortedAfterStart = value; },
+    setSessionMode: (mode: 'off' | 'http-get' | 'http-all') => { sessionMode = mode; },
     reset: () => installed.reset(),
     run: (input, signal) => tools.get(HOST_TOOL).execute('id', input, signal, undefined, ctx) as Promise<{ details: { status: string }; content: { text: string }[] }>,
   };
@@ -353,7 +360,7 @@ test('a cwd outside the write ceiling asks the user with the command, workspace,
       }),
     });
     const started = await h.run({ command: 'hc', operation: 'run', name: 'fix', cwd: `${root}/outside`, task: 'Fix\tit\nnow', grants: JSON.stringify({ readOnly: [`${root}/docs`] }) });
-    assert.equal(started.details.status, 'complete');
+    assert.equal(started.details.status, 'complete', started.content[0]!.text);
     assert.equal(prompts.length, 1);
     assert.equal(h.calls.length, 1);
     assert.equal(h.calls[0]!.args[5], `${root}/outside`);
@@ -409,14 +416,14 @@ const approvalInput = (overrides: Partial<ApprovalInput> = {}): ApprovalInput =>
   command: 'hc', operation: 'run', cwd: '/work/outside', timeout: 120,
   scope: {
     ceiling: { networkMode: 'http-get', readOnly: ['/work/docs'], readWrite: ['/work/cache'] },
-    writable: ['/work/ws', '/work/cache'], denyRead: ['/work/.env'],
+    sessionMode: 'http-get', protectedNames: ['.git', '.pi'], writable: ['/work/ws', '/work/cache'], denyRead: ['/work/.env'],
   },
   home: '/home/u', sessionCommands: ['hc'],
   ...overrides,
 });
 const quietScope: ApprovalInput['scope'] = {
   ceiling: { networkMode: 'off', readOnly: ['/work/docs'], readWrite: ['/work/cache'] },
-  writable: ['/work/ws', '/work/cache'], denyRead: ['/work/.env'],
+  sessionMode: 'off', protectedNames: ['.git', '.pi'], writable: ['/work/ws', '/work/cache'], denyRead: ['/work/.env'],
 };
 const dangerLine = (lines: string[]) => lines.find(line => line.startsWith('! 危険度: '))!;
 const noGrantsCommand: HostCommand[] = [{ name: 'nc', path: '/usr/bin/nc', operations: [{ name: 'run', argv: ['run', '{cwd}', '{task}'] }] }];
@@ -443,7 +450,7 @@ test('the approval dialog marks new permissions and separates the session from i
   assert(lines.includes('± 書込: /work/ws（セッションでは書ける）'), 'a write path the child drops is shown as a replacement');
   assert(lines.includes('+ 読取: /work/ref'));
   assert(!lines.some(line => line.startsWith('+ 読取: /work/docs')), 'a path inside the session read ceiling is not new');
-  assert(lines.includes('± 通信: off（セッション上限: http-get）'), 'a lowered mode is compared with the ceiling, not the session mode');
+  assert(lines.includes('± 通信: off（今のモード: http-get）'), 'a lowered mode is compared with the mode the session has now');
   assert(lines.includes('秘密: セッションと同じ'), 'denyRead is the session state and may say so');
   assert(lines.includes('委譲: セッション上限と同じ'), 'delegation is compared with the ceiling, not the session state');
 });
@@ -471,14 +478,17 @@ test('the danger line is derived from the four conditions', () => {
     '! 危険度: 低 — セッションを超える追加なし');
   assert.equal(dangerLine(renderApproval(approvalInput({ granted: { networkMode: 'off', maxNetworkMode: 'off', denyRead: ['/work/.env'] }, sessionCommands: [] }))),
     '! 危険度: 中 — 作業ディレクトリ外への書き込み');
-  assert.equal(dangerLine(renderApproval(approvalInput({ cwd: '/work/ws', granted: { networkMode: 'http-get', maxNetworkMode: 'http-get', denyRead: ['/work/.env'] }, sessionCommands: [] }))),
+  assert.equal(dangerLine(renderApproval(approvalInput({ cwd: '/work/ws', scope: quietScope, granted: { networkMode: 'http-get', maxNetworkMode: 'http-get', denyRead: ['/work/.env'] }, sessionCommands: [] }))),
     '! 危険度: 中 — ネットワーク有効');
+  // Asking for no more than the session already has is not a risk.
+  assert.equal(dangerLine(renderApproval(approvalInput({ cwd: '/work/ws', granted: { networkMode: 'http-get', maxNetworkMode: 'http-get', denyRead: ['/work/.env'] }, sessionCommands: [] }))),
+    '! 危険度: 低 — セッションを超える追加なし');
   assert.equal(dangerLine(renderApproval(approvalInput({ cwd: '/work/ws', scope: quietScope, granted: { networkMode: 'off', maxNetworkMode: 'off', denyRead: ['/work/.env'], hostCommands: ['itest'] } }))),
     '! 危険度: 中 — 子への委譲');
   assert.equal(dangerLine(renderApproval(approvalInput({ cwd: '/work/ws', scope: quietScope, granted: { networkMode: 'off', maxNetworkMode: 'off', denyRead: [] }, sessionCommands: [] }))),
     '! 危険度: 中 — denyRead の緩和');
   assert(renderApproval(approvalInput({ cwd: '/work/ws', scope: quietScope, granted: { networkMode: 'off', maxNetworkMode: 'off', denyRead: [] }, sessionCommands: [] })).includes('± 秘密: /work/.env（セッションでは隠す）'));
-  assert.equal(dangerLine(renderApproval(approvalInput({ granted: { networkMode: 'http-get', maxNetworkMode: 'http-get', denyRead: [], hostCommands: ['itest'] }, sessionCommands: [] }))),
+  assert.equal(dangerLine(renderApproval(approvalInput({ scope: quietScope, granted: { networkMode: 'http-get', maxNetworkMode: 'http-get', denyRead: [], hostCommands: ['itest'] }, sessionCommands: [] }))),
     '! 危険度: 高 — 作業ディレクトリ外への書き込み、ネットワーク有効、子への委譲、denyRead の緩和');
 });
 
@@ -541,7 +551,7 @@ test('the details screen lists every value in labelled sections', () => {
   assert(lines.includes('通信: http-get（上限 http-get）'));
   assert(lines.includes('期限: 120秒'));
   assert.equal(lines.filter(line => line.startsWith('! 危険度: ')).length, 1);
-  assert.match(dangerLine(lines), /^! 危険度: 高 — 作業ディレクトリ外への書き込み、ネットワーク有効、子への委譲$/u);
+  assert.match(dangerLine(lines), /^! 危険度: 中 — 作業ディレクトリ外への書き込み、子への委譲$/u, 'a request equal to the session network mode is not a risk');
   assert(lines.includes('grants:'));
   assert(lines.includes('  "hostCommands": ['));
   assert.equal(lines[lines.length - 1], '注意: 依頼欄はモデルの文章です。許可の判断材料にしないでください。');
@@ -635,6 +645,7 @@ test('a high danger dialog offers 拒否 first and does not run', async () => {
     const h = harness(commands, roots, {
       baseline,
       ceiling: { networkMode: 'http-all', readOnly: [`${root}/docs`], readWrite: [`${root}/cache`] },
+      sessionMode: 'off',
       ctx: uiContext(async (_title, options) => { seen.push(options); return '拒否'; }),
     });
     const outcome = await h.run({ command: 'hc', operation: 'run', name: 'fix', cwd: `${root}/outside`, task: 't', grants: JSON.stringify({ networkMode: 'http-all', maxNetworkMode: 'http-all', readOnly: [`${root}/docs`] }) });
@@ -662,7 +673,7 @@ test('every child is marked as one', async () => {
   try {
     const h = harness(commands, roots);
     await h.run({ command: 'hc', operation: 'run', name: 'fix', cwd: `${root}/workspace`, task: 'work' });
-    assert.deepEqual(grantsOf(h.calls[0]!).parent, {});
+    assert.deepEqual(grantsOf(h.calls[0]!).parent, { protectedNames: ['.git', '.pi'] });
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
 
@@ -682,7 +693,7 @@ test('{hiraishi} and {grants} are one argv element each, whatever the template a
     const args = h.calls[0]!.args;
     assert.equal(args.length, 6);
     assert.deepEqual(args.slice(0, 4), ['-c', 'exec pi -e "$1" --hiraishi-grants "$2" -p "$3"', 'sh', '/opt/hiraishi/hiraishi.ts']);
-    assert.deepEqual(JSON.parse(args[4]!).parent, {});
+    assert.deepEqual(JSON.parse(args[4]!).parent, { protectedNames: ['.git', '.pi'] });
     assert.equal(args[5], 'Fix the test');
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
@@ -696,6 +707,474 @@ test('an operation that passes {grants} works without {hiraishi}', async () => {
     }] }).hostCommands!;
     const h = harness(fixed, roots, { baseline });
     assert.equal((await h.run({ command: 'hc', operation: 'run' })).details.status, 'complete');
-    assert.deepEqual(JSON.parse(h.calls[0]!.args[3]!).parent, {});
+    assert.deepEqual(JSON.parse(h.calls[0]!.args[3]!).parent, { protectedNames: ['.git', '.pi'] });
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test('a child may not start above the mode the session has now, and the user decides the difference', async () => {
+  const { root, roots, baseline } = setup();
+  const ceiling = { networkMode: 'http-all' as const, readOnly: [`${root}/docs`], readWrite: [`${root}/cache`] };
+  try {
+    const headless = harness(commands, roots, { baseline, ceiling, sessionMode: 'off' });
+    const blocked = await headless.run({ command: 'hc', operation: 'run', name: 'fix', cwd: `${root}/workspace`, task: 't', grants: JSON.stringify({ networkMode: 'http-get' }) });
+    assert.equal(blocked.details.status, 'blocked');
+    assert.match(blocked.content[0]!.text, /above this session's current mode off/);
+    assert.match(blocked.content[0]!.text, /\/hiraishi-network/);
+    assert.equal(headless.calls.length, 0, 'nothing starts without the user');
+
+    const prompts: string[] = [];
+    const asking = harness(commands, roots, { baseline, ceiling, sessionMode: 'off', ctx: uiContext(async title => { prompts.push(title); return '実行'; }) });
+    const started = await asking.run({ command: 'hc', operation: 'run', name: 'fix', cwd: `${root}/workspace`, task: 't', grants: JSON.stringify({ networkMode: 'http-get' }) });
+    assert.equal(started.details.status, 'complete');
+    assert.equal(prompts.length, 1);
+    assert.match(prompts[0]!, /\+ 通信: http-get/);
+    const approved = JSON.parse(asking.calls[0]!.args[10]!);
+    assert.equal(approved.networkMode, 'http-get');
+    assert.equal(approved.maxNetworkMode, 'http-get');
+
+    const refused = harness(commands, roots, { baseline, ceiling, sessionMode: 'off', ctx: uiContext(async () => '拒否') });
+    const denied = await refused.run({ command: 'hc', operation: 'run', name: 'fix', cwd: `${root}/workspace`, task: 't', grants: JSON.stringify({ networkMode: 'http-get' }) });
+    assert.equal(denied.details.status, 'blocked');
+    assert.equal(refused.calls.length, 0);
+
+    // The configured maximum no longer reaches a child by itself: the current mode does.
+    const quiet = harness(commands, roots, { baseline, ceiling, sessionMode: 'off' });
+    const closed = await quiet.run({ command: 'hc', operation: 'run', name: 'fix', cwd: `${root}/workspace`, task: 't', grants: JSON.stringify({ readOnly: [`${root}/docs`] }) });
+    assert.equal(closed.details.status, 'complete');
+    assert.equal(JSON.parse(quiet.calls[0]!.args[10]!).maxNetworkMode, 'off');
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test('the judgment record names the host operation it allowed and the call it refused', async () => {
+  const { root, roots, baseline } = setup();
+  const entries: Record<string, unknown>[] = [];
+  const records = new Records();
+  records.attach((_type, data) => { entries.push(data); });
+  try {
+    const h = harness(commands, roots, { baseline, records });
+    await h.run({ command: 'hc', operation: 'list' });
+    const granted = entries.find(entry => entry.kind === 'grant')!;
+    assert.equal(granted.grant, 'host-command');
+    assert.equal(granted.target, 'hc list');
+    assert.equal(granted.tool, HOST_TOOL);
+    assert.equal(granted.call, 'id');
+    // A decision about permissions is a refusal and is recorded; a malformed request is not.
+    const malformed = await h.run({ command: 'missing', operation: 'run' });
+    assert.equal(malformed.details.status, 'blocked');
+    assert.equal(entries.filter(entry => entry.kind === 'denial').length, 0, 'an unknown command is an input error');
+    const refused = await h.run({ command: 'hc', operation: 'run', name: 'fix', cwd: `${root}/workspace`, task: 't', grants: JSON.stringify({ readOnly: ['/etc'] }) });
+    assert.equal(refused.details.status, 'blocked');
+    const denial = entries.find(entry => entry.kind === 'denial')!;
+    assert.equal(denial.tool, HOST_TOOL);
+    assert.equal(denial.count, 1);
+    assert.deepEqual((denial.items as { target: string }[])[0]!.target, 'hc run');
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test('a registered operation is recorded as used even when it fails or is cancelled after it started', async () => {
+  const { root, roots, baseline } = setup();
+  const entries: Record<string, unknown>[] = [];
+  const records = new Records();
+  records.attach((_type, data) => { entries.push(data); });
+  try {
+    const failing = harness(commands, roots, { baseline, records });
+    failing.setFailed(true);
+    assert.equal((await failing.run({ command: 'hc', operation: 'list' })).details.status, 'failed');
+    const failedGrant = entries.find(entry => entry.kind === 'grant')!;
+    assert.equal((failedGrant.detail as { status: string }).status, 'failed');
+
+    const cancelled = harness(commands, roots, { baseline, records });
+    cancelled.setAborted(true);
+    assert.equal((await cancelled.run({ command: 'hc', operation: 'list' })).details.status, 'cancelled');
+    assert.equal((entries.filter(entry => entry.kind === 'grant').at(-1)!.detail as { status: string }).status, 'cancelled');
+
+    const refused = harness(commands, roots, { baseline, records });
+    assert.equal((await refused.run({ command: 'missing', operation: 'list' })).details.status, 'blocked');
+    assert.equal(entries.filter(entry => entry.kind === 'grant').length, 2, 'a refused request never started, so it is no use');
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test('the child grants carry the protected names of this session, not the ones the child happens to read', async () => {
+  const { root, roots, baseline } = setup();
+  try {
+    const h = harness(commands, roots, { baseline, protectedNames: ['.git', '.pi', '.hg'] });
+    await h.run({ command: 'hc', operation: 'run', name: 'fix', cwd: `${root}/workspace`, task: 't' });
+    const child = parseGrants(h.calls[0]!.args[10]!);
+    assert.deepEqual(child.parent?.protectedNames, ['.git', '.pi', '.hg']);
+    // The child reads a different configuration: what this session protects is kept, and the child's own names are added.
+    const childBaseline = validateConfig({ protectedNames: ['.svn'], hostCommands: [{ name: 'itest', path: '/usr/bin/itest', delegable: true, operations: [{ name: 'run', argv: ['run'] }] }] });
+    assert.deepEqual(mergeGrants(childBaseline, child).protectedNames, ['.git', '.pi', '.hg', '.svn']);
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test('a session mode change while the dialog is open sends the request back to the user', async () => {
+  const { root, roots, baseline } = setup();
+  const ceiling = { networkMode: 'http-all' as const, readOnly: [`${root}/docs`], readWrite: [`${root}/cache`] };
+  try {
+    let h: Harness | undefined;
+    h = harness(commands, roots, {
+      baseline, ceiling, sessionMode: 'off',
+      ctx: uiContext(async () => { h!.setSessionMode('off'); return '実行'; }),
+    });
+    const started = await h.run({ command: 'hc', operation: 'run', name: 'fix', cwd: `${root}/workspace`, task: 't', grants: JSON.stringify({ networkMode: 'http-get' }) });
+    assert.equal(started.details.status, 'complete');
+    assert.equal(h.calls.length, 1);
+
+    // The dialog was shown for a session with http-get; the session is off by the time the answer arrives, so the user
+    // answered about a session that no longer exists in that shape and nothing starts.
+    const changed = harness(commands, roots, {
+      baseline, ceiling, sessionMode: 'http-get',
+      ctx: uiContext(async () => { changed.setSessionMode('off'); return '実行'; }),
+    });
+    const blocked = await changed.run({ command: 'hc', operation: 'run', name: 'fix', cwd: `${root}/outside`, task: 't', grants: JSON.stringify({ networkMode: 'http-get' }) });
+    assert.equal(blocked.details.status, 'blocked');
+    assert.match(blocked.content[0]!.text, /network mode changed from http-get to off/);
+    assert.equal(changed.calls.length, 0);
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test('a workspace replaced by a symlink while the dialog is open is refused', async () => {
+  const { root, roots, baseline } = setup();
+  const ceiling = { networkMode: 'http-get' as const, readOnly: [`${root}/docs`], readWrite: [] as string[] };
+  mkdirSync(`${root}/elsewhere`);
+  mkdirSync(`${root}/approved`);
+  try {
+    const h = harness(commands, roots, {
+      baseline, ceiling,
+      ctx: uiContext(async () => {
+        // The directory the user is approving is swapped for a link to another one before the answer is used.
+        rmSync(`${root}/approved`, { recursive: true, force: true });
+        symlinkSync(`${root}/elsewhere`, `${root}/approved`);
+        return '実行';
+      }),
+    });
+    const blocked = await h.run({ command: 'hc', operation: 'run', name: 'fix', cwd: `${root}/approved`, task: 't' });
+    assert.equal(blocked.details.status, 'blocked');
+    assert.match(blocked.content[0]!.text, /changed while the request was waiting/);
+    assert.equal(h.calls.length, 0, 'the child never starts in the swapped directory');
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test('a dialog that ends with a UI error is recorded once', async () => {
+  const { root, roots, baseline } = setup();
+  const entries: Record<string, any>[] = [];
+  const records = new Records();
+  records.attach((_type, data) => { entries.push(data); });
+  const ceiling = { networkMode: 'http-get' as const, readOnly: [`${root}/docs`], readWrite: [] as string[] };
+  try {
+    const h = harness(commands, roots, {
+      baseline, ceiling, records,
+      ctx: uiContext(async () => { throw new Error('terminal went away'); }),
+    });
+    const blocked = await h.run({ command: 'hc', operation: 'run', name: 'fix', cwd: `${root}/outside`, task: 't' });
+    assert.equal(blocked.details.status, 'blocked');
+    assert.match(blocked.content[0]!.text, /terminal went away/);
+    const dialogs = entries.filter(entry => entry.kind === 'dialog');
+    assert.equal(dialogs.length, 1, 'the open dialog is recorded exactly once');
+    assert.equal(dialogs[0]!.dialog, 'host-child');
+    assert.equal(dialogs[0]!.decision, 'none');
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test('a registered operation is recorded as used even when it fails or is cancelled after it started', async () => {
+  const { root, roots, baseline } = setup();
+  const entries: Record<string, unknown>[] = [];
+  const records = new Records();
+  records.attach((_type, data) => { entries.push(data); });
+  try {
+    const failing = harness(commands, roots, { baseline, records });
+    failing.setFailed(true);
+    assert.equal((await failing.run({ command: 'hc', operation: 'list' })).details.status, 'failed');
+    const failedGrant = entries.find(entry => entry.kind === 'grant')!;
+    assert.equal((failedGrant.detail as { status: string }).status, 'failed');
+
+    const cancelled = harness(commands, roots, { baseline, records });
+    cancelled.setAborted(true);
+    assert.equal((await cancelled.run({ command: 'hc', operation: 'list' })).details.status, 'cancelled');
+    assert.equal((entries.filter(entry => entry.kind === 'grant').at(-1)!.detail as { status: string }).status, 'cancelled');
+
+    const refused = harness(commands, roots, { baseline, records });
+    assert.equal((await refused.run({ command: 'missing', operation: 'list' })).details.status, 'blocked');
+    assert.equal(entries.filter(entry => entry.kind === 'grant').length, 2, 'a refused request never started, so it is no use');
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test('the child grants carry the protected names of this session, not the ones the child happens to read', async () => {
+  const { root, roots, baseline } = setup();
+  try {
+    const h = harness(commands, roots, { baseline, protectedNames: ['.git', '.pi', '.hg'] });
+    await h.run({ command: 'hc', operation: 'run', name: 'fix', cwd: `${root}/workspace`, task: 't' });
+    const child = parseGrants(h.calls[0]!.args[10]!);
+    assert.deepEqual(child.parent?.protectedNames, ['.git', '.pi', '.hg']);
+    // The child reads a different configuration: what this session protects is kept, and the child's own names are added.
+    const childBaseline = validateConfig({ protectedNames: ['.svn'], hostCommands: [{ name: 'itest', path: '/usr/bin/itest', delegable: true, operations: [{ name: 'run', argv: ['run'] }] }] });
+    assert.deepEqual(mergeGrants(childBaseline, child).protectedNames, ['.git', '.pi', '.hg', '.svn']);
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test('a session mode change while the dialog is open sends the request back to the user', async () => {
+  const { root, roots, baseline } = setup();
+  const ceiling = { networkMode: 'http-all' as const, readOnly: [`${root}/docs`], readWrite: [`${root}/cache`] };
+  try {
+    let h: Harness | undefined;
+    h = harness(commands, roots, {
+      baseline, ceiling, sessionMode: 'off',
+      ctx: uiContext(async () => { h!.setSessionMode('off'); return '実行'; }),
+    });
+    const started = await h.run({ command: 'hc', operation: 'run', name: 'fix', cwd: `${root}/workspace`, task: 't', grants: JSON.stringify({ networkMode: 'http-get' }) });
+    assert.equal(started.details.status, 'complete');
+    assert.equal(h.calls.length, 1);
+
+    // The dialog was shown for a session with http-get; the session is off by the time the answer arrives, so the user
+    // answered about a session that no longer exists in that shape and nothing starts.
+    const changed = harness(commands, roots, {
+      baseline, ceiling, sessionMode: 'http-get',
+      ctx: uiContext(async () => { changed.setSessionMode('off'); return '実行'; }),
+    });
+    const blocked = await changed.run({ command: 'hc', operation: 'run', name: 'fix', cwd: `${root}/outside`, task: 't', grants: JSON.stringify({ networkMode: 'http-get' }) });
+    assert.equal(blocked.details.status, 'blocked');
+    assert.match(blocked.content[0]!.text, /network mode changed from http-get to off/);
+    assert.equal(changed.calls.length, 0);
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test('a workspace replaced by a symlink while the dialog is open is refused', async () => {
+  const { root, roots, baseline } = setup();
+  const ceiling = { networkMode: 'http-get' as const, readOnly: [`${root}/docs`], readWrite: [] as string[] };
+  mkdirSync(`${root}/elsewhere`);
+  mkdirSync(`${root}/approved`);
+  try {
+    const h = harness(commands, roots, {
+      baseline, ceiling,
+      ctx: uiContext(async () => {
+        // The directory the user is approving is swapped for a link to another one before the answer is used.
+        rmSync(`${root}/approved`, { recursive: true, force: true });
+        symlinkSync(`${root}/elsewhere`, `${root}/approved`);
+        return '実行';
+      }),
+    });
+    const blocked = await h.run({ command: 'hc', operation: 'run', name: 'fix', cwd: `${root}/approved`, task: 't' });
+    assert.equal(blocked.details.status, 'blocked');
+    assert.match(blocked.content[0]!.text, /changed while the request was waiting/);
+    assert.equal(h.calls.length, 0, 'the child never starts in the swapped directory');
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test('a dialog that ends with a UI error is recorded once', async () => {
+  const { root, roots, baseline } = setup();
+  const entries: Record<string, any>[] = [];
+  const records = new Records();
+  records.attach((_type, data) => { entries.push(data); });
+  const ceiling = { networkMode: 'http-get' as const, readOnly: [`${root}/docs`], readWrite: [] as string[] };
+  try {
+    const h = harness(commands, roots, {
+      baseline, ceiling, records,
+      ctx: uiContext(async () => { throw new Error('terminal went away'); }),
+    });
+    const blocked = await h.run({ command: 'hc', operation: 'run', name: 'fix', cwd: `${root}/outside`, task: 't' });
+    assert.equal(blocked.details.status, 'blocked');
+    assert.match(blocked.content[0]!.text, /terminal went away/);
+    const dialogs = entries.filter(entry => entry.kind === 'dialog');
+    assert.equal(dialogs.length, 1, 'the open dialog is recorded exactly once');
+    assert.equal(dialogs[0]!.dialog, 'host-child');
+    assert.equal(dialogs[0]!.decision, 'none');
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test('a child that names no workspace still gets the one that was approved, not a directory swapped in meanwhile', async () => {
+  const { root, roots, baseline } = setup();
+  const ceiling = { networkMode: 'http-all' as const, readOnly: [`${root}/docs`], readWrite: [] as string[] };
+  mkdirSync(`${root}/elsewhere`);
+  // The operation names no {cwd}: the child runs in the bridge's default workspace.
+  const noCwdCommand: HostCommand[] = [{ name: 'hc', path: '/usr/bin/hc', operations: [{ name: 'run', argv: ['run', '{grants}', '{task}'] }] }];
+  try {
+    const h = harness(noCwdCommand, roots, {
+      baseline, ceiling, sessionMode: 'off',
+      ctx: uiContext(async () => {
+        rmSync(`${root}/workspace`, { recursive: true, force: true });
+        symlinkSync(`${root}/elsewhere`, `${root}/workspace`);
+        return '実行';
+      }),
+    });
+    const blocked = await h.run({ command: 'hc', operation: 'run', task: 't', grants: JSON.stringify({ networkMode: 'http-get' }) });
+    assert.equal(blocked.details.status, 'blocked');
+    assert.match(blocked.content[0]!.text, /changed while the request was waiting/);
+    assert.equal(h.calls.length, 0, 'the child never starts in the swapped default workspace');
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test('a granted directory swapped for a symlink while the dialog is open is refused', async () => {
+  const { root, roots } = setup();
+  mkdirSync(`${root}/elsewhere`);
+  for (const kind of ['readWrite', 'readOnly'] as const) mkdirSync(`${root}/shared-${kind}`, { recursive: true });
+  // The swap points at another directory this session already grants, so only the re-check after the dialog can stop it.
+  const readWrite = [`${root}/cache`, `${root}/shared-readWrite`];
+  const readOnly = [`${root}/docs`, `${root}/shared-readOnly`];
+  const baseline = validateConfig({ readOnly, readWrite });
+  const ceiling = { networkMode: 'http-all' as const, readOnly, readWrite };
+  try {
+    for (const kind of ['readWrite', 'readOnly'] as const) {
+      const h = harness(commands, roots, {
+        baseline, ceiling, sessionMode: 'off',
+        ctx: uiContext(async () => {
+          rmSync(`${root}/shared-${kind}`, { recursive: true, force: true });
+          symlinkSync(kind === 'readWrite' ? `${root}/cache` : `${root}/docs`, `${root}/shared-${kind}`);
+          return '実行';
+        }),
+      });
+      const blocked = await h.run({
+        command: 'hc', operation: 'run', name: 'fix', cwd: `${root}/workspace`, task: 't',
+        grants: JSON.stringify({ networkMode: 'http-get', [kind]: [`${root}/shared-${kind}`] }),
+      });
+      assert.equal(blocked.details.status, 'blocked', kind);
+      assert.match(blocked.content[0]!.text, /changed while the request was waiting/, kind);
+      assert.equal(h.calls.length, 0, kind);
+      rmSync(`${root}/shared-${kind}`, { recursive: true, force: true });
+    }
+    // A granted directory that is not swapped does not stop the child.
+    const fine = harness(commands, roots, { baseline, ceiling, sessionMode: 'off', ctx: uiContext(async () => '実行') });
+    await fine.run({ command: 'hc', operation: 'run', name: 'fix', cwd: `${root}/workspace`, task: 't', grants: JSON.stringify({ networkMode: 'http-get' }) });
+    assert.equal(fine.calls.length, 1);
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test('an interrupted host-child dialog is recorded as aborted exactly once, however the UI reports it', async () => {
+  const { root, roots, baseline } = setup();
+  const ceiling = { networkMode: 'http-all' as const, readOnly: [`${root}/docs`], readWrite: [] as string[] };
+  for (const report of ['undefined', 'error'] as const) {
+    const entries: Record<string, any>[] = [];
+    const records = new Records();
+    records.attach((_type, data) => { entries.push(data); });
+    const controller = new AbortController();
+    const h = harness(commands, roots, {
+      baseline, ceiling, sessionMode: 'off', records,
+      ctx: uiContext(async () => {
+        controller.abort();
+        if (report === 'error') throw new Error('aborted by the terminal');
+        return undefined;
+      }),
+    });
+    const outcome = await h.run({ command: 'hc', operation: 'run', name: 'fix', cwd: `${root}/workspace`, task: 't', grants: JSON.stringify({ networkMode: 'http-get' }) }, controller.signal);
+    assert.equal(outcome.details.status, 'cancelled', report);
+    const dialogs = entries.filter(entry => entry.kind === 'dialog');
+    assert.equal(dialogs.length, 1, report);
+    assert.equal(dialogs[0]!.dialog, 'host-child');
+    assert.equal(dialogs[0]!.decision, 'none', report);
+    assert.equal(h.calls.length, 0, report);
+  }
+  rmSync(root, { recursive: true, force: true });
+});
+
+test('a child that names no workspace still gets the one that was approved, not a directory swapped in meanwhile', async () => {
+  const { root, roots, baseline } = setup();
+  const ceiling = { networkMode: 'http-all' as const, readOnly: [`${root}/docs`], readWrite: [] as string[] };
+  mkdirSync(`${root}/elsewhere`);
+  // The operation names no {cwd}: the child runs in the bridge's default workspace.
+  const noCwdCommand: HostCommand[] = [{ name: 'hc', path: '/usr/bin/hc', operations: [{ name: 'run', argv: ['run', '{grants}', '{task}'] }] }];
+  try {
+    const h = harness(noCwdCommand, roots, {
+      baseline, ceiling, sessionMode: 'off',
+      ctx: uiContext(async () => {
+        rmSync(`${root}/workspace`, { recursive: true, force: true });
+        symlinkSync(`${root}/elsewhere`, `${root}/workspace`);
+        return '実行';
+      }),
+    });
+    const blocked = await h.run({ command: 'hc', operation: 'run', task: 't', grants: JSON.stringify({ networkMode: 'http-get' }) });
+    assert.equal(blocked.details.status, 'blocked');
+    assert.match(blocked.content[0]!.text, /changed while the request was waiting/);
+    assert.equal(h.calls.length, 0, 'the child never starts in the swapped default workspace');
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test('a granted directory swapped for a symlink while the dialog is open is refused', async () => {
+  const { root, roots } = setup();
+  mkdirSync(`${root}/elsewhere`);
+  for (const kind of ['readWrite', 'readOnly'] as const) mkdirSync(`${root}/shared-${kind}`, { recursive: true });
+  // The swap points at another directory this session already grants, so only the re-check after the dialog can stop it.
+  const readWrite = [`${root}/cache`, `${root}/shared-readWrite`];
+  const readOnly = [`${root}/docs`, `${root}/shared-readOnly`];
+  const baseline = validateConfig({ readOnly, readWrite });
+  const ceiling = { networkMode: 'http-all' as const, readOnly, readWrite };
+  try {
+    for (const kind of ['readWrite', 'readOnly'] as const) {
+      const h = harness(commands, roots, {
+        baseline, ceiling, sessionMode: 'off',
+        ctx: uiContext(async () => {
+          rmSync(`${root}/shared-${kind}`, { recursive: true, force: true });
+          symlinkSync(kind === 'readWrite' ? `${root}/cache` : `${root}/docs`, `${root}/shared-${kind}`);
+          return '実行';
+        }),
+      });
+      const blocked = await h.run({
+        command: 'hc', operation: 'run', name: 'fix', cwd: `${root}/workspace`, task: 't',
+        grants: JSON.stringify({ networkMode: 'http-get', [kind]: [`${root}/shared-${kind}`] }),
+      });
+      assert.equal(blocked.details.status, 'blocked', kind);
+      assert.match(blocked.content[0]!.text, /changed while the request was waiting/, kind);
+      assert.equal(h.calls.length, 0, kind);
+      rmSync(`${root}/shared-${kind}`, { recursive: true, force: true });
+    }
+    // A granted directory that is not swapped does not stop the child.
+    const fine = harness(commands, roots, { baseline, ceiling, sessionMode: 'off', ctx: uiContext(async () => '実行') });
+    await fine.run({ command: 'hc', operation: 'run', name: 'fix', cwd: `${root}/workspace`, task: 't', grants: JSON.stringify({ networkMode: 'http-get' }) });
+    assert.equal(fine.calls.length, 1);
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test('an interrupted host-child dialog is recorded as aborted exactly once, however the UI reports it', async () => {
+  const { root, roots, baseline } = setup();
+  const ceiling = { networkMode: 'http-all' as const, readOnly: [`${root}/docs`], readWrite: [] as string[] };
+  for (const report of ['undefined', 'error'] as const) {
+    const entries: Record<string, any>[] = [];
+    const records = new Records();
+    records.attach((_type, data) => { entries.push(data); });
+    const controller = new AbortController();
+    const h = harness(commands, roots, {
+      baseline, ceiling, sessionMode: 'off', records,
+      ctx: uiContext(async () => {
+        controller.abort();
+        if (report === 'error') throw new Error('aborted by the terminal');
+        return undefined;
+      }),
+    });
+    const outcome = await h.run({ command: 'hc', operation: 'run', name: 'fix', cwd: `${root}/workspace`, task: 't', grants: JSON.stringify({ networkMode: 'http-get' }) }, controller.signal);
+    assert.equal(outcome.details.status, 'cancelled', report);
+    const dialogs = entries.filter(entry => entry.kind === 'dialog');
+    assert.equal(dialogs.length, 1, report);
+    assert.equal(dialogs[0]!.dialog, 'host-child');
+    assert.equal(dialogs[0]!.decision, 'none', report);
+    assert.equal(h.calls.length, 0, report);
+  }
+  rmSync(root, { recursive: true, force: true });
+});
+
+
+test('raising only the child ceiling shows up as a network request in the dialog', async () => {
+  const { root, roots, baseline } = setup();
+  const ceiling = { networkMode: 'http-all' as const, readOnly: [`${root}/docs`], readWrite: [] as string[] };
+  const prompts: string[] = [];
+  try {
+    const h = harness(commands, roots, {
+      baseline, ceiling, sessionMode: 'off',
+      ctx: uiContext(async (title: string) => { prompts.push(title); return '拒否'; }),
+    });
+    const outcome = await h.run({ command: 'hc', operation: 'run', name: 'fix', cwd: `${root}/workspace`, task: 't', grants: JSON.stringify({ maxNetworkMode: 'http-all' }) });
+    assert.equal(outcome.details.status, 'blocked');
+    assert.equal(prompts.length, 1);
+    assert.match(prompts[0]!, /\+ 通信: http-all/);
+    assert.match(prompts[0]!, /ネットワーク有効/);
+    assert.equal(h.calls.length, 0);
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test('a request without a body is refused as an input error, not as an exception from the recorder', async () => {
+  const { root, roots, baseline } = setup();
+  try {
+    const h = harness(commands, roots, { baseline });
+    const outcome = await h.run(undefined as never);
+    assert.equal(outcome.details.status, 'blocked');
+    assert.match(outcome.content[0]!.text, /Invalid host request/);
+    assert.equal(h.calls.length, 0);
   } finally { rmSync(root, { recursive: true, force: true }); }
 });

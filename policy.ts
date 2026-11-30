@@ -18,11 +18,17 @@ export interface Config {
   maxReadOnly: string[];
   maxReadWrite: string[];
   denyRead: string[];
+  /** Names the sandbox may never write below a writable root; .git and .pi by default. */
+  protectedNames: string[];
   socatPath?: string;
   hostCommands?: HostCommand[];
-  // Present (and true) only when the operator opted in: the session working directory's own repository stays writable
-  // so git can commit inside the sandbox. Every other repository stays read-only.
-  allowCwdGitWrite?: true;
+}
+
+// Names the host's own tools read as control state: repository metadata for git, and pi's project directory.
+export const defaultProtectedNames: readonly string[] = ['.git', '.pi'];
+/** A setting the configuration may no longer carry; the message tells the operator what to do instead. */
+export class ObsoleteSettingError extends Error {
+  constructor(message: string) { super(message); this.name = 'ObsoleteSettingError'; }
 }
 export const isNetworkMode = (value: unknown): value is NetworkMode => ['off', 'http-get', 'http-all'].includes(value as string);
 export const within = (path: string, root: string) => path === root || path.startsWith(root.endsWith(sep) ? root : root + sep);
@@ -49,7 +55,7 @@ export function validateWorkspace(value: unknown, root: string): string {
   if (!within(canonical, canonicalPath(root))) throw new Error(`Invalid workspace: ${value} is outside the parent working directory`);
   return canonical;
 }
-const overlaps = (a: string, b: string) => within(a, b) || within(b, a);
+export const overlaps = (a: string, b: string) => within(a, b) || within(b, a);
 const literal = (path: string) => ({ path, literal: true as const });
 
 export function parseJsonc(text: string): unknown {
@@ -58,11 +64,14 @@ export function parseJsonc(text: string): unknown {
 export function validateConfig(value: unknown): Config {
   if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('Invalid Hiraishi configuration');
   const c = value as Record<string, unknown>;
-  const unknown = Object.keys(c).filter(k => !['networkMode', 'maxNetworkMode', 'readOnly', 'readWrite', 'maxReadOnly', 'maxReadWrite', 'denyRead', 'socatPath', 'hostCommands', 'allowCwdGitWrite'].includes(k));
+  if ('allowCwdGitWrite' in c)
+    throw new ObsoleteSettingError('The allowCwdGitWrite setting was removed: the sandbox cannot write .git or .pi, so changes to a repository go through a registered host command (hostCommands and hiraishi_host). Remove the setting from the Hiraishi configuration file.');
+  const unknown = Object.keys(c).filter(k => !['networkMode', 'maxNetworkMode', 'readOnly', 'readWrite', 'maxReadOnly', 'maxReadWrite', 'denyRead', 'protectedNames', 'socatPath', 'hostCommands'].includes(k));
   if (unknown.length) throw new Error(`Invalid Hiraishi configuration: unknown setting ${unknown.join(', ')}`);
   if (c.networkMode !== undefined && !isNetworkMode(c.networkMode) || c.maxNetworkMode !== undefined && !isNetworkMode(c.maxNetworkMode))
     throw new Error('Invalid Hiraishi configuration: networkMode and maxNetworkMode take off, http-get or http-all');
-  const result: Config = { networkMode: c.networkMode as NetworkMode ?? 'off', maxNetworkMode: c.maxNetworkMode as NetworkMode ?? 'http-all', readOnly: [], readWrite: [], maxReadOnly: [], maxReadWrite: [], denyRead: [] };
+  const result: Config = { networkMode: c.networkMode as NetworkMode ?? 'off', maxNetworkMode: c.maxNetworkMode as NetworkMode ?? 'http-all', readOnly: [], readWrite: [], maxReadOnly: [], maxReadWrite: [], denyRead: [], protectedNames: [...defaultProtectedNames] };
+  if (c.protectedNames !== undefined) result.protectedNames = validateProtectedNames(c.protectedNames);
   if (networkRank(result.networkMode) > networkRank(result.maxNetworkMode)) throw new Error('Invalid Hiraishi configuration: networkMode cannot exceed maxNetworkMode');
   for (const name of ['readOnly', 'readWrite', 'maxReadOnly', 'maxReadWrite', 'denyRead'] as const) {
     const values = c[name] ?? [];
@@ -75,9 +84,17 @@ export function validateConfig(value: unknown): Config {
     result.socatPath = existsSync(c.socatPath) ? realpathSync(c.socatPath) : c.socatPath;
   }
   if (c.hostCommands !== undefined) result.hostCommands = validateHostCommands(c.hostCommands);
-  if (c.allowCwdGitWrite !== undefined && typeof c.allowCwdGitWrite !== 'boolean') throw new Error('Invalid allowCwdGitWrite: use a boolean');
-  if (c.allowCwdGitWrite === true) result.allowCwdGitWrite = true;
   return result;
+}
+
+const protectedNameLimit = 16;
+function validateProtectedNames(value: unknown): string[] {
+  if (!Array.isArray(value) || value.length > protectedNameLimit) throw new Error(`Invalid protectedNames: expected an array of up to ${protectedNameLimit} names`);
+  return [...new Set(value.map((name): string => {
+    if (typeof name !== 'string' || !name.length || name.length > 128 || name === '.' || name === '..' || /[/\\\x00-\x1f\x7f]/.test(name))
+      throw new Error('Invalid protectedNames: each entry must be one file or directory name');
+    return name;
+  }))];
 }
 
 const hostName = /^[a-z0-9][a-z0-9_-]{0,63}$/;
@@ -146,12 +163,18 @@ export type Grants = Partial<Pick<Config, 'networkMode' | 'maxNetworkMode' | 're
 // What a session started by another session's host bridge learns about the session that started it. It travels inside
 // the {grants} JSON, which every operation that starts a child must pass and which the bridge always rewrites, so it
 // reaches the child whatever shape the operator's template has (a wrapper script, env -S, positional arguments).
-// Its presence alone says the session is a delegated child.
-export interface ParentSession {}
+// Its presence alone says the session is a delegated child. The protected names come from this session, not from the
+// configuration the child reads: a child that reads a different file must still keep what its parent protects.
+export interface ParentSession { protectedNames: string[] }
 export interface Ceiling { networkMode: NetworkMode; readOnly: string[]; readWrite: string[] }
 export const networkRank = (mode: NetworkMode) => mode === 'off' ? 0 : mode === 'http-get' ? 1 : 2;
-export const ceilingOf = (config: Config, cwd?: string): Ceiling => ({
-  networkMode: config.maxNetworkMode,
+/** A request above the mode the session has now needs the user's decision; everything else starts without asking. */
+export const exceedsNetworkCeiling = (requested: NetworkMode | undefined, limit: NetworkMode): boolean =>
+  requested !== undefined && networkRank(requested) > networkRank(limit);
+// The ceiling a session may use. A child session passes the mode its parent has at that moment, so a parent running
+// with the network off cannot hand a child more than it has itself.
+export const ceilingOf = (config: Config, cwd?: string, mode: NetworkMode = config.maxNetworkMode): Ceiling => ({
+  networkMode: mode,
   readOnly: [...config.readOnly, ...config.maxReadOnly, ...config.maxReadWrite, ...(cwd ? [cwd] : [])],
   readWrite: [...config.readWrite, ...config.maxReadWrite, ...(cwd ? [cwd] : [])],
 });
@@ -159,8 +182,10 @@ export const ceilingOf = (config: Config, cwd?: string): Ceiling => ({
 function parseParent(value: unknown): ParentSession {
   if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('Invalid --hiraishi-grants: parent must be an object');
   const record = value as Record<string, unknown>;
-  if (Object.keys(record).length) throw new Error('Invalid --hiraishi-grants: parent takes no fields');
-  return {};
+  if (Object.keys(record).some(key => key !== 'protectedNames') || !('protectedNames' in record))
+    throw new Error('Invalid --hiraishi-grants: parent takes the protectedNames of the session that started it');
+  try { return { protectedNames: validateProtectedNames(record.protectedNames) }; }
+  catch (error) { throw new Error(`Invalid --hiraishi-grants: parent ${(error as Error).message}`); }
 }
 
 const pathList = (value: unknown, name: string) => {
@@ -182,9 +207,7 @@ export function parseGrants(json: string): Grants {
   if (noHostCommands !== undefined && typeof noHostCommands !== 'boolean') throw new Error('Invalid --hiraishi-grants: noHostCommands must be a boolean');
   if (hostCommands !== undefined && (!Array.isArray(hostCommands) || hostCommands.length > 16 || hostCommands.some(name => typeof name !== 'string' || !hostName.test(name))))
     throw new Error('Invalid --hiraishi-grants: hostCommands must be an array of configured command names');
-  // Leaving a repository writable is the operator's decision about the host, like the configured ceilings: a caller
-  // (a model asking for a child, a parent session) cannot turn it on.
-  if ('allowCwdGitWrite' in rest) throw new Error('Invalid --hiraishi-grants: allowCwdGitWrite is configuration-only');
+  if ('allowCwdGitWrite' in rest) throw new Error('Invalid --hiraishi-grants: allowCwdGitWrite was removed; the sandbox does not write .git or .pi');
   for (const name of ['readOnly', 'readWrite', 'denyRead'] as const) if (name in rest) pathList(rest[name], name);
   const config = validateConfig(rest);
   const grants: Grants = {};
@@ -267,10 +290,9 @@ export function mergeGrants(baseline: Config, grants: Grants): Config {
     // A host-launched child gets exactly the grants the parent passed, so its own configuration cannot widen them.
     maxReadOnly: grants.noHostCommands ? [] : unique(baseline.maxReadOnly),
     maxReadWrite: grants.noHostCommands ? [] : unique(baseline.maxReadWrite),
-    // A child another session started serves that session's task, so the operator's choice to leave this repository
-    // writable belongs to the sessions the operator starts, not to children.
-    ...(baseline.allowCwdGitWrite && !grants.parent ? { allowCwdGitWrite: true as const } : {}),
     denyRead: unique([...baseline.denyRead, ...(grants.denyRead ?? [])]),
+    // A child keeps every name its parent protects and may only add its own configuration's names.
+    protectedNames: grants.parent ? [...new Set([...grants.parent.protectedNames, ...baseline.protectedNames])] : baseline.protectedNames,
     socatPath: baseline.socatPath,
     ...(hostCommands ? { hostCommands } : {}),
   };
@@ -348,79 +370,50 @@ function strictPath(path: string): string {
   if (real !== path) throw new Error(`Grant path changed since it was validated; start a new session: ${path}`);
   return real;
 }
-// A repository's git directory is control state for the host: git run outside the sandbox reads its config (core.fsmonitor,
-// hooks, filter drivers), follows its commondir to another git directory, and treats each submodule's gitdir under
-// .git/modules and each worktree's under .git/worktrees the same way. No list of dangerous names inside it is complete
-// (commondir cannot even be stubbed while git itself must still read the directory), so the directory as a whole is the
-// unit that is kept out of reach: everything below it is read-only to the sandbox. The same spelling of "repository
-// metadata" refuses grants inside it.
-export const gitMetadataSegment = (segment: string): boolean => segment.toLowerCase() === '.git';
-export const isGitMetadataPath = (path: string): boolean => path.split(sep).some(gitMetadataSegment);
-// The git directories of the repositories found in or below the writable roots, down to three levels (the root itself
-// is level 1), and the directories they point to: a `.git` file names its git directory, and a git directory with a
-// commondir shares that one. Each is denied whole while it lies inside a writable root; outside one it is not writable
-// anyway. The walk does not follow symlinked directories and does not enter a git directory. A directory the walk
-// cannot see into is denied whole, because what it holds is not known. It happens when the sandbox is built: a
-// repository created afterwards is not in it.
-// A `.git` that is a symlink refuses the whole configuration: denying where it points leaves the link itself in a
-// writable directory, where the sandbox can remove it and put a git directory of its own in its place.
-// `writableWorkTree` names the one work tree whose own repository the operator chose to leave writable (the session
-// working directory, see allowCwdGitWrite). Only its `.git` directory itself is left out, decided from the path alone and
-// never from a commondir or gitdir file, because those are inside what the sandbox may then write and would let it
-// widen the choice in the next session. Its hooks and config stay denied by this rule (not only by SRT's own protection
-// of the working directory), and a `.git` that is a file -- a linked worktree or a submodule, whose hooks and config
-// live in another repository -- is refused.
-const repositorySearchDepth = 3;
-export function repositoryControlPaths(writeRoots: readonly string[], writableWorkTree?: string): string[] {
+// A repository's git directory and pi's project directory are control state for the host: git run outside the sandbox
+// reads .git (config such as core.fsmonitor, hooks, filter drivers, and the commondir that redirects to another git
+// directory), and pi reads .pi (extensions, settings, system prompt, MCP servers) when it starts. No list of dangerous
+// names inside one is complete, so the entry itself is the unit that stays out of reach. The names are matched without
+// regard to case: another spelling of the same name on a case-insensitive filesystem must not be writable either.
+export const isProtectedName = (segment: string, names: readonly string[]): boolean =>
+  names.some(name => name.toLowerCase() === segment.toLowerCase());
+export const isProtectedPath = (path: string, names: readonly string[]): boolean =>
+  path.split(sep).some(segment => isProtectedName(segment, names));
+
+const protectedSearchDepth = 3;
+// The protected paths of one session: the protected name under each writable root (kept out of reach whether or not it
+// exists yet, so it cannot be created), and every entry with a protected name down to three levels below a root (the
+// root itself is level 1). The walk does not follow symlinked directories and does not enter a protected entry. A
+// directory the walk cannot see into is denied whole, because what it holds is not known and the sandbox, running as
+// the same user, could give the permission back. A protected name that is a symlink refuses the configuration: denying
+// where it points leaves the link itself in a writable directory, where the sandbox could replace it with an entry of
+// its own. What exists further down, or appears after the sandbox is built, is not protected.
+export function protectedPaths(writeRoots: readonly string[], names: readonly string[]): string[] {
+  if (!names.length) return [];
   const writable = (path: string) => writeRoots.some(root => within(path, root));
   const denied = new Set<string>();
-  // A path that does not exist holds no repository. Any other failure (a directory without search permission, say)
-  // leaves unknown what is there, and the sandbox, running as the same user, could change the permission back: the
-  // directory the scan could not see into is denied whole.
+  for (const root of writeRoots) for (const name of names) denied.add(join(root, name));
   const unknown = (error: unknown, directory: string) => {
     const code = (error as NodeJS.ErrnoException).code;
     if (code !== 'ENOENT' && code !== 'ENOTDIR' && writable(directory)) denied.add(directory);
   };
-  const real = (path: string) => { try { return realpathSync(path); } catch (error) { unknown(error, dirname(path)); return undefined; } };
-  const addGitDirectory = (gitDirectory: string | undefined) => {
-    if (!gitDirectory || denied.has(gitDirectory)) return;
-    let stats;
-    try { stats = statSync(gitDirectory); } catch (error) { unknown(error, dirname(gitDirectory)); return; }
-    if (!stats.isDirectory()) return;
-    if (writable(gitDirectory)) denied.add(gitDirectory);
-    let common: string | undefined;
-    try { common = readFileSync(join(gitDirectory, 'commondir'), 'utf8').trim(); } catch (error) { unknown(error, gitDirectory); common = undefined; }
-    if (common) addGitDirectory(real(resolve(gitDirectory, common)));
-  };
   const addEntry = (path: string) => {
     let stats;
     try { stats = lstatSync(path); } catch (error) { unknown(error, dirname(path)); return; }
-    if (stats.isSymbolicLink()) throw new Error(`A writable directory holds a symlinked .git, which the sandbox could replace; make it a directory or a gitdir file: ${path}`);
-    if (stats.isDirectory()) { addGitDirectory(path); return; }
-    if (!stats.isFile()) return;
+    if (stats.isSymbolicLink()) throw new Error(`A writable directory holds a protected name that is a symlink, which the sandbox could replace: ${path}`);
     if (writable(path)) denied.add(path);
-    let pointer: string | undefined;
-    try { pointer = /^gitdir:\s*(.+)$/m.exec(readFileSync(path, 'utf8'))?.[1]?.trim(); } catch (error) { unknown(error, dirname(path)); pointer = undefined; }
-    if (pointer) addGitDirectory(real(resolve(dirname(path), pointer)));
   };
   const visit = (directory: string, level: number) => {
     let entries: Dirent[];
     try { entries = readdirSync(directory, { withFileTypes: true }); } catch (error) { unknown(error, directory); return; }
-    for (const entry of entries) if (gitMetadataSegment(entry.name)) addEntry(join(directory, entry.name));
-    if (level >= repositorySearchDepth) return;
+    for (const entry of entries) if (isProtectedName(entry.name, names)) addEntry(join(directory, entry.name));
+    if (level >= protectedSearchDepth) return;
     for (const entry of entries) {
-      if (entry.isDirectory() && !gitMetadataSegment(entry.name)) visit(join(directory, entry.name), level + 1);
+      if (entry.isDirectory() && !isProtectedName(entry.name, names)) visit(join(directory, entry.name), level + 1);
     }
   };
   for (const root of writeRoots) visit(root, 1);
-  if (writableWorkTree === undefined) return [...denied].sort();
-  const own = join(writableWorkTree, '.git');
-  let stats;
-  try { stats = lstatSync(own); } catch { return [...denied].sort(); }
-  if (!stats.isDirectory())
-    throw new Error(`allowCwdGitWrite needs a working directory whose .git is a directory; ${own} is not (a linked worktree or a submodule keeps its hooks and config in another repository)`);
-  denied.delete(own);
-  return [...denied, join(own, 'hooks'), join(own, 'config')].sort();
+  return [...denied].sort();
 }
 // SRT applies read-only binds after writable binds, so an ancestor read grant must not cover a writable root.
 function expandReadGrant(dir: string, writableRoots: string[]): string[] {
@@ -459,7 +452,7 @@ export function sandboxPaths(input: SandboxPathInput): SandboxPathSets {
   }
   for (const path of userWrites) {
     if (agentDirs.some(agent => overlaps(path, agent))) throw new Error(`Write grant exposes pi state: ${path}`);
-    if (isGitMetadataPath(path)) throw new Error(`Write grant is inside repository metadata: ${path}`);
+    if (isProtectedPath(path, config.protectedNames)) throw new Error(`Write grant is inside a protected path: ${path}`);
   }
   const writes = [...userWrites, temp, home];
   for (const path of writes) {
@@ -474,7 +467,7 @@ export function sandboxPaths(input: SandboxPathInput): SandboxPathSets {
   const read = [...systemRoots, ...expandedReads, ...writes].filter(existsSync);
   const denyRead = [...config.denyRead.map(canonicalPath), ...agentDirs.flatMap(dir => [join(dir, 'auth.json'), join(dir, 'models.json'), join(dir, 'sessions')]), join(hostHome, '.ssh'), join(hostHome, '.aws'), join(hostHome, '.gnupg'), join(hostHome, '.netrc'), canonicalPath(input.configPath), '/tmp/claude', '/private/tmp/claude'];
   const denyWrite = [...agentDirs, input.runtimeRoot, input.srtRoot, input.configPath, process.execPath, '/tmp/claude', '/private/tmp/claude',
-    ...repositoryControlPaths(userWrites, config.allowCwdGitWrite ? cwd : undefined)];
+    ...protectedPaths(userWrites, config.protectedNames)];
   return {
     binds: { read, write: writes, denyRead, denyWrite, credentials: denyRead },
   };

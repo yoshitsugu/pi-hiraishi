@@ -4,21 +4,27 @@ import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from 'node:fs';
 import hiraishi from './hiraishi.ts';
 import type { ExtensionAPI } from '@earendil-works/pi-coding-agent';
 
-function harness(flags: Record<string, string | boolean> = {}) {
+function harness(flags: Record<string, string | boolean> = {}, session: { file?: string; dir?: string; noSessionManager?: boolean } = {}) {
   const handlers = new Map<string, any>(); const tools = new Map<string, any>(); const commands = new Map<string, any>(); const flagDefs = new Map<string, any>();
   const flagValues = new Map<string, string | boolean>(Object.entries(flags));
   const notices: string[] = [];
   const counters = { shutdowns: 0 };
+  const entries: { type: string; data: any }[] = [];
   const pi = {
     on: (name: string, callback: unknown) => { handlers.set(name, callback); },
     registerTool: (tool: any) => { tools.set(tool.name, { ...tool, sourceInfo: { source:'extension', path: new URL('./hiraishi.ts',import.meta.url).pathname } }); },
     getAllTools: () => [...tools.values()], registerCommand: (name: string, command: any) => { commands.set(name, command); },
     registerFlag: (name: string, options: any) => { flagDefs.set(name, options); },
     getFlag: (name: string) => flagValues.get(name),
+    appendEntry: (type: string, data: any) => { entries.push({ type, data }); },
   } as unknown as ExtensionAPI;
-  const ctx: any = { cwd: process.cwd(), hasUI: false, shutdown() { counters.shutdowns++; }, ui: { setStatus() {}, notify: (text:string) => notices.push(text), select: async () => undefined } };
+  const ctx: any = {
+    cwd: process.cwd(), hasUI: false, shutdown() { counters.shutdowns++; },
+    ui: { setStatus() {}, notify: (text:string) => notices.push(text), select: async () => undefined },
+    ...(session.noSessionManager ? {} : { sessionManager: { getSessionFile: () => session.file, getSessionDir: () => session.dir ?? '/tmp/hiraishi-sessions' } }),
+  };
   hiraishi(pi);
-  return { handlers, tools, commands, notices, ctx, flagDefs, flagValues, counters };
+  return { handlers, tools, commands, notices, ctx, flagDefs, flagValues, counters, entries };
 }
 test('extension replaces all basic tools and exposes network changes only as a human command', () => {
   const h=harness();
@@ -136,4 +142,194 @@ test('configured path ceilings accept grants without a permission dialog', async
     assert.match(asked[0]!,/session ceiling/);
     await outside.handlers.get('session_shutdown')();
   }finally{if(old===undefined)delete process.env.HIRAISHI_CONFIG;else process.env.HIRAISHI_CONFIG=old;rmSync(root,{recursive:true,force:true});}
+});
+
+test('the session settings and the last mode are written to the session log, not to a session without one', async () => {
+  const root = mkdtempSync('/tmp/hiraishi-record-ext-');mkdirSync(`${root}/log`);mkdirSync(`${root}/cache`);
+  const old = process.env.HIRAISHI_CONFIG;process.env.HIRAISHI_CONFIG = `${root}/config`;
+  writeFileSync(process.env.HIRAISHI_CONFIG, JSON.stringify({ networkMode: 'off', protectedNames: ['.git', '.pi'], readWrite: [`${root}/cache`] }));
+  try {
+    const h = harness({}, { file: `${root}/log/session.jsonl`, dir: `${root}/log` });
+    await h.handlers.get('session_start')({}, h.ctx);
+    const settings = h.entries.find(entry => entry.data.kind === 'settings');
+    assert(settings, 'the configuration file is recorded at start');
+    assert.equal(String(settings.data.digest).length, 16);
+    await h.handlers.get('session_shutdown')();
+    const end = h.entries.filter(entry => entry.data.kind === 'session').at(-1);
+    assert.equal(end?.data.phase, 'end', 'the mode at the end of the session is recorded');
+
+    const headless = harness();
+    await headless.handlers.get('session_start')({}, headless.ctx);
+    assert.equal(headless.entries.length, 0, 'a session without a log records nothing');
+    await headless.handlers.get('session_shutdown')();
+  } finally { if (old === undefined) delete process.env.HIRAISHI_CONFIG; else process.env.HIRAISHI_CONFIG = old; rmSync(root, { recursive: true, force: true }); }
+});
+
+test('a session log the sandbox could write stops the session instead of being trusted', async () => {
+  const root = mkdtempSync('/tmp/hiraishi-record-overlap-');
+  const old = process.env.HIRAISHI_CONFIG;process.env.HIRAISHI_CONFIG = `${root}/config`;
+  writeFileSync(process.env.HIRAISHI_CONFIG, JSON.stringify({ readWrite: [`${root}/shared`] }));
+  mkdirSync(`${root}/shared`, { recursive: true });
+  const errors: string[] = [];const original = console.error;console.error = (...args: unknown[]) => { errors.push(args.join(' ')); };
+  try {
+    const h = harness({}, { file: `${root}/shared/session.jsonl`, dir: `${root}/shared` });
+    await h.handlers.get('session_start')({}, h.ctx);
+    assert(h.notices.some(text => text.includes('inside a read or write grant')));
+    assert.equal(h.counters.shutdowns, 1, 'a session without an interactive UI ends');
+    assert(errors.some(text => text.includes('inside a read or write grant')));
+    // The default location is outside the writable grants and starts as before.
+    const fine = harness({}, { file: `${root}/elsewhere/session.jsonl`, dir: `${root}/elsewhere` });
+    await fine.handlers.get('session_start')({}, fine.ctx);
+    assert(!fine.notices.some(text => text.includes('inside a read or write grant')));
+    assert.equal(fine.counters.shutdowns, 0);
+    await fine.handlers.get('session_shutdown')();
+  } finally { console.error = original; if (old === undefined) delete process.env.HIRAISHI_CONFIG; else process.env.HIRAISHI_CONFIG = old; rmSync(root, { recursive: true, force: true }); }
+});
+
+test('a configuration that still carries allowCwdGitWrite stops with guidance to use a host command', async () => {
+  const root = mkdtempSync('/tmp/hiraishi-record-obsolete-');
+  const old = process.env.HIRAISHI_CONFIG;process.env.HIRAISHI_CONFIG = `${root}/config`;
+  writeFileSync(process.env.HIRAISHI_CONFIG, JSON.stringify({ allowCwdGitWrite: true }));
+  const errors: string[] = [];const original = console.error;console.error = (...args: unknown[]) => { errors.push(args.join(' ')); };
+  try {
+    const h = harness({}, { file: `${root}/s.jsonl`, dir: root });
+    await h.handlers.get('session_start')({}, h.ctx);
+    assert(h.notices.some(text => text.includes('allowCwdGitWrite') && text.includes('hostCommands')));
+    assert.equal(h.counters.shutdowns, 1);
+    assert(errors.some(text => text.includes('hostCommands')));
+  } finally { console.error = original; if (old === undefined) delete process.env.HIRAISHI_CONFIG; else process.env.HIRAISHI_CONFIG = old; rmSync(root, { recursive: true, force: true }); }
+});
+
+test('a tool call stopped before it starts is recorded at once, with the call it belongs to', async () => {
+  const root = mkdtempSync('/tmp/hiraishi-record-tool-');
+  const old = process.env.HIRAISHI_CONFIG;process.env.HIRAISHI_CONFIG = `${root}/config`;
+  writeFileSync(process.env.HIRAISHI_CONFIG, JSON.stringify({ networkMode: 'off' }));
+  const h = harness({}, { file: `${root}/s.jsonl`, dir: root });
+  try {
+    await h.handlers.get('session_start')({}, h.ctx);
+    const blocked = h.handlers.get('tool_call')({ toolName: 'grep', toolCallId: 'call-9', input: { pattern: 'x' } }, h.ctx);
+    assert(blocked.block);
+    // Nothing was running for this call, so the refusal is written now instead of at the end of the session.
+    const denial = h.entries.find(entry => entry.data.kind === 'denial');
+    assert(denial, 'the refusal is recorded');
+    assert.equal(denial.data.tool, 'grep');
+    assert.equal(denial.data.call, 'call-9');
+    assert.equal(denial.data.count, 1);
+    const items = denial.data.items as { denied: string; reason: string }[];
+    assert.equal(items[0]!.denied, 'session');
+    assert.match(items[0]!.reason, /Hiraishi sandbox|not started/);
+  } finally { if (old === undefined) delete process.env.HIRAISHI_CONFIG; else process.env.HIRAISHI_CONFIG = old; rmSync(root, { recursive: true, force: true }); }
+});
+
+test('a session log inside a read grant is refused, and a session without a log is not checked', async () => {
+  const root = mkdtempSync('/tmp/hiraishi-record-read-');
+  mkdirSync(`${root}/docs`, { recursive: true });mkdirSync(`${root}/logs`, { recursive: true });
+  const old = process.env.HIRAISHI_CONFIG;process.env.HIRAISHI_CONFIG = `${root}/config`;
+  writeFileSync(process.env.HIRAISHI_CONFIG, JSON.stringify({ readOnly: [`${root}/docs`] }));
+  try {
+    // The sandbox could read the record it must not read, so the session does not start.
+    const reading = harness({}, { file: `${root}/docs/session.jsonl`, dir: `${root}/docs` });
+    await reading.handlers.get('session_start')({}, reading.ctx);
+    assert(reading.notices.some(text => text.includes('inside a read or write grant')));
+    await reading.handlers.get('session_shutdown')();
+
+    // With --no-session there is no record to protect: a session directory inside a grant does not stop the session.
+    const headless = harness({}, { dir: `${root}/docs` });
+    await headless.handlers.get('session_start')({}, headless.ctx);
+    assert(!headless.notices.some(text => text.includes('inside a read or write grant')));
+    assert.equal(headless.counters.shutdowns, 0);
+    await headless.handlers.get('session_shutdown')();
+  } finally { if (old === undefined) delete process.env.HIRAISHI_CONFIG; else process.env.HIRAISHI_CONFIG = old; rmSync(root, { recursive: true, force: true }); }
+});
+
+test('the settings record is the configuration file, not the grants of one session', async () => {
+  const root = mkdtempSync('/tmp/hiraishi-record-settings-');mkdirSync(`${root}/docs`, { recursive: true });
+  const old = process.env.HIRAISHI_CONFIG;process.env.HIRAISHI_CONFIG = `${root}/config`;
+  const body = JSON.stringify({ networkMode: 'off', maxNetworkMode: 'http-all', readOnly: [`${root}/docs`] });
+  writeFileSync(process.env.HIRAISHI_CONFIG, body);
+  try {
+    const plain = harness({}, { file: `${root}/a.jsonl`, dir: root });
+    await plain.handlers.get('session_start')({}, plain.ctx);
+    await plain.handlers.get('session_shutdown')();
+    const granted = harness({ 'hiraishi-grants': JSON.stringify({ networkMode: 'http-get' }) }, { file: `${root}/b.jsonl`, dir: root });
+    await granted.handlers.get('session_start')({}, granted.ctx);
+    await granted.handlers.get('session_shutdown')();
+    const digestOf = (h: ReturnType<typeof harness>) => h.entries.find(entry => entry.data.kind === 'settings')!.data.digest;
+    assert.equal(digestOf(granted), digestOf(plain), 'extra command-line grants are not a configuration edit');
+    writeFileSync(process.env.HIRAISHI_CONFIG, `${body} `);
+    const edited = harness({}, { file: `${root}/c.jsonl`, dir: root });
+    await edited.handlers.get('session_start')({}, edited.ctx);
+    await edited.handlers.get('session_shutdown')();
+    assert.notEqual(digestOf(edited), digestOf(plain), 'an edit to the file is an edit');
+  } finally { if (old === undefined) delete process.env.HIRAISHI_CONFIG; else process.env.HIRAISHI_CONFIG = old; rmSync(root, { recursive: true, force: true }); }
+});
+
+test('a context without the session-log API is a session without a log: it starts and records nothing', async () => {
+  const root = mkdtempSync('/tmp/hiraishi-no-session-api-');
+  const old = process.env.HIRAISHI_CONFIG;process.env.HIRAISHI_CONFIG = `${root}/config`;
+  writeFileSync(process.env.HIRAISHI_CONFIG, JSON.stringify({ networkMode: 'off' }));
+  try {
+    const h = harness({}, { noSessionManager: true });
+    await h.handlers.get('session_start')({}, h.ctx);
+    assert(!h.notices.some(text => text.includes('Cannot read properties')), 'the missing API is not a crash');
+    assert.equal(h.entries.length, 0);
+    await h.handlers.get('session_shutdown')();
+  } finally { if (old === undefined) delete process.env.HIRAISHI_CONFIG; else process.env.HIRAISHI_CONFIG = old; rmSync(root, { recursive: true, force: true }); }
+});
+
+test('a refused tool call with no input and no call id is recorded instead of failing', async () => {
+  const root = mkdtempSync('/tmp/hiraishi-event-shape-');
+  const old = process.env.HIRAISHI_CONFIG;process.env.HIRAISHI_CONFIG = `${root}/config`;
+  writeFileSync(process.env.HIRAISHI_CONFIG, JSON.stringify({ networkMode: 'off' }));
+  const h = harness({}, { file: `${root}/s.jsonl`, dir: root });
+  try {
+    await h.handlers.get('session_start')({}, h.ctx);
+    const blocked = h.handlers.get('tool_call')({ toolName: 'bash', toolCallId: undefined, input: undefined }, h.ctx);
+    assert(blocked.block);
+    await h.handlers.get('session_shutdown')();
+    const denial = h.entries.find(entry => entry.data.kind === 'denial');
+    assert(denial, 'the refusal is recorded');
+    assert.equal(denial.data.tool, 'bash');
+    assert.equal(denial.data.command, undefined);
+    assert.match((denial.data.items as { reason: string }[])[0]!.reason, /Hiraishi sandbox|not started/);
+  } finally { if (old === undefined) delete process.env.HIRAISHI_CONFIG; else process.env.HIRAISHI_CONFIG = old; rmSync(root, { recursive: true, force: true }); }
+});
+
+test('a session log inside the configured write ceiling is refused even when the session itself cannot write there', async () => {
+  const root = mkdtempSync('/tmp/hiraishi-ceiling-log-');
+  mkdirSync(`${root}/ceil`, { recursive: true });
+  const old = process.env.HIRAISHI_CONFIG;process.env.HIRAISHI_CONFIG = `${root}/config`;
+  writeFileSync(process.env.HIRAISHI_CONFIG, JSON.stringify({ networkMode: 'off', maxReadWrite: [`${root}/ceil`] }));
+  try {
+    const h = harness({}, { file: `${root}/ceil/session.jsonl`, dir: `${root}/ceil` });
+    await h.handlers.get('session_start')({}, h.ctx);
+    assert(h.notices.some(text => text.includes('inside a read or write grant')), h.notices.join(' / '));
+    await h.handlers.get('session_shutdown')();
+  } finally { if (old === undefined) delete process.env.HIRAISHI_CONFIG; else process.env.HIRAISHI_CONFIG = old; rmSync(root, { recursive: true, force: true }); }
+});
+
+test('a permission dialog that ends without an answer is recorded once', async () => {
+  const root = mkdtempSync('/tmp/hiraishi-dialog-error-');mkdirSync(`${root}/docs`, { recursive: true });
+  const old = process.env.HIRAISHI_CONFIG;process.env.HIRAISHI_CONFIG = `${root}/config`;
+  writeFileSync(process.env.HIRAISHI_CONFIG, JSON.stringify({ networkMode: 'off', maxNetworkMode: 'http-get' }));
+  try {
+    const failing = harness({ 'hiraishi-grants': JSON.stringify({ networkMode: 'http-all' }) }, { file: `${root}/a.jsonl`, dir: root });
+    failing.ctx.hasUI = true;
+    failing.ctx.ui.select = async () => { throw new Error('terminal went away'); };
+    await failing.handlers.get('session_start')({}, failing.ctx);
+    const dialogs = failing.entries.filter(entry => entry.data.kind === 'dialog');
+    assert.equal(dialogs.length, 1, 'the dialog the user was shown is recorded even when it ends in an error');
+    assert.equal(dialogs[0]!.data.dialog, 'session-grants');
+    assert.equal(dialogs[0]!.data.decision, 'none');
+    assert(failing.notices.some(text => text.includes('terminal went away')));
+
+    const dismissed = harness({ 'hiraishi-grants': JSON.stringify({ networkMode: 'http-all' }) }, { file: `${root}/b.jsonl`, dir: root });
+    dismissed.ctx.hasUI = true;
+    dismissed.ctx.ui.select = async () => undefined;
+    await dismissed.handlers.get('session_start')({}, dismissed.ctx);
+    const one = dismissed.entries.filter(entry => entry.data.kind === 'dialog');
+    assert.equal(one.length, 1);
+    assert.equal(one[0]!.data.decision, 'none', 'no answer is recorded as none');
+    await dismissed.handlers.get('session_shutdown')();
+  } finally { if (old === undefined) delete process.env.HIRAISHI_CONFIG; else process.env.HIRAISHI_CONFIG = old; rmSync(root, { recursive: true, force: true }); }
 });

@@ -1,6 +1,7 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import type { ExtensionToolContext } from '@earendil-works/pi-coding-agent';
 import { validateConfig, validateWorkspace, type Config } from './policy.ts';
+import type { NetworkDenial } from './protocol.ts';
 import { SandboxSession } from './session.ts';
 
 export type SubagentPermissions = Pick<Config, 'networkMode' | 'readOnly' | 'readWrite'> & {
@@ -16,8 +17,11 @@ export class SubagentSandboxes {
   private scope = new AsyncLocalStorage<SandboxSession>();
   private children = new Set<SandboxSession>();
   private create: (parent: SandboxSession, config: Config, cwd: string) => SandboxSession;
-  constructor(create = (parent: SandboxSession, config: Config, cwd: string) => new SandboxSession(cwd, parent.configPath, config, parent.agentDir, true, config.maxNetworkMode)) {
+  private onDenial?: (child: SandboxSession, denial: NetworkDenial) => void;
+  constructor(create = (parent: SandboxSession, config: Config, cwd: string) => new SandboxSession(cwd, parent.configPath, config, parent.agentDir, true, config.maxNetworkMode),
+    onDenial?: (child: SandboxSession, denial: NetworkDenial) => void) {
     this.create = create;
+    this.onDenial = onDenial;
   }
 
   current(parent: SandboxSession) {
@@ -31,8 +35,10 @@ export class SubagentSandboxes {
     const { workspace, denyRead, ...grants } = permissions;
     if (denyRead !== undefined && !Array.isArray(denyRead)) throw new Error('Invalid denyRead: expected an array');
     const cwd = workspaceCwd ?? (workspace === undefined ? parent.cwd : validateWorkspace(workspace, parent.cwd));
-    const config = validateConfig({ ...grants, maxNetworkMode: grants.networkMode, denyRead: [...parent.config.denyRead, ...(denyRead ?? [])], socatPath: parent.config.socatPath });
+    // The protected names are the session's, not the default: a child is protected exactly as its parent is.
+    const config = validateConfig({ ...grants, maxNetworkMode: grants.networkMode, denyRead: [...parent.config.denyRead, ...(denyRead ?? [])], protectedNames: parent.config.protectedNames, socatPath: parent.config.socatPath });
     const child = this.create(parent, config, cwd);
+    child.onDenial = denial => this.onDenial?.(child, denial);
     this.children.add(child);
     const close = async () => {
       signal.removeEventListener('abort', cancel);

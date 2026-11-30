@@ -3,11 +3,20 @@ import { statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { isAbsolute } from 'node:path';
 import type { ExtensionAPI, ExtensionToolContext, ToolInfo } from '@earendil-works/pi-coding-agent';
-import { canonicalPath, ceilingViolations, networkRank, parseGrants, within, type Ceiling, type Config, type Grants, type HostCommand, type HostOperation, type NetworkMode } from './policy.ts';
+import { canonicalPath, ceilingViolations, exceedsNetworkCeiling, networkRank, parseGrants, within, type Ceiling, type Config, type Grants, type HostCommand, type HostOperation, type NetworkMode } from './policy.ts';
+import type { Records } from './records.ts';
 
 export const HOST_TOOL = 'hiraishi_host';
 
-export interface HostScope { ceiling: Ceiling; writable: string[]; denyRead: string[] }
+export interface HostScope {
+  ceiling: Ceiling;
+  /** The mode this session runs with now: a child may not start above it unasked. */
+  sessionMode: NetworkMode;
+  /** The names this session protects; a child keeps them whatever configuration it reads. */
+  protectedNames: string[];
+  writable: string[];
+  denyRead: string[];
+}
 export interface HostExec { (bin: string, args: string[], options: { timeout: number; cwd: string; env?: string[]; signal?: AbortSignal }): Promise<{ output: string; failed: boolean; aborted?: boolean }> }
 export interface HostOptions {
   hiraishiPath: string;
@@ -15,6 +24,7 @@ export interface HostOptions {
   baseline: () => Config;
   commands: () => HostCommand[];
   exec?: HostExec;
+  records?: Records;
 }
 
 type Request = { command: string; operation: string; name?: string; cwd?: string; task?: string; grants?: string; lines?: number; timeoutSeconds?: number };
@@ -38,9 +48,21 @@ const parameters = {
 const result = (status: string, text: string) => ({ content: [{ type: 'text' as const, text }], details: { status } });
 const clip = (text: string) => text.length > outputLimit ? text.slice(0, outputLimit) + '\n[Output truncated at 32,000 characters.]' : text;
 const unique = (paths: string[]) => [...new Set(paths.map(canonicalPath))];
+// Every path a child grant names, as it was validated. They are checked again after a dialog, because a directory can be
+// replaced by a symlink while the user reads it.
+// A request field that may be there or not: the tool is called with whatever the caller passed.
+const fieldOf = (value: unknown, key: string): string => {
+  const field = (value as Record<string, unknown> | undefined)?.[key];
+  return typeof field === 'string' ? field : '';
+};
+const grantPaths = (grants: Grants | undefined): string[] => grants
+  ? [...grants.readOnly ?? [], ...grants.readWrite ?? [], ...grants.replace?.readOnly ?? [], ...grants.replace?.readWrite ?? [], ...grants.denyRead ?? []]
+  : [];
 const delegableCommands = (commands: HostCommand[]) => commands.filter(command => command.delegable === true && command.starts === undefined &&
   command.operations.every(operation => operation.argv.every(arg => !arg.includes('{hiraishi}') && !arg.includes('{grants}')))).map(command => command.name);
 class Cancelled extends Error {}
+// A decision about permissions: those are refusals worth recording. A malformed request is not.
+class Refused extends Error {}
 
 export interface ApprovalGrants {
   networkMode?: NetworkMode;
@@ -132,8 +154,12 @@ function approvalDiff(input: ApprovalInput): ApprovalDiff {
   const read = addedPaths(reads.filter(path => !write.includes(path)), [...input.scope.ceiling.readOnly, ...input.scope.writable]);
   const secret = addedPaths(granted?.denyRead ?? [], input.scope.denyRead);
   const relaxed = addedPaths(input.scope.denyRead, granted?.denyRead ?? []);
-  const networkMode = granted?.networkMode ?? 'off';
-  const sessionNetwork = input.scope.ceiling.networkMode;
+  // Raising either the mode or the ceiling asks for more network than the session has, and a child whose ceiling is the
+  // session's own asks for no change.
+  const asked = [granted?.networkMode ?? 'off', granted?.maxNetworkMode ?? 'off']
+    .reduce((highest, mode) => networkRank(mode) > networkRank(highest) ? mode : highest, 'off' as NetworkMode);
+  const networkMode = asked;
+  const sessionNetwork = input.scope.sessionMode;
   const network = networkRank(networkMode) > networkRank(sessionNetwork) ? 'increase'
     : networkRank(networkMode) < networkRank(sessionNetwork) ? 'replace' : 'same';
   const delegated = granted?.hostCommands ?? [];
@@ -151,7 +177,7 @@ function approvalDiff(input: ApprovalInput): ApprovalDiff {
 function approvalDanger(diff: ApprovalDiff) {
   const reasons: string[] = [];
   if (diff.write.length) reasons.push('作業ディレクトリ外への書き込み');
-  if (diff.networkMode !== 'off') reasons.push('ネットワーク有効');
+  if (diff.network === 'increase') reasons.push('ネットワーク有効');
   if (diff.delegated.length) reasons.push('子への委譲');
   if (diff.relaxed.length) reasons.push('denyRead の緩和');
   return { level: reasons.length === 0 ? '低' : reasons.length <= 2 ? '中' : '高', reasons };
@@ -188,7 +214,7 @@ export function renderApproval(input: ApprovalInput): string[] {
   // equality with the ceiling.
   else lines.push('読取: セッション上限を超える追加なし');
   if (diff.network === 'increase') lines.push(`+ 通信: ${diff.networkMode}`);
-  if (diff.network === 'replace') lines.push(`± 通信: ${diff.networkMode}（セッション上限: ${diff.sessionNetwork}）`);
+  if (diff.network === 'replace') lines.push(`± 通信: ${diff.networkMode}（今のモード: ${diff.sessionNetwork}）`);
   for (const path of diff.secret) lines.push(`秘密: 隠す ${displayPath(path, input.home)}`);
   for (const path of diff.relaxed) lines.push(`± 秘密: ${displayPath(path, input.home)}（セッションでは隠す）`);
   if (diff.delegation === 'add') lines.push(`+ 委譲: ${diff.delegated.map(sanitize).join(', ')}`);
@@ -267,6 +293,7 @@ const defaultExec: HostExec = (bin, args, options) => new Promise(resolve => {
 
 export function installHostBridge(pi: ExtensionAPI, options: HostOptions) {
   const exec = options.exec ?? defaultExec;
+  const records = options.records;
   const started = new Map<string, Set<string>>();
   const running = new Set<AbortController>();
   const owns = (info: ToolInfo | undefined) => !!info && info.name === HOST_TOOL &&
@@ -274,7 +301,7 @@ export function installHostBridge(pi: ExtensionAPI, options: HostOptions) {
 
   // The child reads its own config baseline, so every delegated grant is intersected with it and rewritten as an exact
   // set. That keeps the child inside this session even when the caller used replace, and it never widens the ceiling.
-  const childGrants = (requested: Grants | undefined, scope: HostScope, request: Request) => {
+  const childGrants = (requested: Grants | undefined, scope: HostScope, request: Request, networkCeiling: NetworkMode, workspace?: string) => {
     if (requested?.hostCommands !== undefined)
       throw new Error('Invalid {grants}: hostCommands cannot be selected by the caller; only commands marked delegable in the configuration are passed to a child.');
     const baseline = options.baseline();
@@ -289,16 +316,17 @@ export function installHostBridge(pi: ExtensionAPI, options: HostOptions) {
         ...baseline[name].filter(path => scope.ceiling[name].some(root => within(path, canonicalPath(root)))),
       ]);
     };
-    const requestedCeiling = requested?.maxNetworkMode ?? requested?.networkMode ?? scope.ceiling.networkMode;
+    const requestedMode = requested?.networkMode;
+    const networkMode = requestedMode && networkRank(requestedMode) <= networkRank(networkCeiling) ? requestedMode : 'off';
     return JSON.stringify({
-      networkMode: requested?.networkMode ?? 'off',
-      maxNetworkMode: networkRank(requestedCeiling) <= networkRank(scope.ceiling.networkMode) ? requestedCeiling : scope.ceiling.networkMode,
+      networkMode,
+      maxNetworkMode: networkCeiling,
       replace: { readOnly: delegate('readOnly'), readWrite: delegate('readWrite') },
       denyRead: unique([...baseline.denyRead, ...scope.denyRead, ...(requested?.denyRead ?? [])]),
-      cwd: canonicalPath(request.cwd ?? scope.writable[0]!),
+      cwd: workspace ?? canonicalPath(request.cwd ?? scope.writable[0]!),
       noHostCommands: true,
       ...(delegable.length ? { hostCommands: delegable } : {}),
-      parent: {},
+      parent: { protectedNames: [...new Set(scope.protectedNames)] },
     });
   };
 
@@ -319,41 +347,89 @@ export function installHostBridge(pi: ExtensionAPI, options: HostOptions) {
     if (used.has('{lines}')) values.set('{lines}', [String(request.lines ?? 0)]);
     if (used.has('{timeout}')) values.set('{timeout}', [String(timeout)]);
     if (used.has('{hiraishi}')) values.set('{hiraishi}', [options.hiraishiPath]);
+    // A child may start with the mode this session has now. Anything above it, and a workspace outside the writable
+    // set, is the user's decision; without an interactive UI nothing starts.
+    let requested: Grants | undefined;
+    let wantedNetwork: NetworkMode | undefined;
     if (used.has('{grants}')) {
-      let requested: Grants | undefined;
       if (request.grants) {
         requested = parseGrants(request.grants);
         const violations = ceilingViolations(requested, scope.ceiling);
-        if (violations.length) throw new Error(JSON.stringify({ reason: 'Requested child permissions exceed this session ceiling.', violations, nextStep: 'Request only permissions within the ceiling, or ask the user to widen the configuration.' }));
+        if (violations.length) throw new Refused(JSON.stringify({ reason: 'Requested child permissions exceed this session ceiling.', violations, nextStep: 'Request only permissions within the ceiling, or ask the user to widen the configuration.' }));
       }
-      values.set('{grants}', [childGrants(requested, scope, request)]);
+      wantedNetwork = requested?.maxNetworkMode ?? requested?.networkMode;
     }
+    const networkBeyond = exceedsNetworkCeiling(wantedNetwork, scope.sessionMode);
+    const childCeiling = networkRank(wantedNetwork ?? scope.sessionMode) <= networkRank(scope.ceiling.networkMode) ? wantedNetwork ?? scope.sessionMode : scope.ceiling.networkMode;
     check();
+    let cwd: string | undefined;
     if (used.has('{cwd}')) {
-      const requested = request.cwd ?? scope.writable[0]!;
-      const cwd = canonicalPath(requested);
+      const requestedCwd = request.cwd ?? scope.writable[0]!;
+      cwd = canonicalPath(requestedCwd);
       let directory = false;
       try { directory = statSync(cwd).isDirectory(); } catch { directory = false; }
-      if (!directory) throw new Error(`cwd ${requested} is not an existing directory.`);
-      const writable = scope.writable.some(root => within(cwd, canonicalPath(root)));
-      if (!writable && !scope.ceiling.readWrite.some(root => within(cwd, canonicalPath(root)))) {
-        if (!ctx.hasUI) throw new Error(`cwd ${requested} is outside this session's writable workspace and write ceiling. A child workspace is writable, so it cannot be a read-only grant. Ask the user to add it to maxReadWrite in the Hiraishi configuration.`);
-        const passed = values.get('{grants}')?.[0];
-        const choice = await askApproval(ctx, {
-          command: commandName, operation: operation.name, cwd,
-          ...(request.task !== undefined ? { task: request.task } : {}),
-          ...(request.lines !== undefined ? { lines: request.lines } : {}),
-          timeout,
-          ...(passed ? { granted: JSON.parse(passed) as ApprovalGrants } : {}),
+      if (!directory) throw new Error(`cwd ${requestedCwd} is not an existing directory.`);
+    }
+    // The directory a child that does not name one will run in. It is fixed here, before the question is asked, so the
+    // answer can only be about this directory.
+    let workspace: string | undefined;
+    if (used.has('{grants}')) {
+      const requestedWorkspace = cwd ?? canonicalPath(request.cwd ?? scope.writable[0]!);
+      let directory = false;
+      try { directory = statSync(requestedWorkspace).isDirectory(); } catch { directory = false; }
+      if (!directory) throw new Error(`workspace ${requestedWorkspace} is not an existing directory.`);
+      workspace = requestedWorkspace;
+    }
+    const preview = used.has('{grants}') ? childGrants(requested, scope, request, childCeiling, workspace) : undefined;
+    const cwdOutside = cwd !== undefined && !scope.writable.some(root => within(cwd, canonicalPath(root))) &&
+      !scope.ceiling.readWrite.some(root => within(cwd, canonicalPath(root)));
+    // The paths the user is about to see. A directory swapped for a symlink while the dialog is open must not become the
+    // child's workspace or a grant after the answer.
+    const checkedPaths = [...new Set([...(cwd !== undefined ? [cwd] : []), ...(workspace !== undefined ? [workspace] : []), ...grantPaths(requested)])];
+    if (networkBeyond || cwdOutside) {
+      if (!ctx.hasUI) {
+        if (networkBeyond && cwdOutside) throw new Refused(`The child would run with network mode ${wantedNetwork} and in ${cwd}, both outside this session. Ask the user to raise the mode with /hiraishi-network and to add the directory to maxReadWrite in the Hiraishi configuration.`);
+        if (networkBeyond) throw new Refused(`The child would run with network mode ${wantedNetwork}, above this session's current mode ${scope.sessionMode}, and no interactive UI is available to approve it. Ask the user to raise the mode with /hiraishi-network, or request ${scope.sessionMode} or less.`);
+        throw new Refused(`cwd ${cwd} is outside this session's writable workspace and write ceiling. A child workspace is writable, so it cannot be a read-only grant. Ask the user to add it to maxReadWrite in the Hiraishi configuration.`);
+      }
+      const asked = Date.now();
+      let choice: string | undefined;
+      let failure: unknown;
+      try {
+        choice = await askApproval(ctx, {
+        command: commandName, operation: operation.name, cwd: workspace ?? cwd ?? scope.writable[0]!,
+        ...(request.task !== undefined ? { task: request.task } : {}),
+        ...(request.lines !== undefined ? { lines: request.lines } : {}),
+        timeout,
+        ...(preview ? { granted: JSON.parse(preview) as ApprovalGrants } : {}),
           scope, home: canonicalPath(homedir()), sessionCommands: delegableCommands(options.commands()),
         }, signal);
-        if (choice !== '実行') {
-          if (!choice || signal?.aborted) throw new Cancelled();
-          throw new Error(`User refused to use cwd ${cwd} for ${commandName} ${operation.name}.`);
-        }
+      } catch (error) { failure = error; } finally {
+        // The dialog is recorded once, answered or not.
+        records?.dialog('host-child', choice ?? 'none', Date.now() - asked);
       }
-      values.set('{cwd}', [cwd]);
+      if (failure) throw failure;
+      if (choice !== '実行') {
+        if (!choice || signal?.aborted) throw new Cancelled();
+        throw new Refused(`User refused ${networkBeyond ? `network mode ${wantedNetwork}` : `cwd ${cwd}`} for ${commandName} ${operation.name}.`);
+      }
+      // The answer was given for the session as it was shown. A mode change while the dialog was open means the request
+      // now asks for something other than what the user saw, so it goes back to them instead of starting the child.
+      const now = options.scope(ctx);
+      if (now.sessionMode !== scope.sessionMode)
+        throw new Refused(`The session network mode changed from ${scope.sessionMode} to ${now.sessionMode} while the request was waiting; ask again with the current session.`);
+      scope = now;
     }
+    for (const path of checkedPaths) {
+      if (canonicalPath(path) !== path) throw new Refused(`${path} changed while the request was waiting; ask again with the current path.`);
+    }
+    if (cwd !== undefined) {
+      let directory = false;
+      try { directory = statSync(cwd).isDirectory(); } catch { directory = false; }
+      if (!directory) throw new Refused(`${cwd} is no longer an existing directory; ask again with the current path.`);
+    }
+    if (used.has('{grants}')) values.set('{grants}', [childGrants(requested, scope, request, childCeiling, workspace)]);
+    if (cwd !== undefined) values.set('{cwd}', [cwd]);
     const argv = template.flatMap(entry => {
       const name = entry.match(/^\{([a-z]+)\}$/)?.[1];
       if (!name) return [entry];
@@ -364,13 +440,13 @@ export function installHostBridge(pi: ExtensionAPI, options: HostOptions) {
   };
 
   const spawn = async (bin: string, argv: string[], timeout: number, cwd: string, env: string[] | undefined, signal?: AbortSignal) => {
-    if (signal?.aborted) return { output: '', failed: false, aborted: true, started: false };
+    if (signal?.aborted) return { output: '', failed: false, aborted: true };
     const controller = new AbortController();
     running.add(controller);
     const abort = () => controller.abort();
     signal?.addEventListener('abort', abort, { once: true });
     // The child's argv is exactly what the template asked for: nothing is appended after it.
-    try { return { ...await exec(bin, argv, { timeout, cwd, env, signal: controller.signal }), started: true }; }
+    try { return await exec(bin, argv, { timeout, cwd, env, signal: controller.signal }); }
     finally { running.delete(controller); signal?.removeEventListener('abort', abort); }
   };
 
@@ -379,9 +455,10 @@ export function installHostBridge(pi: ExtensionAPI, options: HostOptions) {
     description: 'Run a host command that the Hiraishi configuration explicitly allows, with fixed argv templates. Each operation maps typed arguments onto placeholders such as {name}, {cwd} or {grants}; the model cannot choose the binary, add flags or use a shell, and task text cannot start with - or @. {cwd} is the child workspace and its default read/write root. Every child grant is rewritten against this session ceiling before the child starts. When nothing is configured this tool reports that no host commands are available.',
     promptGuidelines: ['Use hiraishi_host only for the operations the configuration lists; bash cannot reach host-only tools from inside the sandbox. Pass cwd per task so each child gets its own workspace; it must be writable in this session or covered by the configured write ceiling. Point cwd at a subdirectory to narrow a child. Keep grants within the session ceiling. Only commands marked delegable in the configuration are passed to a child; do not put hostCommands in grants. Add denyRead to grants to hide specific paths from that child, including paths inside its workspace; it is unioned with the session denies. Avoid hiding files the child needs. Read results back with the configured read operation.'],
     reachesTools: () => [],
-    async execute(_id, input, signal, _onUpdate, ctx) {
+    async execute(id, input, signal, _onUpdate, ctx) {
       if (!owns(pi.getAllTools().find(tool => tool.name === HOST_TOOL))) throw new Error('Hiraishi host bridge was replaced; execution refused');
       if (signal?.aborted) return result('cancelled', 'Host command cancelled.');
+      records?.enter(id, HOST_TOOL);
       try {
         const p = request(input);
         const scope = options.scope(ctx);
@@ -404,6 +481,8 @@ export function installHostBridge(pi: ExtensionAPI, options: HostOptions) {
             throw new Error(`A child named ${p.name} already exists for ${command.name}.`);
         });
         const outcome = await spawn(bin, argv, timeout, '/', command.env, signal);
+        // A use of a registered operation is recorded with how it ended; a program that does not exist shows as failed.
+        records?.grant('host-command', `${command.name} ${operation.name}`, { usesName, status: outcome.aborted ? 'cancelled' : outcome.failed ? 'failed' : 'complete' });
         const text = outcome.output || `${command.name} ${operation.name} finished without output.`;
         if (outcome.aborted) return result('cancelled', 'Host command cancelled.');
         if (outcome.failed) return result('failed', clip(text));
@@ -412,7 +491,13 @@ export function installHostBridge(pi: ExtensionAPI, options: HostOptions) {
           started.set(command.name, tracked);
         }
         return result('complete', clip(text));
-      } catch (error) { return result(error instanceof Cancelled || signal?.aborted ? 'cancelled' : 'blocked', error instanceof Cancelled ? 'Host command cancelled.' : String((error as Error).message).slice(0, 4000)); }
+      } catch (error) {
+        const message = error instanceof Cancelled ? 'Host command cancelled.' : String((error as Error).message).slice(0, 4000);
+        // A decision about permissions is a refusal; a malformed request is not.
+        if (!(error instanceof Cancelled) && !signal?.aborted && error instanceof Refused)
+          records?.denial('host-command', `${fieldOf(input, 'command')} ${fieldOf(input, 'operation')}`.trim(), message);
+        return result(error instanceof Cancelled || signal?.aborted ? 'cancelled' : 'blocked', message);
+      } finally { records?.leave(id); }
     },
   });
 

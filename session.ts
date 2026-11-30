@@ -5,11 +5,42 @@ import { dirname, isAbsolute, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { once } from 'node:events';
 import { networkRank, sandboxPaths, srtPackageRoot, within, type Config, type NetworkMode } from './policy.ts';
-import type { FileRequest, Request, Response, RunnerInit } from './protocol.ts';
+import type { DenialCount, FileRequest, NetworkDenial, Request, Response, RunnerInit } from './protocol.ts';
 
 // The directory this package runs from: the runner entry point and the runtime the sandbox must never write to.
 const runtimeRoot = dirname(fileURLToPath(import.meta.url));
-interface Pending { resolve: (message: Extract<Response, {type: 'result'}>) => void; reject: (error: Error) => void; onData?: (data: Buffer) => void; cleanup: () => void }
+interface Pending {
+  resolve: (message: Extract<Response, {type: 'result'}>) => void;
+  reject: (error: Error) => void;
+  onData?: (data: Buffer) => void;
+  /** The refusals this request caused, handed over before the request settles. */
+  onDenials?: (denials: DenialCount[]) => void;
+  cleanup: () => void;
+}
+// Everything a runner message can mean once the session is up. A refusal is reported to the session as it happens, so it
+// reaches the judgment record even when the command that caused it later fails, times out or is cancelled, and two
+// parallel commands cannot be given each other's refusals.
+export type RunnerNotification = Exclude<Response, { type: 'ready' | 'fatal' }>;
+export interface RunnerMessageState {
+  pending: Map<number, Pending>;
+  processes: Map<number, number>;
+  onDenial?: (denial: NetworkDenial) => void;
+}
+export function routeRunnerMessage(message: RunnerNotification, state: RunnerMessageState): void {
+  if (message.type === 'spawned') { state.processes.set(message.id, message.pid); return; }
+  if (message.type === 'reaped') { state.processes.delete(message.id); return; }
+  // A refusal that belongs to no request: nothing was running, or several commands were.
+  if (message.type === 'denial') { state.onDenial?.(message.denial); return; }
+  const pending = state.pending.get(message.id);
+  if (!pending) return;
+  if (message.type === 'data') { pending.onData?.(Buffer.from(message.data, 'base64')); return; }
+  state.pending.delete(message.id);
+  pending.cleanup();
+  // A refusal arrives with the result of the request that caused it, so it is handed to that request whatever the
+  // command's outcome, and no stack or arrival order is involved.
+  if (message.denials?.length) pending.onDenials?.(message.denials);
+  message.error ? pending.reject(new Error(message.error)) : pending.resolve(message);
+}
 export class SandboxSession {
   private runner?: ChildProcess;
   private pending = new Map<number, Pending>();
@@ -26,6 +57,8 @@ export class SandboxSession {
   private cleanupFailure?: Error;
   private runnerInitialized = false;
   mode: NetworkMode = 'off';
+  /** Where the sandbox reports the network refusals it made while a command was running. */
+  onDenial?: (denial: NetworkDenial) => void;
   readonly cwd: string; readonly configPath: string; readonly config: Config; readonly agentDir: string; readonly delegated: boolean;
   readonly ceilingMode: NetworkMode;
   constructor(cwd: string, configPath: string, config: Config, agentDir = join(homedir(), '.pi/agent'), delegated = false, ceilingMode = config.maxNetworkMode) {
@@ -165,11 +198,9 @@ export class SandboxSession {
         if (message.type === 'reaped') { this.processes.delete(message.id); return; }
         if (message.type === 'fatal') { const error = new Error(message.error); this.fatal(error); finish(error); return; }
         if (message.type === 'ready') { finish(); return; }
-        if (generation !== this.generation) return;
-        const p = this.pending.get(message.id);
-        if (!p) return;
-        if (message.type === 'data') p.onData?.(Buffer.from(message.data, 'base64'));
-        else { this.pending.delete(message.id); p.cleanup(); message.error ? p.reject(new Error(message.error)) : p.resolve(message); }
+        // A refusal is reported whenever it happens; results of a replaced runner are not.
+        if (message.type !== 'denial' && generation !== this.generation) return;
+        routeRunnerMessage(message, { pending: this.pending, processes: this.processes, ...(this.onDenial ? { onDenial: this.onDenial } : {}) });
       });
       child.send({ ...init, paths });
       this.runnerInitialized = true;
@@ -215,7 +246,7 @@ export class SandboxSession {
     if (this.cleanupFailure) throw this.cleanupFailure;
     if (this.directory) { rmSync(this.directory, { recursive: true, force: true }); this.directory = undefined; }
   }
-  request(request: Omit<Extract<Request, {op: 'bash'}>, 'id'> | FileRequest, options: { signal?: AbortSignal; onData?: (data: Buffer) => void } = {}) {
+  request(request: Omit<Extract<Request, {op: 'bash'}>, 'id'> | FileRequest, options: { signal?: AbortSignal; onData?: (data: Buffer) => void; onDenials?: (denials: DenialCount[]) => void } = {}) {
     if (this.state !== 'ready') return Promise.reject(this.notReadyError());
     if (options.signal?.aborted) return Promise.reject(new Error('Tool execution cancelled'));
     if (request.op === 'bash' && request.timeout !== undefined && (!Number.isFinite(request.timeout) || request.timeout <= 0 || request.timeout > 3600)) return Promise.reject(new Error('Invalid timeout'));
@@ -224,7 +255,7 @@ export class SandboxSession {
       const cancel = () => { if (child.connected) child.send({ id: ++this.nextId, op: 'cancel', target: id }, () => {}); };
       const cleanup = () => options.signal?.removeEventListener('abort', cancel);
       options.signal?.addEventListener('abort', cancel, { once: true });
-      this.pending.set(id, { resolve, reject, onData: options.onData, cleanup });
+      this.pending.set(id, { resolve, reject, onData: options.onData, onDenials: options.onDenials, cleanup });
       child.send({ ...request, id }, error => { if (error) { this.pending.delete(id); cleanup(); reject(error); } });
     });
   }

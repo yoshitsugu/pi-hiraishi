@@ -1,0 +1,165 @@
+import { createHash } from 'node:crypto';
+import type { NetworkMode } from './policy.ts';
+
+/** The custom entry type hiraishi writes into the session log. It is never sent to the model. */
+export const RECORD_TYPE = 'hiraishi-record';
+
+export type RecordsSink = (type: string, data: Record<string, unknown>) => void;
+
+// A tool call does not always have every field: a nested call may carry no id, and only bash has a command.
+export interface Attribution { tool?: string; call?: string; command?: string; ambiguous?: boolean }
+
+const textLimit = 300;
+const commandLimit = 400;
+
+/** One line of untrusted text, without control characters and short enough for a log entry. */
+export const recordText = (value: string, limit = textLimit): string => {
+  const clean = value.replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, ' ').replace(/\s+/g, ' ').trim();
+  return clean.length > limit ? `${clean.slice(0, limit)}…` : clean;
+};
+
+// Two sessions are compared by the file the operator edits: the digest of its bytes, so a comment or a formatting change
+// counts as an edit and nothing about the paths or the commands is stored.
+export const settingsDigest = (text: string) => createHash('sha256').update(text).digest('hex').slice(0, 16);
+
+/**
+ * The judgment record of one session. Every entry says what was decided, about what, why, and which tool call was
+ * running at the time: one running call gets the entry, two or more get "ambiguous", and no running call leaves the
+ * attribution out. Nothing here holds file contents, request bodies, headers or credential values, and the sink (pi's
+ * session log) is on the host side, out of the sandbox's reach.
+ */
+const denialTargetLimit = 8;
+
+export class Records {
+  private sink?: RecordsSink;
+  private calls = new Map<string, { tool: string; command?: string }>();
+  // Refusals are counted, not written one by one: a command that is refused a thousand times is one entry with a count.
+  private counts = new Map<string, { attribution: Attribution; count: number; items: Map<string, { denied: string; target: string; reason: string; count: number }> }>();
+
+  /** The sink is what makes recording possible at all; without one (--no-session) entries are dropped. */
+  attach(sink: RecordsSink) { this.sink = sink; this.calls.clear(); this.counts.clear(); }
+  detach() { this.sink = undefined; this.calls.clear(); this.counts.clear(); }
+
+  /** Write what is still counted. The end of a call writes its own refusals; this is the safety net for the rest. */
+  flush() {
+    for (const key of [...this.counts.keys()]) this.writeDenials(key);
+  }
+
+  enter(call: string | undefined, tool: string, command?: string) {
+    if (typeof call !== 'string' || !call) return;
+    this.calls.set(call, { tool, ...(typeof command === 'string' ? { command: recordText(command, commandLimit) } : {}) });
+  }
+  leave(call: string | undefined) {
+    if (typeof call !== 'string') return;
+    this.calls.delete(call);
+    // The refusals of this call are written once, with their count, when it ends.
+    for (const [key, bucket] of [...this.counts]) if (bucket.attribution.call === call) this.writeDenials(key);
+  }
+
+  // Attribution arrives from the tool wrapper and from the tool_call event as well, so it is normalized here once
+  // instead of at each call site: no control characters, no unbounded command text, no untyped fields.
+  private normalize(who: Attribution | {}): Attribution {
+    const source = who as Attribution;
+    if (source.ambiguous) return { ambiguous: true };
+    const text = (value: unknown, limit: number) => typeof value === 'string' ? recordText(value, limit) : undefined;
+    const tool = text(source.tool, 64), call = text(source.call, 64), command = text(source.command, commandLimit);
+    return { ...(tool ? { tool } : {}), ...(call ? { call } : {}), ...(command ? { command } : {}) };
+  }
+
+  private who(): Attribution | {} {
+    // A nested call has its parent as its context, not as a second candidate: pi spells the child's id as
+    // `<parent>/<n>`, so a call whose id is a prefix of another running call is dropped before counting.
+    const running = [...this.calls].filter(([call]) => ![...this.calls.keys()].some(other => other !== call && other.startsWith(`${call}/`)));
+    if (running.length > 1) return { ambiguous: true };
+    if (!running.length) return {};
+    const [call, current] = running[0]!;
+    return { tool: current.tool, call, ...(current.command !== undefined ? { command: current.command } : {}) };
+  }
+
+
+  private write(kind: string, fields: Record<string, unknown>, who?: Attribution | {}) {
+    if (!this.sink) return;
+    const entry = { at: new Date().toISOString(), kind, ...this.normalize(who ?? this.who()), ...fields };
+    // The sink reports its own failure to the user once; a record must never break the operation it describes.
+    try { this.sink(RECORD_TYPE, entry); } catch { /* reported by the sink */ }
+  }
+
+  /**
+   * Record one refusal. A refusal of a call that is running is counted and written when that call ends, so a command
+   * that is refused a thousand times is one entry. A refusal of a call that is not running — a tool call that was
+   * stopped before it started, a session that never started, a call that has already ended — is written at once, because
+   * there is no later moment that belongs to it.
+   */
+  denial(denied: string, target: string, reason: string, who?: Attribution | {}) {
+    const attribution = this.normalize(who ?? this.who());
+    const item = {
+      denied: recordText(denied, 64), target: recordText(target), reason: recordText(reason), count: 1,
+    };
+    const running = typeof attribution.call === 'string' && attribution.call !== '' && this.calls.has(attribution.call);
+    if (!running) {
+      this.write('denial', { count: 1, items: [item] }, attribution);
+      return;
+    }
+    const key = JSON.stringify(attribution);
+    const bucket = this.counts.get(key) ?? { attribution, count: 0, items: new Map() };
+    const counted = bucket.items.get(`${item.denied}\t${item.target}`) ?? { ...item, count: 0 };
+    counted.count += 1;
+    bucket.items.set(`${item.denied}\t${item.target}`, counted);
+    bucket.count += 1;
+    this.counts.set(key, bucket);
+  }
+
+  /**
+   * Record the refusals one request reported, counted, with the attribution of the call that made it. A request says
+   * which refusals it caused, so nothing here depends on when they arrive.
+   */
+  denials(entries: readonly { kind: string; target: string; count: number }[], who: Attribution | {}, reason: string) {
+    for (const entry of entries) {
+      const attribution = this.normalize(who);
+      const item = {
+        denied: recordText(entry.kind, 64), target: recordText(entry.target), reason: recordText(reason), count: Math.max(1, Math.round(entry.count)),
+      };
+      const running = typeof attribution.call === 'string' && attribution.call !== '' && this.calls.has(attribution.call);
+      if (!running) {
+        this.write('denial', { count: item.count, items: [item] }, attribution);
+        continue;
+      }
+      const key = JSON.stringify(attribution);
+      const bucket = this.counts.get(key) ?? { attribution, count: 0, items: new Map() };
+      const itemKey = `${item.denied}\t${item.target}`;
+      const counted = bucket.items.get(itemKey) ?? { ...item, count: 0 };
+      counted.count += item.count;
+      bucket.items.set(itemKey, counted);
+      bucket.count += item.count;
+      this.counts.set(key, bucket);
+    }
+  }
+
+  private writeDenials(key: string) {
+    const bucket = this.counts.get(key);
+    if (!bucket) return;
+    this.counts.delete(key);
+    const items = [...bucket.items.values()].slice(0, denialTargetLimit);
+    this.write('denial', {
+      count: bucket.count,
+      ...(bucket.items.size > denialTargetLimit ? { targets: bucket.items.size } : { items }),
+    }, bucket.attribution);
+  }
+
+  grant(grant: string, target: string, detail?: Record<string, unknown>) {
+    this.write('grant', { grant, target: recordText(target), ...(detail ? { detail } : {}) });
+  }
+
+  dialog(dialog: string, decision: string, waitMs: number) {
+    this.write('dialog', { dialog, decision: recordText(decision, 80), waitMs: Math.max(0, Math.round(waitMs)) });
+  }
+
+  session(phase: 'start' | 'end', mode: NetworkMode, ceiling?: NetworkMode) {
+    this.write('session', { phase, mode, ...(ceiling ? { ceiling } : {}) });
+  }
+
+  /** The configuration file as the operator left it, identified by a digest of its text. */
+  settings(text: string) {
+    this.write('settings', { digest: settingsDigest(text) });
+  }
+}

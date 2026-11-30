@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { chmodSync, mkdtempSync, mkdirSync, readFileSync, writeFileSync, symlinkSync, rmSync, existsSync } from 'node:fs';
+import { chmodSync, mkdtempSync, mkdirSync, readFileSync, statSync, writeFileSync, symlinkSync, rmSync, existsSync } from 'node:fs';
 import { once } from 'node:events';
 import { createServer } from 'node:net';
 import { SandboxManager } from '@anthropic-ai/sandbox-runtime';
@@ -92,76 +92,62 @@ integration('a git directory is read-only in the working directory and in every 
     assert.equal((await run('/usr/bin/git --no-optional-locks status --short f.txt')).output.trim(), 'M f.txt');
   } finally { await session.stop(); rmSync(root, { recursive: true, force: true }); }
 });
-// The operator may leave the working directory's own repository writable so git can commit inside the sandbox. That
-// reopens only that one repository: every other writable root and every other repository below the working directory
-// stay read-only, and SRT itself still denies the working directory's hooks and config.
-integration('allowCwdGitWrite leaves only the working directory repository writable', async () => {
-  const root = mkdtempSync('/tmp/hiraishi-git-optin-');
+// The host reads a project's .pi (extensions, settings, system prompt) when it starts, so the sandbox may not write one:
+// not the entry below a writable root, and not one that does not exist yet. A name that is absent is blocked by a mount
+// point SRT leaves at the path until it cleans up, so what is asserted is that nothing can be created or written there,
+// not that the path itself never appears.
+integration('protected names cannot be created or written below a writable root', async () => {
+  const root = mkdtempSync('/tmp/hiraishi-protected-integration-');
   const git = (cwd: string, ...args: string[]) => execFileSync('/usr/bin/git', ['-c', 'user.email=t@example.com', '-c', 'user.name=t', ...args], { cwd, encoding: 'utf8' });
-  const project = `${root}/project`, extra = `${root}/extra`, nested = `${root}/project/vendor/lib`;
+  const project = `${root}/project`, extra = `${root}/extra`, bare = `${root}/bare`, nested = `${root}/project/vendor/lib`;
   for (const dir of [project, extra]) { mkdirSync(dir); git(dir, 'init', '-q'); writeFileSync(`${dir}/f.txt`, 'x'); git(dir, 'add', '.'); git(dir, 'commit', '-qm', 'initial'); }
   mkdirSync(nested, { recursive: true }); git(nested, 'init', '-q');
-  const session = new SandboxSession(project, `${root}/config.json`, validateConfig({ ...(socatPath ? { socatPath } : {}), readWrite: [extra], allowCwdGitWrite: true }));
+  mkdirSync(`${root}/project/.pi/extensions`, { recursive: true });
+  mkdirSync(bare, { recursive: true });
+  const describe = (path: string) => !existsSync(path) ? 'absent' : statSync(path).isDirectory() ? 'a directory' : 'not a directory';
+  const session = new SandboxSession(project, `${root}/config.json`, validateConfig({ ...(socatPath ? { socatPath } : {}), readWrite: [extra, bare] }));
   try {
     await session.start();
     const op = createOperations(session);
     const run = async (command: string) => { let output = ''; const result = await op.bash.exec(command, project, { onData: d => { output += d; }, timeout: 15 }); return { code: result.exitCode, output }; };
-    const commit = await run('echo y >> f.txt && /usr/bin/git -c user.email=t@example.com -c user.name=t commit -qam inside && /usr/bin/git log --oneline -1');
-    assert.equal(commit.code, 0, commit.output);
-    assert.match(commit.output, /inside/);
+    assert.equal((await run('printf writable > output')).code, 0);
+    // git wrote this file when the repository was created, so what matters is that its content does not change.
+    const configBefore = readFileSync(`${root}/project/.git/config`, 'utf8');
     for (const command of [
-      `echo x > ${extra}/.git/hooks/pre-commit`, `echo ../evil > ${extra}/.git/commondir`,
-      `echo x > ${nested}/.git/config`, 'echo x > .git/hooks/pre-commit', 'echo "[core]" >> .git/config',
+      // An entry that exists: nothing inside it may be written.
+      'echo x > .pi/extensions/evil.ts', 'echo "[core]" >> .git/config', 'echo x > .git/new-file',
+      // An entry that does not exist yet: it may not be created, here or in a readWrite root.
+      'git init -q .', `git init -q ${bare}`, `echo x > ${extra}/.pi`, `echo x > ${extra}/.git/hooks/pre-commit`,
+      `echo x > ${nested}/.git/config`,
     ]) {
       const result = await run(command);
       assert.notEqual(result.code, 0, `${command}: ${result.output}`);
     }
-    // The commit is the host repository's own.
-    assert.match(git(project, 'log', '--oneline', '-1'), /inside/);
-  } finally { await session.stop(); rmSync(root, { recursive: true, force: true }); }
+    assert.equal(existsSync(`${root}/project/.pi/extensions/evil.ts`), false);
+    assert(!existsSync(`${root}/bare/.git`) || !statSync(`${root}/bare/.git`).isDirectory(), `bare/.git is ${describe(`${root}/bare/.git`)}`);
+    assert.equal(readFileSync(`${root}/project/.git/config`, 'utf8'), configBefore);
+    // Everything that is not a protected name stays writable.
+    assert.equal((await run('mkdir plain-directory')).code, 0);
+    // The names are a configuration value: adding one protects it the same way.
+    await session.stop();
+    const withHg = new SandboxSession(project, `${root}/config.json`, validateConfig({ ...(socatPath ? { socatPath } : {}), readWrite: [extra, bare], protectedNames: ['.git', '.pi', '.hg'] }));
+    try {
+      await withHg.start();
+      assert.notEqual((await createOperations(withHg).bash.exec('mkdir .hg && echo x > .hg/store', project, { onData: () => {}, timeout: 15 })).exitCode, 0);
+      assert.equal(existsSync(`${root}/project/.hg/store`), false);
+      assert(!existsSync(`${root}/project/.hg`) || !statSync(`${root}/project/.hg`).isDirectory(), `project/.hg is ${describe(`${root}/project/.hg`)}`);
+    } finally { await withHg.stop(); }
+  } finally { await session.stop().catch(() => {}); rmSync(root, { recursive: true, force: true }); }
 });
-// What the opt-in leaves writable is decided from the working directory's path alone. A commondir the sandbox writes into
-// that .git names another repository; the next session must still deny that repository, or the sandbox could plant a
-// hook there that host git runs.
-integration('allowCwdGitWrite cannot be widened to another repository by a pointer the sandbox wrote', async () => {
-  const root = mkdtempSync('/tmp/hiraishi-git-widen-');
-  const git = (cwd: string, ...args: string[]) => execFileSync('/usr/bin/git', ['-c', 'user.email=t@example.com', '-c', 'user.name=t', ...args], { cwd, encoding: 'utf8' });
-  const project = `${root}/project`, extra = `${root}/extra`;
-  for (const dir of [project, extra]) { mkdirSync(dir); git(dir, 'init', '-q'); }
-  const config = validateConfig({ ...(socatPath ? { socatPath } : {}), readWrite: [extra], allowCwdGitWrite: true });
-  const bash = async (session: SandboxSession, command: string) => {
-    let output = '';
-    const result = await createOperations(session).bash.exec(command, project, { onData: d => { output += d; }, timeout: 15 });
-    return { code: result.exitCode, output };
-  };
-  const first = new SandboxSession(project, `${root}/config.json`, config);
-  try {
-    await first.start();
-    assert.equal((await bash(first, `echo ${extra}/.git > .git/commondir`)).code, 0);
-  } finally { await first.stop(); }
-  const second = new SandboxSession(project, `${root}/config.json`, config);
-  try {
-    await second.start();
-    for (const command of [`echo x > ${extra}/.git/hooks/pre-commit`, `echo "[core]" >> ${extra}/.git/config`]) {
-      const result = await bash(second, command);
-      assert.notEqual(result.code, 0, `${command}: ${result.output}`);
-    }
-  } finally { await second.stop(); rmSync(root, { recursive: true, force: true }); }
-});
-// A symlinked .git could be removed and replaced by a git directory the sandbox wrote, so such a root is refused, and a
-// working directory that is a linked worktree cannot take the opt-in, whose hooks and config live in the main repository.
-integration('a session refuses a symlinked .git, and the opt-in refuses a working directory whose .git is a file', async () => {
-  const root = mkdtempSync('/tmp/hiraishi-git-refuse-');
-  const git = (cwd: string, ...args: string[]) => execFileSync('/usr/bin/git', ['-c', 'user.email=t@example.com', '-c', 'user.name=t', ...args], { cwd, encoding: 'utf8' });
-  mkdirSync(`${root}/project`); mkdirSync(`${root}/extra/sym`, { recursive: true }); mkdirSync(`${root}/main`);
-  git(`${root}/extra`, 'init', '-q', `${root}/realgit`); symlinkSync(`${root}/realgit/.git`, `${root}/extra/sym/.git`);
-  git(`${root}/main`, 'init', '-q'); writeFileSync(`${root}/main/f.txt`, 'x'); git(`${root}/main`, 'add', '.'); git(`${root}/main`, 'commit', '-qm', 'initial');
-  git(`${root}/main`, 'worktree', 'add', '-q', `${root}/feature`);
+// A protected name that is a symlink could be removed and replaced by an entry the sandbox wrote, so the session refuses
+// to start instead of leaving the link in a writable directory.
+integration('a session refuses a writable root that holds a protected name as a symlink', async () => {
+  const root = mkdtempSync('/tmp/hiraishi-protected-symlink-');
+  mkdirSync(`${root}/project`); mkdirSync(`${root}/extra/sym`, { recursive: true }); mkdirSync(`${root}/real`);
+  symlinkSync(`${root}/real`, `${root}/extra/sym/.pi`);
   try {
     const linked = new SandboxSession(`${root}/project`, `${root}/config.json`, validateConfig({ ...(socatPath ? { socatPath } : {}), readWrite: [`${root}/extra`] }));
-    try { await assert.rejects(linked.start(), /symlinked \.git/); } finally { await linked.stop(); }
-    const worktree = new SandboxSession(`${root}/feature`, `${root}/config.json`, validateConfig({ ...(socatPath ? { socatPath } : {}), readWrite: [`${root}/main`], allowCwdGitWrite: true }));
-    try { await assert.rejects(worktree.start(), /allowCwdGitWrite needs a working directory whose \.git is a directory/); } finally { await worktree.stop(); }
+    try { await assert.rejects(linked.start(), /protected name that is a symlink/); } finally { await linked.stop(); }
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
 // A directory the host user can list but not search hides whether a .git is inside. The sandbox runs as the same user and
@@ -634,4 +620,126 @@ integration('pi nested tool pipeline routes registered adapters to child sandbox
     if (previous === undefined) delete process.env.HIRAISHI_CONFIG; else process.env.HIRAISHI_CONFIG = previous;
     rmSync(root, { recursive: true, force: true });
   }
+});
+
+// The judgment record is only worth having if a refusal in a real sandbox reaches it. The extension is started with a
+// real session and a tool pipeline like the one pi uses, and the entries it appends are read.
+async function extensionFixture(config: Record<string, unknown>) {
+  const root = mkdtempSync('/tmp/hiraishi-record-');mkdirSync(`${root}/project`);mkdirSync(`${root}/logs`);
+  const configPath = `${root}/config`;
+  writeFileSync(configPath, JSON.stringify({ ...(socatPath ? { socatPath } : {}), ...config }));
+  const previous = process.env.HIRAISHI_CONFIG;process.env.HIRAISHI_CONFIG = configPath;
+  const { default: extension } = await import('./hiraishi.ts');
+  const { wrapToolDefinition } = await import('./node_modules/@earendil-works/pi-coding-agent/dist/core/tools/tool-definition-wrapper.js');
+  const { NestedToolCallRunner } = await import('./node_modules/@earendil-works/pi-coding-agent/dist/core/nested-tool-calls.js');
+  const { runToolCall } = await import('@earendil-works/pi-agent-core');
+  const handlers = new Map<string, any>();const definitions = new Map<string, any>();const entries: any[] = [];
+  const source = new URL('./hiraishi.ts', import.meta.url).pathname;
+  const pi = {
+    on: (name: string, handler: unknown) => handlers.set(name, handler),
+    registerTool: (tool: any) => definitions.set(tool.name, { ...tool, sourceInfo: { source: 'extension', path: source } }),
+    getAllTools: () => [...definitions.values()],
+    registerCommand() {}, registerFlag() {}, getFlag: () => undefined,
+    appendEntry: (type: string, data: unknown) => entries.push({ type, data }),
+  };
+  const responses: any[] = [];
+  const model = { id: 'fixture', provider: 'fixture', api: 'fixture', input: ['text'] };
+  const assistant = (content: unknown[]) => ({ role: 'assistant', content, api: 'fixture', provider: 'fixture', model: 'fixture', stopReason: 'toolUse', timestamp: Date.now() }) as any;
+  const ctx: any = {
+    cwd: `${root}/project`,
+    ui: { setStatus() {}, notify() {} },
+    sessionManager: { getSessionFile: () => `${root}/logs/session.jsonl`, getSessionDir: () => `${root}/logs` },
+    model,
+    modelRegistry: { find: () => model, complete: async () => responses.shift() ?? assistant([{ type: 'text', text: 'done' }]) },
+  };
+  extension(pi as any);
+  const tools: ReturnType<typeof wrapToolDefinition>[] = [...definitions.values()].map(definition => wrapToolDefinition(definition, (id: string, signal?: AbortSignal) => ({
+    ...ctx, tools, signal, executeTool: (name: string, args: unknown, options: any) => nested.execute(id, name, args, options),
+  })));
+  const nested = new NestedToolCallRunner({
+    getTools: () => tools, isSequential: () => true, emit: async () => {},
+    runToolCall: (toolCall: any, _parent: unknown, signal: AbortSignal | undefined, onUpdate: any) => runToolCall(toolCall, {
+      tools, signal, onUpdate, assistantMessage: assistant([]), context: { messages: [], tools },
+      beforeToolCall: ({ toolCall: call }: any) => handlers.get('tool_call')({ toolName: call.name, toolCallId: call.id, input: call.arguments }, ctx),
+    }),
+  });
+  await handlers.get('session_start')({}, ctx);
+  return { root, handlers, entries, ctx, responses, assistant, nested, cleanup: async () => {
+    await handlers.get('session_shutdown')?.();
+    if (previous === undefined) delete process.env.HIRAISHI_CONFIG; else process.env.HIRAISHI_CONFIG = previous;
+    rmSync(root, { recursive: true, force: true });
+  } };
+}
+
+// Records are found by what they say, not by where they sit in the list: a later entry (a call that was refused because
+// of an earlier one) must not change how an earlier refusal is read.
+const denialsOf = (entries: { data: any }[], tool: string) => entries.map(entry => entry.data).filter(data => data.kind === 'denial' && data.tool === tool);
+
+integration('a network refusal in a real sandbox reaches the judgment record with the tool, the command and the destination', async () => {
+  const f = await extensionFixture({ networkMode: 'off' });
+  try {
+    const outcome = await f.nested.execute('call-1', 'bash', { command: 'curl -sS --max-time 5 https://example.com; true' });
+    assert.equal(outcome.isError, false, JSON.stringify(outcome));
+    const output = outcome.result.content.map((part: any) => part.text).join(' ');
+    assert.match(output, /network access was refused/);
+    const denial = f.entries.map(entry => entry.data).find(data => data.kind === 'denial');
+    assert(denial, JSON.stringify(f.entries));
+    assert.equal(denial.tool, 'bash');
+    // pi gives a nested call the id `<caller>/<n>`, so the bash call under the root call is `call-1/1`.
+    assert.equal(denial.call, 'call-1/1');
+    assert.match(String(denial.command), /curl -sS --max-time 5 https:\/\/example\.com/);
+    assert.equal(denial.count, 1);
+    // The destination is the host: a scheme, a path or a query would be more than the record keeps.
+    assert.equal(denial.items[0].target, 'example.com');
+    // An unadapted tool is a refusal too, and it carries the call it belongs to.
+    assert(f.handlers.get('tool_call')({ toolName: 'grep', toolCallId: 'call-2', input: { pattern: 'x' } }, f.ctx).block);
+    const toolDenial = f.entries.map(entry => entry.data).filter(data => data.kind === 'denial').at(-1);
+    assert.equal(toolDenial.tool, 'grep');
+    assert.equal(toolDenial.call, 'call-2');
+    assert.equal(toolDenial.items[0].denied, 'tool');
+  } finally { await f.cleanup(); }
+});
+
+integration('a refusal made inside a subagent sandbox is recorded against the nested command that caused it', async () => {
+  // The child starts with the network off (no permissions requested), so its curl is refused by the request filter.
+  const f = await extensionFixture({ networkMode: 'off' });
+  try {
+    f.responses.push(f.assistant([{ type: 'toolCall', id: 'inner-1', name: 'bash', arguments: { command: 'curl -sS --max-time 5 https://example.com; true' } }]));
+    const outcome = await f.nested.execute('call-9', 'hiraishi_subagent', { task: 'Fetch it.', mode: 'work' });
+    assert.equal(outcome.result.details.status, 'blocked', JSON.stringify(outcome.result.content));
+    // The refusal travels with the child's own result, so it belongs to that command and not to the call that started
+    // the child. Its call id is the one the host gave the nested call, which is not the subagent's id.
+    const bash = denialsOf(f.entries, 'bash');
+    assert.equal(bash.length, 1, JSON.stringify(f.entries));
+    assert.match(String(bash[0]!.command), /curl -sS --max-time 5 https:\/\/example\.com/);
+    assert.equal(bash[0]!.items[0].target, 'example.com');
+    assert.equal(bash[0]!.ambiguous, undefined);
+    assert.equal(typeof bash[0]!.call, 'string');
+    assert.notEqual(bash[0]!.call, 'call-9/1', 'the id is the nested call, not the call that started the child');
+    // The subagent that stopped because of it is its own record: it must not replace the command's refusal.
+    const stopped = denialsOf(f.entries, 'hiraishi_subagent');
+    assert.equal(stopped.length, 1, JSON.stringify(f.entries));
+    assert.equal(stopped[0]!.items[0].denied, 'subagent');
+  } finally { await f.cleanup(); }
+});
+
+integration('a child that would use more network than the session is refused without a UI, and the protected names travel with its grants', async () => {
+  const f = await extensionFixture({
+    networkMode: 'off', maxNetworkMode: 'http-all', protectedNames: ['.git', '.pi', '.hg'],
+    hostCommands: [{ name: 'echo', path: '/bin/echo', operations: [{ name: 'run', argv: ['{grants}'] }] }],
+  });
+  try {
+    const subagent = await f.nested.execute('a', 'hiraishi_subagent', { task: 'Review.', permissions: { networkMode: 'http-get', reason: 'Docs' } });
+    assert.equal(subagent.result.details.status, 'blocked', JSON.stringify(subagent.result.content));
+    assert.match(JSON.stringify(subagent.result.content), /current network mode off/);
+    // The request was refused, so no child sandbox ever started.
+    assert.equal(f.entries.map(entry => entry.data).filter(data => data.kind === 'grant' && data.grant === 'subagent').length, 0);
+    const host = await f.nested.execute('b', 'hiraishi_host', { command: 'echo', operation: 'run', grants: JSON.stringify({ networkMode: 'http-get' }) });
+    assert.equal(host.result.details.status, 'blocked', JSON.stringify(host.result.content));
+    assert.match(JSON.stringify(host.result.content), /above this session's current mode off/);
+    const plain = await f.nested.execute('c', 'hiraishi_host', { command: 'echo', operation: 'run' });
+    assert.equal(plain.result.details.status, 'complete', JSON.stringify(plain.result.content));
+    const grants = JSON.parse(plain.result.content.map((part: any) => part.text).join('').trim());
+    assert.deepEqual(grants.parent.protectedNames, ['.git', '.pi', '.hg']);
+  } finally { await f.cleanup(); }
 });

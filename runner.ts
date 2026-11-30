@@ -2,7 +2,7 @@ import { spawn, type ChildProcess } from 'node:child_process';
 import { SandboxManager } from '@anthropic-ai/sandbox-runtime';
 import type { SandboxRuntimeConfig } from '@anthropic-ai/sandbox-runtime';
 import { hostDecision, runtimePolicy, networkDenialGuidance } from './policy.ts';
-import type { Request, Response, RunnerInit } from './protocol.ts';
+import type { DenialCount, NetworkDenial, Request, Response, RunnerInit } from './protocol.ts';
 
 const quote = (value: string) => "'" + value.replaceAll("'", "'\\''") + "'";
 const FILE_WORKER = String.raw`
@@ -33,12 +33,32 @@ let init: RunnerInit | undefined;
 let policy: SandboxRuntimeConfig;
 let closing = false;
 let networkDenials = 0;
+// Only the destination host is kept: a scheme, a path or a query string can carry what the sandbox was trying to send,
+// and the host check reports a name without any of them, so both guards record the same shape.
+const requestHost = (url: string) => { try { return new URL(url).host.slice(0, 200); } catch { return ''; } };
+// The refusals of the command that is running, counted. They go back with that command's result, so the host never has to
+// match an arriving refusal to a call by timing, and two commands running at once cannot take each other's refusals. A
+// refusal with no single command to belong to is reported on its own and stays unattributed.
+const running = new Map<number, Map<string, DenialCount>>();
+const denied = (denial: NetworkDenial) => {
+  ++networkDenials;
+  if (running.size !== 1) {
+    send({ type: 'denial', denial });
+    return;
+  }
+  const refusals = [...running.values()][0]!;
+  const key = `${denial.kind}\t${denial.target}`;
+  const counted = refusals.get(key) ?? { ...denial, count: 0 };
+  counted.count += 1;
+  refusals.set(key, counted);
+};
 const work = new Set<Promise<void>>();
 const send = (message: Response) => { if (process.connected) process.send!(message); };
 
 async function execute(request: Exclude<Request, { op: 'cancel' | 'shutdown' }>) {
   const state = init!;
   const initialDenials = networkDenials;
+  const refusals = new Map<string, DenialCount>();
   const command = request.op === 'bash' ? request.command : [process.execPath, '--input-type=commonjs', '-e', FILE_WORKER].map(quote).join(' ');
   const environment = `/usr/bin/env HOME=${quote(state.home)} TMPDIR=${quote(state.temp)} `;
   const controller = new AbortController();
@@ -52,6 +72,7 @@ async function execute(request: Exclude<Request, { op: 'cancel' | 'shutdown' }>)
     if (child?.pid) { try { process.kill(-child.pid, 'SIGKILL'); } catch (e) { if ((e as NodeJS.ErrnoException).code !== 'ESRCH') throw e; } }
   };
   active.set(request.id, kill);
+  running.set(request.id, refusals);
   try {
     const plan = await SandboxManager.wrapWithSandboxArgv(environment + `/bin/bash --noprofile --norc -c ${quote(command)}`, '/bin/bash', { filesystem: policy.filesystem, credentials: policy.credentials }, controller.signal, state.cwd);
     wrapped = true;
@@ -73,13 +94,14 @@ async function execute(request: Exclude<Request, { op: 'cancel' | 'shutdown' }>)
     const text = Buffer.concat(output).toString();
     if (request.op !== 'bash' && code !== 0) throw new Error(text.slice(0, 2000) || 'Sandbox file operation failed');
     const data = request.op === 'bash' ? undefined : (JSON.parse(text) as { data?: string }).data;
-    send({ type: 'result', id: request.id, exitCode: code, ...(data ? { data } : {}), networkDenied: networkDenials !== initialDenials });
-  } catch (error) { send({ type: 'result', id: request.id, error: String((error as Error).message) + (networkDenials !== initialDenials ? `\n${networkDenialGuidance(state.delegated)}` : ''), networkDenied: networkDenials !== initialDenials }); }
+    send({ type: 'result', id: request.id, exitCode: code, ...(data ? { data } : {}), networkDenied: networkDenials !== initialDenials, ...(refusals.size ? { denials: [...refusals.values()] } : {}) });
+  } catch (error) { send({ type: 'result', id: request.id, error: String((error as Error).message) + (networkDenials !== initialDenials ? `\n${networkDenialGuidance(state.delegated)}` : ''), networkDenied: networkDenials !== initialDenials, ...(refusals.size ? { denials: [...refusals.values()] } : {}) }); }
   finally {
     if (timer) clearTimeout(timer);
     // A completed shell can leave descendants behind; never let them retain a namespace or proxy connection.
     if (child?.pid) { try { process.kill(-child.pid, 'SIGKILL'); } catch (e) { if ((e as NodeJS.ErrnoException).code !== 'ESRCH') send({ type: 'fatal', error: `Process cleanup failed: ${e}` }); } }
     send({ type: 'reaped', id: request.id });
+    running.delete(request.id);
     active.delete(request.id); if (wrapped) SandboxManager.cleanupAfterCommand();
   }
 }
@@ -104,12 +126,12 @@ process.on('message', (message: RunnerInit | Request) => {
       const filterRequest = policy.network.filterRequest!;
       policy.network.filterRequest = async request => {
         const decision = await filterRequest(request);
-        if (decision.action === 'deny') ++networkDenials;
+        if (decision.action === 'deny') denied({ kind: 'network', target: requestHost(request.url) });
         return decision;
       };
       await SandboxManager.initialize(policy, async ({ host }) => {
         const decision = hostDecision(init!.mode, host, init!.delegated);
-        if (decision !== true) ++networkDenials;
+        if (decision !== true) denied({ kind: 'network-host', target: host.slice(0, 200) });
         return decision;
       }, false);
       // A root read deny also masks SRT's early socket mounts; re-expose only its own relay endpoints.

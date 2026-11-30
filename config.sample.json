@@ -4,6 +4,8 @@
   "readOnly": [],
   "readWrite": [],
   // Literal paths only. Include project-specific secrets here.
-  "denyRead": []
+  "denyRead": [],
+  // Names the sandbox may never write below the working directory or a readWrite grant.
+  "protectedNames": [".git", ".pi"],
   // "socatPath": "/absolute/path/to/socat"
 }

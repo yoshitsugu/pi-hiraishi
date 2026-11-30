@@ -1,7 +1,8 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, mkdirSync, rmSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, rmSync, symlinkSync } from 'node:fs';
 import { installSubagent, runSubagent as executeSubagent } from './subagent.ts';
+import { Records } from './records.ts';
 import type { OpenSubagentSandbox } from './subagent-sandbox.ts';
 import { ceilingOf, expand, validateConfig } from './policy.ts';
 import type { ExtensionAPI, ExtensionToolContext } from '@earendil-works/pi-coding-agent';
@@ -271,7 +272,7 @@ test('child permissions beyond the session ceiling fail closed unless the user c
   const h = harness([response([text('Done.')]), response([text('Done again.')])]);
   const blocked = await executeSubagent({ task: 'Review.', permissions: { networkMode: 'http-all', reason: 'Need everything' } }, h.ctx, () => true, undefined, sandbox, limit);
   assert.equal(blocked.details.status, 'blocked');
-  assert.match(blocked.content[0]!.text, /session ceiling/);
+  assert.match(blocked.content[0]!.text, /exceeds the session's current network mode http-get/);
   assert.equal(opened, 0);
   assert.equal(h.requests.length, 0);
   const pathBlocked = await executeSubagent({ task: 'Review.', permissions: { readWrite: ['/elsewhere'], reason: 'Need cache' } }, h.ctx, () => true, undefined, sandbox, limit);
@@ -280,7 +281,7 @@ test('child permissions beyond the session ceiling fail closed unless the user c
   assert.equal((await executeSubagent({ task: 'Review.', permissions: { networkMode: 'http-all', approval: 'user', reason: 'Need everything' } }, h.ctx, () => true, undefined, sandbox, limit)).details.status, 'blocked');
   assert.equal(opened, 0);
   h.ctx.hasUI = true;
-  h.ctx.ui = { select: async (title: string) => { assert.match(title, /Exceeds session ceiling \(http-get\)/); return 'Allow requested permissions'; } } as any;
+  h.ctx.ui = { select: async (title: string) => { assert.match(title, /Exceeds the session \(network mode http-get\)/); return 'Allow requested permissions'; } } as any;
   const allowed = await executeSubagent({ task: 'Review.', permissions: { networkMode: 'http-all', approval: 'user', reason: 'Need everything' } }, h.ctx, () => true, undefined, sandbox, limit);
   assert.equal(allowed.details.status, 'complete');
   assert.equal(opened, 1);
@@ -404,4 +405,158 @@ test('configured path ceilings pass parent approval without a user dialog', asyn
   const result = await executeSubagent({ task: 'Review.', permissions: { readOnly: ['/tmp/hiraishi-ceiling-reference'], readWrite: ['/tmp/hiraishi-ceiling-cache'], reason: 'Configured ceilings' } }, h.ctx, () => true, undefined, sandbox, () => limit);
   assert.equal(result.details.status, 'complete');
   assert.deepEqual(received, { networkMode: 'off', readOnly: ['/tmp/hiraishi-ceiling-reference'], readWrite: ['/tmp/hiraishi-ceiling-cache'] });
+});
+
+test('a child above the parent\'s current network mode is the user\'s decision, and never starts without one', async () => {
+  const limit = () => ({ networkMode: 'off' as const, readOnly: [], readWrite: [] });
+  const opened: { networkMode: string }[] = [];
+  const sandbox = async (_ctx: ExtensionToolContext, permissions: { networkMode: string }) => {
+    opened.push(permissions);
+    return { executeTool: _ctx.executeTool, close: async () => {} };
+  };
+  const h = harness([response([text('Done.')]), response([text('Done.')]), response([text('Done.')])]);
+  const headless = await executeSubagent({ task: 'Review.', permissions: { networkMode: 'http-get', reason: 'Fresh docs' } }, h.ctx, () => true, undefined, sandbox, limit);
+  assert.equal(headless.details.status, 'blocked');
+  assert.match(headless.content[0]!.text, /current network mode off/);
+  assert.match(headless.content[0]!.text, /\/hiraishi-network/);
+  assert.equal(opened.length, 0);
+  h.ctx.hasUI = true;
+  h.ctx.ui = { select: async (title: string, options: string[]) => {
+    assert.match(title, /Network: http-get/);
+    assert.match(title, /Exceeds the session \(network mode off\)/);
+    assert.deepEqual(options, ['Cancel', 'Run with default permissions', 'Allow requested permissions']);
+    return 'Allow requested permissions';
+  } } as any;
+  const allowed = await executeSubagent({ task: 'Review.', permissions: { networkMode: 'http-get', reason: 'Fresh docs' } }, h.ctx, () => true, undefined, sandbox, limit);
+  assert.equal(allowed.details.status, 'complete');
+  assert.deepEqual(opened, [{ networkMode: 'http-get', readOnly: [], readWrite: [] }]);
+  h.ctx.ui = { select: async () => 'Run with default permissions' } as any;
+  const narrowed = await executeSubagent({ task: 'Review.', permissions: { networkMode: 'http-get', reason: 'Fresh docs' } }, h.ctx, () => true, undefined, sandbox, limit);
+  assert.equal(narrowed.details.status, 'complete');
+  assert.deepEqual(opened[1], { networkMode: 'off', readOnly: [], readWrite: [] });
+});
+
+test('a session mode change while the permission dialog is open stops the child', async () => {
+  let mode: 'off' | 'http-get' = 'http-get';
+  const limit = () => ({ networkMode: mode, readOnly: [], readWrite: [] });
+  let opened = 0;
+  const sandbox = async (ctx: ExtensionToolContext) => ({ executeTool: ctx.executeTool, close: async () => { opened++; } });
+  const h = harness([]);
+  h.ctx.hasUI = true;
+  h.ctx.ui = { select: async () => { mode = 'off'; return 'Allow requested permissions'; } } as any;
+  const result = await executeSubagent({ task: 'Review.', permissions: { networkMode: 'http-get', reason: 'Fresh docs', approval: 'user' } }, h.ctx, () => true, undefined, sandbox, limit);
+  assert.equal(result.details.status, 'blocked');
+  assert.match(result.content[0]!.text, /network mode changed from http-get to off/);
+  assert.equal(opened, 0, 'nothing starts after the answer was given for another session state');
+  assert.equal(h.requests.length, 0);
+});
+
+test('a blocked subagent records the target only, never the tool output, the arguments or the task', async () => {
+  const entries: Record<string, any>[] = [];
+  const records = new Records();
+  records.attach((_type, data) => { entries.push(data); });
+  const tools = new Map<string, any>();
+  const pi = {
+    registerTool: (tool: any) => { tools.set(tool.name, { ...tool, sourceInfo: { source: 'extension', path: '/repo/hiraishi.ts' } }); },
+    getAllTools: () => [...tools.values(), { name: 'read', sourceInfo: { source: 'extension', path: '/repo/hiraishi.ts' } }],
+  } as unknown as ExtensionAPI;
+  installSubagent(pi, () => () => true, open, wide, records);
+  const ctx = {
+    cwd: '/project',
+    model: { id: 'parent-model', provider: 'parent-provider', api: 'fixture' },
+    tools: ['read', 'write', 'edit', 'bash'].map(name => ({ name, description: name, parameters: { type: 'object', properties: {} } })),
+    modelRegistry: { complete: async () => response([call('bash', { command: 'cat /project/.env' })], 'toolUse') },
+    executeTool: async () => ({ isError: false, result: { content: [text('TOPSECRET-OUTPUT')], details: { networkDenied: true } } }),
+  } as unknown as ExtensionToolContext;
+  const outcome = await tools.get('hiraishi_subagent').execute('call-7', { task: 'Use TOPSECRET-TASK' }, undefined, undefined, ctx);
+  assert.equal(outcome.details.status, 'blocked');
+  const denial = entries.find(entry => entry.kind === 'denial')!;
+  assert.equal(denial.tool, 'hiraishi_subagent');
+  assert.equal(denial.count, 1);
+  assert.equal((denial.items as { denied: string; target: string }[])[0]!.denied, 'subagent');
+  assert.equal((denial.items as { target: string }[])[0]!.target, 'bash', 'the refused tool is the target');
+  const stored = JSON.stringify(entries);
+  for (const secret of ['TOPSECRET-OUTPUT', 'TOPSECRET-TASK', '.env']) assert.equal(stored.includes(secret), false, secret);
+});
+
+test('a permission dialog that is aborted is still recorded, with its kind, decision and wait', async () => {
+  const entries: Record<string, any>[] = [];
+  const records = new Records();
+  records.attach((_type, data) => { entries.push(data); });
+  const h = harness([]);
+  h.ctx.hasUI = true;
+  h.ctx.ui = { select: () => new Promise(() => {}) } as any;
+  const controller = new AbortController();
+  const running = executeSubagent({ task: 'Review.', permissions: { reason: 'Need docs', approval: 'user' } }, h.ctx, () => true, controller.signal, async () => { throw new Error('Must not open'); }, wide, records);
+  setTimeout(() => controller.abort(), 5);
+  const result = await running;
+  assert.equal(result.details.status, 'cancelled');
+  const dialog = entries.find(entry => entry.kind === 'dialog')!;
+  assert.equal(dialog.dialog, 'subagent');
+  assert.equal(dialog.decision, 'none');
+  assert.equal(typeof dialog.waitMs, 'number');
+});
+
+test('a started child is recorded with the network mode it was given', async () => {
+  const entries: Record<string, any>[] = [];
+  const records = new Records();
+  records.attach((_type, data) => { entries.push(data); });
+  const h = harness([response([text('Done.')])]);
+  const result = await executeSubagent({ task: 'Review.', permissions: { networkMode: 'http-get', reason: 'Docs' } }, h.ctx, () => true, undefined, open, wide, records);
+  assert.equal(result.details.status, 'complete');
+  const grant = entries.find(entry => entry.kind === 'grant')!;
+  assert.equal(grant.grant, 'subagent');
+  assert.equal(grant.detail.networkMode, 'http-get');
+});
+
+test('a git that cannot read its own directory is a repository that is not there, not a permission failure', async () => {
+  const h = harness([
+    response([call('git_diff')], 'toolUse'),
+    response([text('No repository here; nothing to diff.')]),
+  ]);
+  h.ctx.executeTool = async () => ({ isError: true, result: { content: [text("Unstaged changes\nfatal: not a regular file: '/project/.git'")], details: {} } }) as never;
+  const result = await runSubagent({ task: 'Review the change.' }, h.ctx, () => true);
+  assert.equal(result.details.status, 'complete');
+  assert.match(result.content[0]!.text, /No repository here/);
+});
+
+test('a directory swapped for a symlink while the permission dialog is open is refused', async () => {
+  const root = mkdtempSync('/tmp/hiraishi-subagent-swap-');
+  mkdirSync(`${root}/docs`);mkdirSync(`${root}/elsewhere`);
+  const limit = () => ({ networkMode: 'http-all' as const, readOnly: [`${root}/docs`], readWrite: [] });
+  const h = harness([]);
+  h.ctx.hasUI = true;
+  h.ctx.ui = { select: async () => {
+    // The directory the user is approving is replaced by a link to another one before the answer is used.
+    rmSync(`${root}/docs`, { recursive: true, force: true });
+    symlinkSync(`${root}/elsewhere`, `${root}/docs`);
+    return 'Allow requested permissions';
+  } } as any;
+  let opened = 0;
+  const result = await executeSubagent({ task: 'Review.', permissions: { readOnly: [`${root}/docs`], reason: 'Docs', approval: 'user' } }, h.ctx, () => true, undefined, async ctx => { opened++; return { executeTool: ctx.executeTool, close: async () => {} }; }, limit);
+  assert.equal(result.details.status, 'blocked', result.content[0]!.text);
+  assert.match(result.content[0]!.text, /changed while the request was waiting/);
+  assert.equal(opened, 0);
+  rmSync(root, { recursive: true, force: true });
+});
+
+test('the registered tool accepts the same child request shape a host-launched child test uses', async () => {
+  // The shape the integration test sends: a task, a mode and permissions with a reason.
+  const entries: Record<string, any>[] = [];
+  const records = new Records();
+  records.attach((_type, data) => { entries.push(data); });
+  const tools = new Map<string, any>();
+  const pi = {
+    registerTool: (tool: any) => { tools.set(tool.name, { ...tool, sourceInfo: { source: 'extension', path: '/repo/hiraishi.ts' } }); },
+    getAllTools: () => [...tools.values(), { name: 'read', sourceInfo: { source: 'extension', path: '/repo/hiraishi.ts' } }],
+  } as unknown as ExtensionAPI;
+  const h = harness([response([call('bash', { command: 'curl -sS https://example.com' })], 'toolUse'), response([text('Done.')])]);
+  h.ctx.hasUI = true;
+  h.ctx.ui = { select: async () => 'Allow requested permissions' } as any;
+  const sandbox = async (ctx: ExtensionToolContext) => ({ executeTool: ctx.executeTool, close: async () => {} });
+  installSubagent(pi, () => () => true, sandbox, wide, records);
+  const outcome = await tools.get('hiraishi_subagent').execute('call-1', { task: 'Fetch it.', mode: 'work', permissions: { networkMode: 'http-get', reason: 'Docs' } }, undefined, undefined, h.ctx);
+  assert.equal(outcome.details.status, 'complete', JSON.stringify(outcome.content));
+  assert.equal(h.forwarded[0]!.name, 'bash');
+  assert.equal(entries.filter(entry => entry.kind === 'grant').length, 1);
 });
