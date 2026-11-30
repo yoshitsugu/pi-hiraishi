@@ -124,10 +124,13 @@ test('dialogs record their kind, the decision and the wait', () => {
   const { records, entries } = collector();
   records.dialog('host-child', '実行', 1234.4);
   records.dialog('subagent', 'none', -5);
+  records.dialog('network-get', '拒否', 2, 'read');
   assert.equal(entries[0]!.kind, 'dialog');
   assert.equal(entries[0]!.dialog, 'host-child');
   assert.equal(entries[0]!.waitMs, 1234);
+  assert.equal(entries[0]!.dialogKind, 'view', 'a dialog nobody marked is one the user reads a destination for');
   assert.equal(entries[1]!.waitMs, 0);
+  assert.equal(entries[2]!.dialogKind, 'read');
 });
 
 test('the session start and end records carry the mode, so "ended while off" can be counted', () => {

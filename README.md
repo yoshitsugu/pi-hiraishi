@@ -42,6 +42,7 @@ The session working directory is readable and writable, including deletion. Ever
 | `networkMode` | The startup network mode (see below). Defaults to `allowlist`. |
 | `maxNetworkMode` | The highest mode that can be reached while running. Modes are ordered `off` < `allowlist` < `http-get` < `http-all`. Defaults to `http-all`, so a person can always raise the mode. |
 | `network` | `allow` and `deny` host lists for the network (see below). Both are empty by default. |
+| `auditor` | Who judges a `get` request for a destination outside the allow list (see below). Omitted: the auditor uses the session's model and thinking. `false`: the user decides. |
 | `maxReadOnly`<br>`maxReadWrite` | Path ceilings for requests that need no confirmation (next paragraph). |
 
 `maxReadOnly` and `maxReadWrite` grant nothing by themselves. They widen the path ceiling that `--hiraishi-grants`, `hiraishi_subagent` and a host command's `{cwd}` are checked against before a dialog. The session working directory and the configured `readOnly` and `readWrite` grants are already inside that ceiling, so requests for them need no dialog. Add an entry here to accept, without asking, a request for a path outside them. `maxReadWrite` also counts as a read ceiling.
@@ -86,7 +87,12 @@ The default mode is `allowlist`: only the hosts in `network.allow` are reachable
 - The lists take public DNS host names only: no scheme, port, IP address, `localhost` or single-label name, and no wildcard.
 - The lists admit HTTPS on port 443 only. A plain HTTP request, or any other port, needs `http-get` or `http-all`.
 - A GET or HEAD that carries a body is refused in every mode.
-- A host that is not in the allow list is refused. Asking a session for one is not available yet.
+- A host that is not in the allow list is refused. To ask for one, use `hiraishi_request` with the effect `get <host>`: GET and HEAD to that host over HTTPS for a limited time (60 minutes by default, at most 120), ending with the session.
+- The auditor decides that request with one model call. It sees only the destination, the name of the working directory and the destinations this session already admits — never the conversation, the task, a child's output or the agent's reason. It answers allow, deny or escalate; an escalate asks you in a dialog, refusal first.
+- `auditor: false` makes every such request your decision in a dialog. If the auditor fails twice, the session asks once how to continue: keep the auditor, decide these requests yourself, or refuse them.
+- A grant lives in memory only. After it expires, new connections and new requests are refused, while a transfer already under way is not cut. `off`, `network.deny` and the shapes no grant opens stay refused.
+- A destination you refused in the dialog stays refused for the session, without asking the auditor or you again.
+- In a session a caller started (a host command child), the auditor still decides, but nothing is ever asked of you: a request that would need your decision is refused.
 - In `allowlist`, a host that relays to another host (a proxy that fetches by path or URL, a CDN that serves any repository) is admitted only when you write it into `network.allow`.
 - Connections to the model provider work in every mode, including `off`.
 - Blocked: literal IPs, localhost, private addresses, host Unix sockets, SSH, arbitrary TCP/UDP, SOCKS and WebSocket upgrades.
@@ -95,6 +101,15 @@ The default mode is `allowlist`: only the hosts in `network.allow` are reachable
 - After a refusal, the model pauses the affected work and asks the user whether to continue offline or change the mode. This is guidance to the model; the sandbox enforces the permissions.
 - Changing the mode stops running tools and connections. Interrupted calls must be retried, and completed effects cannot be undone.
 - Switching sessions or running `/reload` restores the configured mode.
+
+### Auditor
+
+```json
+"auditor": false
+"auditor": { "model": "ollama-cloud/glm-5.3-flash", "thinking": "low" }
+```
+
+The auditor is one model call with no tools. `model` is `provider/model`; `thinking` is one of `minimal`, `low`, `medium`, `high`, `xhigh`, `max`. Omit either to use the session's. `false` turns the auditor off and leaves every `get` to you. It is configuration only: `--hiraishi-grants` cannot set it, so a caller cannot choose who approves its own request.
 
 ## Tools
 

@@ -6,6 +6,10 @@ import { createRequire } from 'node:module';
 import type { FilterRequestCallback, SandboxRuntimeConfig } from '@anthropic-ai/sandbox-runtime';
 
 export type NetworkMode = 'off' | 'allowlist' | 'http-get' | 'http-all';
+/** pi's reasoning levels; the auditor's thinking is one of these and nothing else. */
+export type AuditorThinking = 'minimal' | 'low' | 'medium' | 'high' | 'xhigh' | 'max';
+export const auditorThinkingLevels: readonly AuditorThinking[] = ['minimal', 'low', 'medium', 'high', 'xhigh', 'max'];
+export interface AuditorConfig { provider?: string; id?: string; thinking?: AuditorThinking }
 export type HostPlaceholder = '{name}' | '{cwd}' | '{task}' | '{grants}' | '{lines}' | '{timeout}' | '{hiraishi}';
 export const hostPlaceholders: readonly HostPlaceholder[] = ['{name}', '{cwd}', '{task}', '{grants}', '{lines}', '{timeout}', '{hiraishi}'];
 export interface HostOperation { name: string; argv: string[]; timeoutSeconds?: number }
@@ -26,6 +30,8 @@ export interface Config {
   protectedNames: string[];
   socatPath?: string;
   hostCommands?: HostCommand[];
+  /** Who judges a get request: false means the user does. Model and thinking default to the session's. */
+  auditor?: false | AuditorConfig;
 }
 
 // Names the host's own tools read as control state: repository metadata for git, and pi's project directory.
@@ -74,7 +80,7 @@ export function validateConfig(value: unknown): Config {
   const c = value as Record<string, unknown>;
   if ('allowCwdGitWrite' in c)
     throw new ObsoleteSettingError('The allowCwdGitWrite setting was removed: the sandbox cannot write .git or .pi, so changes to a repository go through a registered host command (hostCommands and hiraishi_host). Remove the setting from the Hiraishi configuration file.');
-  const unknown = Object.keys(c).filter(k => !['networkMode', 'maxNetworkMode', 'network', 'readOnly', 'readWrite', 'maxReadOnly', 'maxReadWrite', 'denyRead', 'protectedNames', 'socatPath', 'hostCommands'].includes(k));
+  const unknown = Object.keys(c).filter(k => !['networkMode', 'maxNetworkMode', 'network', 'readOnly', 'readWrite', 'maxReadOnly', 'maxReadWrite', 'denyRead', 'protectedNames', 'socatPath', 'hostCommands', 'auditor'].includes(k));
   if (unknown.length) throw new Error(`Invalid Hiraishi configuration: unknown setting ${unknown.join(', ')}`);
   if (c.networkMode !== undefined && !isNetworkMode(c.networkMode) || c.maxNetworkMode !== undefined && !isNetworkMode(c.maxNetworkMode))
     throw new Error('Invalid Hiraishi configuration: networkMode and maxNetworkMode take off, allowlist, http-get or http-all');
@@ -91,6 +97,7 @@ export function validateConfig(value: unknown): Config {
     result.networkDeny = validateHostList(record.deny, 'network.deny');
   }
   if (c.protectedNames !== undefined) result.protectedNames = validateProtectedNames(c.protectedNames);
+  if (c.auditor !== undefined) result.auditor = validateAuditor(c.auditor);
   if (networkRank(result.networkMode) > networkRank(result.maxNetworkMode)) throw new Error('Invalid Hiraishi configuration: networkMode cannot exceed maxNetworkMode');
   for (const name of ['readOnly', 'readWrite', 'maxReadOnly', 'maxReadWrite', 'denyRead'] as const) {
     const values = c[name] ?? [];
@@ -116,6 +123,28 @@ function validateProtectedNames(value: unknown): string[] {
   }))];
 }
 
+// The auditor is the judge of get requests. Its model and thinking are configuration only: a caller that could name
+// the judge could choose who approves its own request.
+function validateAuditor(value: unknown): false | AuditorConfig {
+  if (value === false) return false;
+  if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('Invalid auditor: expected false or an object with model and thinking');
+  const record = value as Record<string, unknown>;
+  const extra = Object.keys(record).filter(key => key !== 'model' && key !== 'thinking');
+  if (extra.length) throw new Error(`Invalid auditor: unknown setting ${extra.join(', ')}`);
+  const config: AuditorConfig = {};
+  if (record.model !== undefined) {
+    const model = record.model;
+    if (typeof model !== 'string' || /\s/.test(model)) throw new Error('Invalid auditor.model: use provider/model');
+    const slash = model.indexOf('/');
+    if (slash <= 0 || slash === model.length - 1) throw new Error('Invalid auditor.model: use provider/model');
+    config.provider = model.slice(0, slash); config.id = model.slice(slash + 1);
+  }
+  if (record.thinking !== undefined) {
+    if (!auditorThinkingLevels.includes(record.thinking as AuditorThinking)) throw new Error('Invalid auditor.thinking: use minimal, low, medium, high, xhigh or max');
+    config.thinking = record.thinking as AuditorThinking;
+  }
+  return config;
+}
 const hostName = /^[a-z0-9][a-z0-9_-]{0,63}$/;
 const hostEnvName = /^[A-Za-z_][A-Za-z0-9_]*$/;
 const hostPlaceholderSet = new Set<string>(hostPlaceholders);
@@ -215,6 +244,12 @@ const pathList = (value: unknown, name: string) => {
 };
 
 // Caller-supplied session grants (--hiraishi-grants). socatPath stays host-controlled.
+/**
+ * A session a caller started (a host command child) carries its grants on the command line. That is the one signal that
+ * survives into the child process; the in-process children are made with `delegated` already set by their opener.
+ */
+export const startedByCaller = (rawGrants: unknown): boolean => typeof rawGrants === 'string' && rawGrants.trim() !== '';
+
 export function parseGrants(json: string): Grants {
   let value: unknown;
   try { value = JSON.parse(json); }
@@ -224,6 +259,7 @@ export function parseGrants(json: string): Grants {
   if ('socatPath' in raw) throw new Error('Invalid --hiraishi-grants: socatPath cannot be set from the command line');
   if ('maxReadOnly' in raw || 'maxReadWrite' in raw) throw new Error('Invalid --hiraishi-grants: maxReadOnly and maxReadWrite are configuration-only ceilings');
   if ('network' in raw) throw new Error('Invalid --hiraishi-grants: the network allow and deny lists are configuration-only');
+  if ('auditor' in raw) throw new Error('Invalid --hiraishi-grants: the auditor is configuration-only');
   const { replace, cwd: expectedCwd, noHostCommands, hostCommands, parent, ...rest } = raw;
   if (expectedCwd !== undefined && (typeof expectedCwd !== 'string' || !isAbsolute(expectedCwd))) throw new Error('Invalid --hiraishi-grants: cwd must be an absolute path');
   if (noHostCommands !== undefined && typeof noHostCommands !== 'boolean') throw new Error('Invalid --hiraishi-grants: noHostCommands must be a boolean');
@@ -319,6 +355,7 @@ export function mergeGrants(baseline: Config, grants: Grants): Config {
     // A child keeps every name its parent protects and may only add its own configuration's names.
     protectedNames: grants.parent ? [...new Set([...grants.parent.protectedNames, ...baseline.protectedNames])] : baseline.protectedNames,
     socatPath: baseline.socatPath,
+    ...(baseline.auditor !== undefined ? { auditor: baseline.auditor } : {}),
     ...(hostCommands ? { hostCommands } : {}),
   };
 }
@@ -372,6 +409,10 @@ export const SUBAGENT_NETWORK_DENIAL_GUIDANCE = 'Subagent network access was den
 export const networkDenialGuidance = (delegated = false) => delegated ? SUBAGENT_NETWORK_DENIAL_GUIDANCE : NETWORK_DENIAL_GUIDANCE;
 
 export type NetworkStage = 'connect' | 'request';
+/** A destination a decision admitted for a while. Memory only; the runner and the session each hold one list. */
+export type NetworkGrant = { host: string; expiresAt: number };
+/** Why a destination was refused. The request tool asks the auditor only for `not-listed`. */
+export type NetworkDenialCode = 'mode-off' | 'destination' | 'deny-list' | 'port' | 'tunnel' | 'upgrade' | 'body' | 'method' | 'not-listed' | 'no-target';
 /** Everything the network decision reads. The runner fills both call sites from the same session values. */
 export interface NetworkQuery {
   mode: NetworkMode;
@@ -387,39 +428,68 @@ export interface NetworkQuery {
   tls?: boolean;
   allow: readonly string[];
   deny: readonly string[];
+  /** Grants still in force. Expiry is checked against `now` at every call; no timer closes them. */
+  grants?: readonly NetworkGrant[];
+  now?: number;
   delegated?: boolean;
 }
-export type NetworkVerdict = { allow: true } | { allow: false; reason: string };
-const denyVerdict = (cause: string, delegated?: boolean): NetworkVerdict => ({ allow: false, reason: `${cause} ${networkDenialGuidance(delegated)}` });
+export type NetworkVerdict =
+  | { allow: true; by: 'mode' | 'grant'; host: string }
+  | { allow: false; code: NetworkDenialCode; reason: string };
+const denyVerdict = (code: NetworkDenialCode, cause: string, delegated?: boolean): NetworkVerdict => ({ allow: false, code, reason: `${cause} ${networkDenialGuidance(delegated)}` });
+
+type ModeDecision = { allow: true } | { allow: false; code: 'port' | 'method' | 'not-listed'; cause: string };
+const modeDecision = (query: NetworkQuery, host: string): ModeDecision => {
+  const label = `Hiraishi network mode ${query.mode}`;
+  if (query.stage === 'connect') {
+    if (query.mode !== 'allowlist') return { allow: true };
+    if (query.port !== 443) return { allow: false, code: 'port', cause: `${label}: the allow list admits HTTPS on port 443 only.` };
+    return query.allow.includes(host) ? { allow: true } : { allow: false, code: 'not-listed', cause: `${label}: ${host} is not in the allow list.` };
+  }
+  const get = query.method === 'GET' || query.method === 'HEAD';
+  if (query.mode === 'http-all') return { allow: true };
+  if (query.mode === 'http-get') return get ? { allow: true } : { allow: false, code: 'method', cause: `${label}: ${query.method ?? 'this method'} is not allowed; only GET and HEAD are admitted.` };
+  if (query.port !== 443 || !query.tls) return { allow: false, code: 'port', cause: `${label}: the allow list admits HTTPS on port 443 only.` };
+  if (!get) return { allow: false, code: 'method', cause: `${label}: ${query.method ?? 'this method'} is not allowed; only GET and HEAD are admitted.` };
+  return query.allow.includes(host) ? { allow: true } : { allow: false, code: 'not-listed', cause: `${label}: ${host} is not in the allow list.` };
+};
+/** A grant admits what only a grant can admit: HTTPS on 443, and for a request, GET or HEAD without a body. */
+const grantMatches = (query: NetworkQuery, host: string, now: number): boolean => {
+  if (!(query.grants ?? []).some(grant => grant.host === host && grant.expiresAt > now)) return false;
+  if (query.port !== 443) return false;
+  if (query.stage === 'connect') return true;
+  return query.tls === true && (query.method === 'GET' || query.method === 'HEAD') && query.hasBody !== true && query.upgraded !== true;
+};
 
 /**
  * The one place a destination is admitted. Both SRT hooks call it: the connection hook (a CONNECT target, where the
- * method is not known yet) and the request hook (after TLS termination, where the method and body are). Deny comes
- * first: off, then a destination that is not a public DNS name, then the deny list, then the mode.
+ * method is not known yet) and the request hook (after TLS termination, where the method and body are). The order is
+ * the same for both: off, the shape of the destination, the deny list, the forms no grant opens, the mode and the
+ * allow list, then a grant. A request the mode or the list admits does not use a grant, so `by` says which rule
+ * admitted it and the usage record only counts what the grant actually opened.
  */
 export function networkVerdict(query: NetworkQuery): NetworkVerdict {
   const label = `Hiraishi network mode ${query.mode}`;
-  if (query.mode === 'off') return denyVerdict(`${label}: external network is disabled.`, query.delegated);
+  if (query.mode === 'off') return denyVerdict('mode-off', `${label}: external network is disabled.`, query.delegated);
   const host = normalizeHost(query.host);
-  if (!host) return denyVerdict(`${label}: a public DNS hostname is required; literal IPs, localhost and single-label names are not permitted.`, query.delegated);
-  if (query.deny.includes(host)) return denyVerdict(`${label}: ${host} is on the deny list.`, query.delegated);
-  const listed = query.allow.includes(host);
-  if (query.stage === 'connect') {
-    if (query.mode !== 'allowlist') return { allow: true };
-    if (query.port !== 443) return denyVerdict(`${label}: the allow list admits HTTPS on port 443 only.`, query.delegated);
-    return listed ? { allow: true } : denyVerdict(`${label}: ${host} is not in the allow list.`, query.delegated);
+  if (!host) return denyVerdict('destination', `${label}: a public DNS hostname is required; literal IPs, localhost and single-label names are not permitted.`, query.delegated);
+  if (query.deny.includes(host)) return denyVerdict('deny-list', `${label}: ${host} is on the deny list.`, query.delegated);
+  if (query.stage === 'request') {
+    if (query.method === 'CONNECT') return denyVerdict('tunnel', `${label}: a CONNECT tunnel is not allowed.`, query.delegated);
+    if (query.upgraded) return denyVerdict('upgrade', `${label}: an upgrade request is not allowed.`, query.delegated);
+    if (query.hasBody && (query.method === 'GET' || query.method === 'HEAD'))
+      return denyVerdict('body', `${label}: a GET or HEAD request with a body is not allowed.`, query.delegated);
   }
-  if (query.method === 'CONNECT') return denyVerdict(`${label}: a CONNECT tunnel is not allowed.`, query.delegated);
-  if (query.upgraded) return denyVerdict(`${label}: an upgrade request is not allowed.`, query.delegated);
-  if (query.hasBody && (query.method === 'GET' || query.method === 'HEAD'))
-    return denyVerdict(`${label}: a GET or HEAD request with a body is not allowed.`, query.delegated);
-  const get = query.method === 'GET' || query.method === 'HEAD';
-  const methodDenied = () => denyVerdict(`${label}: ${query.method ?? 'this method'} is not allowed; only GET and HEAD are admitted.`, query.delegated);
-  if (query.mode === 'http-all') return { allow: true };
-  if (query.mode === 'http-get') return get ? { allow: true } : methodDenied();
-  if (query.port !== 443 || !query.tls) return denyVerdict(`${label}: the allow list admits HTTPS on port 443 only.`, query.delegated);
-  if (!get) return methodDenied();
-  return listed ? { allow: true } : denyVerdict(`${label}: ${host} is not in the allow list.`, query.delegated);
+  const mode = modeDecision(query, host);
+  if (mode.allow) return { allow: true, by: 'mode', host };
+  const now = query.now ?? Date.now();
+  if (grantMatches(query, host, now)) return { allow: true, by: 'grant', host };
+  return denyVerdict(mode.code, mode.cause, query.delegated);
+}
+/** The runner reads its grant list and reports the uses of one request through these; the policy builds the query. */
+export interface NetworkHooks {
+  grants?: () => readonly NetworkGrant[];
+  onGrantUse?: (host: string, stage: NetworkStage) => void;
 }
 /**
  * SRT calls the request hook with the parsed request and what the proxy knows about it (destination, scheme, an
@@ -587,7 +657,7 @@ export function linkHomeGrants(grants: readonly string[], home: string): void {
     symlinkSync(grant, link);
   }
 }
-export function runtimePolicy(input: PolicyInput): SandboxRuntimeConfig {
+export function runtimePolicy(input: PolicyInput, hooks?: NetworkHooks): SandboxRuntimeConfig {
   requireSandboxPathInput(input);
   const { config, mode } = input;
   const cwd = strictPath(input.cwd);
@@ -605,12 +675,18 @@ export function runtimePolicy(input: PolicyInput): SandboxRuntimeConfig {
       filterRequest: async (request, info) => {
         // A GET or HEAD can declare a body, and SRT then builds the Request without it: the callback has to ask.
         const body = request.method === 'GET' || request.method === 'HEAD' ? await info?.unshownBody?.() : undefined;
+        // The grant list is read on every request: it changes while the runner lives, and the request hook is the only
+        // place that can refuse a new request on a connection that was already open.
         const verdict = networkVerdict({
           mode, stage: 'request', host: info?.target?.host, port: info?.target?.port, method: request.method,
           hasBody: body === true, upgraded: request.headers.has('upgrade'), tls: info?.scheme === 'https',
-          allow: config.networkAllow, deny: config.networkDeny, delegated: input.delegated,
+          allow: config.networkAllow, deny: config.networkDeny, grants: hooks?.grants?.() ?? [], now: Date.now(), delegated: input.delegated,
         });
-        return verdict.allow ? { action: 'allow' } : { action: 'deny', reason: verdict.reason };
+        if (verdict.allow) {
+          if (verdict.by === 'grant') hooks?.onGrantUse?.(verdict.host, 'request');
+          return { action: 'allow' };
+        }
+        return { action: 'deny', reason: verdict.reason };
       },
     },
     ...(config.socatPath ? { socatPath: config.socatPath } : {}),

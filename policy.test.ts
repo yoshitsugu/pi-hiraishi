@@ -2,12 +2,12 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { chmodSync, existsSync, mkdtempSync, mkdirSync, readdirSync, readlinkSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import type { FilterRequestCallback, RequestInfo } from '@anthropic-ai/sandbox-runtime';
-import { runtimePolicy as buildRuntimePolicy, countRefusals, normalizeHost, networkVerdict, validateConfig, parseJsonc, parseGrants, ceilingViolations, ceilingOf, exceedsNetworkCeiling, mergeGrants, networkRank, expand, restrictGrants, validateWorkspace, sandboxPaths, linkHomeGrants, SandboxPathError, ObsoleteSettingError } from './policy.ts';
+import { runtimePolicy as buildRuntimePolicy, countRefusals, normalizeHost, networkVerdict, validateConfig, parseJsonc, parseGrants, ceilingViolations, ceilingOf, exceedsNetworkCeiling, mergeGrants, networkRank, expand, restrictGrants, validateWorkspace, sandboxPaths, linkHomeGrants, startedByCaller, SandboxPathError, ObsoleteSettingError } from './policy.ts';
 
 // The runner always hands runtimePolicy the sets the session built; a policy test builds them the same way, from the same
 // input, so what is asserted about the SRT policy is what a session would launch.
-const runtimePolicy = (input: Omit<Parameters<typeof buildRuntimePolicy>[0], 'paths'>) =>
-  buildRuntimePolicy({ ...input, paths: sandboxPaths(input) });
+const runtimePolicy = (input: Omit<Parameters<typeof buildRuntimePolicy>[0], 'paths'>, hooks?: Parameters<typeof buildRuntimePolicy>[1]) =>
+  buildRuntimePolicy({ ...input, paths: sandboxPaths(input) }, hooks);
 
 // The runner used to pass its first message (a shutdown request) to runtimePolicy as if it were the session input, so
 // realpathSync(undefined) resolved "undefined" against the child cwd and the ENOENT replaced the real refusal.
@@ -622,4 +622,82 @@ test('grant merges keep the configured destination lists', () => {
   const restricted = restrictGrants(baseline, parseGrants('{"noHostCommands":true}'));
   assert.deepEqual(restricted.networkAllow, ['registry.example']);
   assert.deepEqual(restricted.networkDeny, ['tracker.example']);
+});
+
+test('the auditor is configured once and a caller cannot name the judge', () => {
+  assert.deepEqual(validateConfig({ auditor: false }).auditor, false);
+  assert.deepEqual(validateConfig({ auditor: {} }).auditor, {});
+  assert.deepEqual(validateConfig({ auditor: { model: 'ollama-cloud/glm-5.3-flash', thinking: 'low' } }).auditor,
+    { provider: 'ollama-cloud', id: 'glm-5.3-flash', thinking: 'low' });
+  // The first slash separates the provider; a model id may carry slashes of its own.
+  assert.deepEqual(validateConfig({ auditor: { model: 'openrouter/anthropic/claude' } }).auditor, { provider: 'openrouter', id: 'anthropic/claude' });
+  for (const bad of [true, 'off', [], { model: 'noprovider' }, { model: '/x' }, { model: 'x/' }, { model: 'a b/c' }, { model: 1 }, { thinking: 'off' }, { thinking: 'maxx' }, { model: 'a/b', extra: 1 }])
+    assert.throws(() => validateConfig({ auditor: bad }), /auditor/, JSON.stringify(bad));
+  // The judge is configuration-only: a child may not choose who approves its own request.
+  assert.throws(() => parseGrants(JSON.stringify({ auditor: false })), /configuration-only/);
+  // A caller's grants never replace it, and the session keeps the configured one.
+  const configured = validateConfig({ auditor: { thinking: 'high' } });
+  assert.deepEqual(mergeGrants(configured, { readOnly: ['/tmp'] }).auditor, { thinking: 'high' });
+  assert.deepEqual(restrictGrants(configured, { readOnly: ['/tmp'] }).auditor, { thinking: 'high' });
+  // A session a caller started is the one sign that survives into the child process.
+  assert.equal(startedByCaller('{"networkMode":"off"}'), true);
+  assert.equal(startedByCaller(' {} '), true);
+  for (const value of [undefined, '', '   ', 1, false]) assert.equal(startedByCaller(value), false);
+});
+
+test('a grant admits only what the rules leave: HTTPS 443, GET or HEAD, within its lifetime', () => {
+  const now = 1_000;
+  const grants = (expiresAt: number) => [{ host: 'listed.invalid', expiresAt }];
+  const connect = { mode: 'allowlist' as const, stage: 'connect' as const, host: 'listed.invalid', port: 443, allow: [] as string[], deny: [] as string[], now };
+  assert.deepEqual(networkVerdict({ ...connect, grants: grants(now + 1) }), { allow: true, by: 'grant', host: 'listed.invalid' });
+  assert.equal(networkVerdict({ ...connect, grants: grants(now) }).allow, false);
+  // The allow list and the mode are read before the grant, so a destination they admit never counts as grant use.
+  assert.deepEqual(networkVerdict({ ...connect, allow: ['listed.invalid'], grants: grants(now + 1) }), { allow: true, by: 'mode', host: 'listed.invalid' });
+  // off and the deny list come before everything, a grant included.
+  assert.equal((networkVerdict({ ...connect, mode: 'off', grants: grants(now + 1) }) as any).code, 'mode-off');
+  assert.equal((networkVerdict({ ...connect, deny: ['listed.invalid'], grants: grants(now + 1) }) as any).code, 'deny-list');
+  assert.equal((networkVerdict({ ...connect, port: 8443, grants: grants(now + 1) }) as any).code, 'port');
+  const request = { ...connect, stage: 'request' as const, method: 'GET', tls: true };
+  assert.equal((networkVerdict({ ...request, mode: 'off', grants: grants(now + 1) }) as any).code, 'mode-off');
+  assert.deepEqual(networkVerdict({ ...request, grants: grants(now + 1) }), { allow: true, by: 'grant', host: 'listed.invalid' });
+  assert.equal((networkVerdict({ ...request, grants: grants(now) }) as any).code, 'not-listed');
+  for (const query of [{ method: 'POST' }, { tls: false }, { port: 8443 }, { hasBody: true }, { hasBody: true, method: 'HEAD' }, { upgraded: true }, { method: 'CONNECT' }])
+    assert.equal(networkVerdict({ ...request, ...query, grants: grants(now + 1) }).allow, false, JSON.stringify(query));
+  // A mode that already admits the method does not use the grant, and does not need one.
+  assert.deepEqual(networkVerdict({ ...request, mode: 'http-all', method: 'POST', grants: [] }), { allow: true, by: 'mode', host: 'listed.invalid' });
+  assert.deepEqual(networkVerdict({ ...request, mode: 'http-get', grants: [] }), { allow: true, by: 'mode', host: 'listed.invalid' });
+});
+
+test('the request hook reads the grants on every request and reports only what they opened', async () => {
+  const root = mkdtempSync('/tmp/hiraishi-hooks-');
+  for (const d of ['project', 'session/temp', 'session/home']) mkdirSync(`${root}/${d}`, { recursive: true });
+  try {
+    const input = { cwd: `${root}/project`, temp: `${root}/session/temp`, home: `${root}/session/home`, srtRoot: '/usr/lib/srt', runtimeRoot: '/opt/hiraishi', configPath: `${root}/config`, config: validateConfig({}) };
+    let list: { host: string; expiresAt: number }[] = [];
+    const uses: { host: string; stage: string }[] = [];
+    const onGrantUse = (host: string, stage: string) => { uses.push({ host, stage }); };
+    const policy = runtimePolicy({ ...input, mode: 'allowlist' }, { grants: () => list, onGrantUse });
+    const request = (host: string, method = 'GET', body = false) => policy.network.filterRequest!(
+      { method, url: `https://${host}/`, headers: new Headers() } as any,
+      { target: { host, port: 443 }, scheme: 'https', unshownBody: async () => body } as any);
+    assert.equal((await request('granted.invalid')).action, 'deny');
+    assert.deepEqual(uses, []);
+    list = [{ host: 'granted.invalid', expiresAt: Date.now() + 60_000 }];
+    assert.equal((await request('granted.invalid')).action, 'allow');
+    assert.deepEqual(uses, [{ host: 'granted.invalid', stage: 'request' }]);
+    // Only a GET without a body is what a grant opens; a POST and a body are refused with the same grant in force.
+    assert.equal((await request('granted.invalid', 'POST')).action, 'deny');
+    assert.equal((await request('granted.invalid', 'GET', true)).action, 'deny');
+    assert.equal(uses.length, 1);
+    // The list is read again on the next request: an expired grant admits nothing.
+    list = [{ host: 'granted.invalid', expiresAt: Date.now() - 1 }];
+    assert.equal((await request('granted.invalid')).action, 'deny');
+    assert.equal(uses.length, 1);
+    // A destination the mode admits does not report a grant use even when one exists.
+    list = [{ host: 'listed.invalid', expiresAt: Date.now() + 60_000 }];
+    const listed = runtimePolicy({ ...input, mode: 'allowlist', config: validateConfig({ network: { allow: ['listed.invalid'] } }) }, { grants: () => list, onGrantUse });
+    assert.equal((await listed.network.filterRequest!({ method: 'GET', url: 'https://listed.invalid/', headers: new Headers() } as any,
+      { target: { host: 'listed.invalid', port: 443 }, scheme: 'https', unshownBody: async () => false } as any)).action, 'allow');
+    assert.equal(uses.length, 1);
+  } finally { rmSync(root, { recursive: true, force: true }); }
 });

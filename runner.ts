@@ -2,7 +2,7 @@ import { spawn, type ChildProcess } from 'node:child_process';
 import { SandboxManager } from '@anthropic-ai/sandbox-runtime';
 import type { SandboxRuntimeConfig } from '@anthropic-ai/sandbox-runtime';
 import { countRefusals, networkVerdict, runtimePolicy, networkDenialGuidance } from './policy.ts';
-import type { DenialCount, NetworkDenial, Request, Response, RunnerInit } from './protocol.ts';
+import type { DenialCount, GrantMessage, NetworkDenial, NetworkUse, Request, Response, RunnerInit } from './protocol.ts';
 
 const quote = (value: string) => "'" + value.replaceAll("'", "'\\''") + "'";
 const FILE_WORKER = String.raw`
@@ -52,6 +52,30 @@ const denied = (denial: NetworkDenial) => {
   counted.count += 1;
   refusals.set(key, counted);
 };
+// The grants the session handed over. Expired rows are dropped when the hooks look at the table; there is no timer,
+// because a grant must stop admitting new connections and new requests, not cut a transfer that is under way.
+const grants = new Map<string, { expiresAt: number; connections: number; lastUsedAt: number }>();
+const activeGrants = (now: number) => {
+  for (const [host, grant] of grants) if (grant.expiresAt <= now) grants.delete(host);
+  return [...grants].map(([host, grant]) => ({ host, expiresAt: grant.expiresAt }));
+};
+// Which grants the command that is running used. Usage travels with that command's result, so it carries the command it
+// belongs to; connections are counted, requests only move the last-used time.
+const usedGrants = new Map<number, Set<string>>();
+const recordGrantUse = (host: string, stage: 'connect' | 'request') => {
+  const now = Date.now();
+  const row = grants.get(host);
+  if (row) { if (stage === 'connect') row.connections += 1; row.lastUsedAt = now; }
+  if (running.size === 1) {
+    const id = [...running.keys()][0]!;
+    const used = usedGrants.get(id) ?? new Set<string>();
+    used.add(host); usedGrants.set(id, used);
+  }
+};
+const usesOf = (id: number): NetworkUse[] => [...(usedGrants.get(id) ?? [])].flatMap(host => {
+  const row = grants.get(host);
+  return row ? [{ host, connections: row.connections, lastUsedAt: row.lastUsedAt }] : [];
+});
 const work = new Set<Promise<void>>();
 const send = (message: Response) => { if (process.connected) process.send!(message); };
 
@@ -73,6 +97,9 @@ async function execute(request: Exclude<Request, { op: 'cancel' | 'shutdown' }>)
   };
   active.set(request.id, kill);
   running.set(request.id, refusals);
+  usedGrants.set(request.id, new Set());
+  // The uses this command made, read after it ends: a grant used here is reported with the command it belongs to.
+  let uses: NetworkUse[] = [];
   try {
     const plan = await SandboxManager.wrapWithSandboxArgv(environment + `/bin/bash --noprofile --norc -c ${quote(command)}`, '/bin/bash', { filesystem: policy.filesystem, credentials: policy.credentials }, controller.signal, state.cwd);
     wrapped = true;
@@ -94,14 +121,16 @@ async function execute(request: Exclude<Request, { op: 'cancel' | 'shutdown' }>)
     const text = Buffer.concat(output).toString();
     if (request.op !== 'bash' && code !== 0) throw new Error(text.slice(0, 2000) || 'Sandbox file operation failed');
     const data = request.op === 'bash' ? undefined : (JSON.parse(text) as { data?: string }).data;
-    send({ type: 'result', id: request.id, exitCode: code, ...(data ? { data } : {}), networkDenied: networkDenials !== initialDenials, ...(refusals.size ? { denials: [...refusals.values()] } : {}) });
-  } catch (error) { send({ type: 'result', id: request.id, error: String((error as Error).message) + (networkDenials !== initialDenials ? `\n${networkDenialGuidance(state.delegated)}` : ''), networkDenied: networkDenials !== initialDenials, ...(refusals.size ? { denials: [...refusals.values()] } : {}) }); }
+    uses = usesOf(request.id);
+    send({ type: 'result', id: request.id, exitCode: code, ...(data ? { data } : {}), networkDenied: networkDenials !== initialDenials, ...(refusals.size ? { denials: [...refusals.values()] } : {}), ...(uses.length ? { uses } : {}) });
+  } catch (error) { uses = usesOf(request.id); send({ type: 'result', id: request.id, error: String((error as Error).message) + (networkDenials !== initialDenials ? `\n${networkDenialGuidance(state.delegated)}` : ''), networkDenied: networkDenials !== initialDenials, ...(refusals.size ? { denials: [...refusals.values()] } : {}), ...(uses.length ? { uses } : {}) }); }
   finally {
     if (timer) clearTimeout(timer);
     // A completed shell can leave descendants behind; never let them retain a namespace or proxy connection.
     if (child?.pid) { try { process.kill(-child.pid, 'SIGKILL'); } catch (e) { if ((e as NodeJS.ErrnoException).code !== 'ESRCH') send({ type: 'fatal', error: `Process cleanup failed: ${e}` }); } }
     send({ type: 'reaped', id: request.id });
     running.delete(request.id);
+    usedGrants.delete(request.id);
     active.delete(request.id); if (wrapped) SandboxManager.cleanupAfterCommand();
   }
 }
@@ -114,7 +143,7 @@ async function shutdown() {
   if (process.connected) process.disconnect();
 }
 process.on('disconnect', () => { void shutdown().then(() => process.exit(0), error => { process.stderr.write(String(error)); process.exit(1); }); });
-process.on('message', (message: RunnerInit | Request) => {
+process.on('message', (message: RunnerInit | Request | GrantMessage) => {
   if (!init) {
     init = message as RunnerInit;
     void (async () => {
@@ -122,11 +151,12 @@ process.on('message', (message: RunnerInit | Request) => {
       const dependencies = SandboxManager.checkDependencies();
       const missing = dependencies.errors.filter(e => !(init!.config.socatPath && e === 'socat not installed'));
       if (missing.length || dependencies.warnings.length) throw new Error([...missing, ...dependencies.warnings].join('; '));
-      policy = runtimePolicy(init!);
+      policy = runtimePolicy(init!, { grants: () => activeGrants(Date.now()), onGrantUse: (host, stage) => recordGrantUse(host, stage) });
       policy.network.filterRequest = countRefusals(policy.network.filterRequest!, request => denied({ kind: 'network', target: requestHost(request.url) }));
       await SandboxManager.initialize(policy, async ({ host, port }) => {
-        const verdict = networkVerdict({ mode: init!.mode, stage: 'connect', host, port, allow: init!.config.networkAllow, deny: init!.config.networkDeny, delegated: init!.delegated });
-        if (verdict.allow) return true;
+        const now = Date.now();
+        const verdict = networkVerdict({ mode: init!.mode, stage: 'connect', host, port, allow: init!.config.networkAllow, deny: init!.config.networkDeny, grants: activeGrants(now), now, delegated: init!.delegated });
+        if (verdict.allow) { if (verdict.by === 'grant') recordGrantUse(verdict.host, 'connect'); return true; }
         denied({ kind: 'network-host', target: host.slice(0, 200) });
         return { allow: false, reason: verdict.reason };
       }, false);
@@ -136,6 +166,14 @@ process.on('message', (message: RunnerInit | Request) => {
       if (closing) return;
       send({ type: 'ready' });
     })().catch(error => { send({ type: 'fatal', error: String(error.message) }); void shutdown().finally(() => process.exit(1)); });
+    return;
+  }
+  if ((message as GrantMessage).type === 'grant') {
+    const grant = (message as GrantMessage).grant;
+    if (typeof grant.host !== 'string' || !Number.isFinite(grant.expiresAt) || grant.expiresAt <= Date.now()) return;
+    // A grant sent again for the same host keeps what was counted; the expiry is the one the session decided.
+    const prior = grants.get(grant.host);
+    grants.set(grant.host, { expiresAt: grant.expiresAt, connections: prior?.connections ?? 0, lastUsedAt: prior?.lastUsedAt ?? 0 });
     return;
   }
   const request = message as Request;

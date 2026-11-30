@@ -1,9 +1,10 @@
 import type { BashOperations, ReadOperations, WriteOperations, EditOperations } from '@earendil-works/pi-coding-agent';
 import { networkDenialGuidance } from './policy.ts';
-import type { DenialCount, FileOperation } from './protocol.ts';
+import type { DenialCount, FileOperation, NetworkUse } from './protocol.ts';
 import type { SandboxSession } from './session.ts';
 
-export function createOperations(session: SandboxSession, signal?: AbortSignal, onNetworkDenied?: () => void, onDenials?: (denials: DenialCount[]) => void) {
+export function createOperations(session: SandboxSession, signal?: AbortSignal, onNetworkDenied?: () => void, onDenials?: (denials: DenialCount[]) => void,
+  onUses?: (uses: NetworkUse[]) => void) {
   const epoch = session.epoch;
   const file = async (op: FileOperation, path: string, content?: string) => {
     session.assertEpoch(epoch);
@@ -26,7 +27,7 @@ export function createOperations(session: SandboxSession, signal?: AbortSignal, 
   const bash: BashOperations = { exec: async (command, cwd, options) => {
     session.assertEpoch(epoch);
     if (cwd !== session.cwd) throw new Error('Working directory changed; start a new Hiraishi session');
-    const result = await session.request({ op: 'bash', command, timeout: options.timeout }, { signal: options.signal ?? signal, onData: options.onData, ...(onDenials ? { onDenials } : {}) });
+    const result = await session.request({ op: 'bash', command, timeout: options.timeout }, { signal: options.signal ?? signal, onData: options.onData, ...(onDenials ? { onDenials } : {}), ...(onUses ? { onUses } : {}) });
     if (result.networkDenied) {
       onNetworkDenied?.();
       options.onData(Buffer.from(`\n[Hiraishi: network access was refused while this command was running.] ${networkDenialGuidance(session.delegated)}\n`));

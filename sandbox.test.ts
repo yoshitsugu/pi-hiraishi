@@ -254,32 +254,35 @@ integration('network refusal guidance survives clients discarding the proxy resp
   } finally {await f.cleanup();}
 });
 integration('a listed destination and an all-method session reach the request hook instead of being refused', async () => {
-  // The proxy hands the request hook the destination and the scheme. If the runner drops them, every request is
-  // refused as an unknown destination, which is what this check watches for: the tool reports a refusal only when the
-  // runner counted one.
-  const f=await fixture();
-  const fetch=async (session: SandboxSession, url: string, method: string) => {
+  // The proxy hands the request hook the destination and the scheme. If the runner drops either, the hook cannot name the
+  // destination and refuses every request. Watching for the absence of a refusal is not enough: a request that never got
+  // as far as the proxy also produces none. So the status the proxy answers with is what tells them apart. A request the
+  // hook admits is dialled upstream, and a .invalid name has no upstream, so the proxy answers 502 after the allow; a
+  // refusal is 403 with the reason in the body. Every destination here is .invalid, so nothing leaves the host.
+  const f=await fixture({network:{allow:['listed.invalid']}});
+  const fetch=async (url: string, method: string) => {
     let output='';
-    await createOperations(session).bash.exec(`curl -sS -o /dev/null --max-time 10 -X ${method} ${url}; printf finished`,session.cwd,{onData:d=>output+=d,timeout:20});
-    return output;
+    // curl's own exit status is what says whether a tunnel opened; the shell's status would be printf's.
+    await createOperations(f.session).bash.exec(`curl -sS -w '\nstatus %{http_code}\n' --max-time 10 -X ${method} ${url}; printf 'curl_exit %s\n' "$?"; printf finished`,f.session.cwd,{onData:d=>output+=d,timeout:20});
+    return {output,curlExit:Number((output.match(/\ncurl_exit (\d+)\n/)??[])[1]),status:Number((output.match(/\nstatus (\d{3})\n/)??[])[1])};
   };
   try {
-    await f.session.stop();
-    const allowlisted=new SandboxSession(f.session.cwd,`${f.root}/config.json`,validateConfig({...(socatPath?{socatPath}:{}),network:{allow:['example.com']}}));
-    try {
-      await allowlisted.start();
-      assert.match(await fetch(allowlisted,'https://not-listed.example/','GET'),/network access was refused/,'the session does record refusals');
-      const listed=await fetch(allowlisted,'https://example.com/','GET');
-      assert.match(listed,/finished/);
-      assert(!listed.includes('network access was refused'),listed);
-    } finally {await allowlisted.stop();}
-    const all=new SandboxSession(f.session.cwd,`${f.root}/config.json`,validateConfig({...(socatPath?{socatPath}:{}),networkMode:'http-all'}));
-    try {
-      await all.start();
-      const post=await fetch(all,'https://example.com/','POST');
-      assert.match(post,/finished/);
-      assert(!post.includes('network access was refused'),post);
-    } finally {await all.stop();}
+    const refused=await fetch('https://not-listed.invalid/','GET');
+    assert.match(refused.output,/network access was refused/,'the session does record refusals');
+    // A CONNECT refused at the connection stage never yields an HTTP response, so curl exits non-zero with status 000.
+    assert.equal(refused.status,0,`no response came back over a refused tunnel: ${refused.output}`);
+    assert.notEqual(refused.curlExit,0,`a destination outside the list must be refused: ${refused.output}`);
+    const listed=await fetch('https://listed.invalid/','GET');
+    assert.equal(listed.status,502,`the hook admitted the listed destination, so the proxy dialled the upstream and it failed: ${listed.output}`);
+    assert(!listed.output.includes('network access was refused'),listed.output);
+    await f.session.changeMode('http-get');
+    const denied=await fetch('https://methods.invalid/','POST');
+    assert.equal(denied.status,403,`the request hook refuses the method after the connection hook admitted the destination: ${denied.output}`);
+    assert.match(denied.output,/Hiraishi network mode http-get: POST is not allowed; only GET and HEAD are admitted/,`the reason comes from the request hook, which only runs if it was given the destination: ${denied.output}`);
+    await f.session.changeMode('http-all');
+    const all=await fetch('https://all-methods.invalid/','POST');
+    assert.equal(all.status,502,`http-all admits the method, so the proxy dialled the upstream: ${all.output}`);
+    assert(!all.output.includes('network access was refused'),all.output);
   } finally {await f.cleanup();}
 });
 integration('direct TCP, Unix sockets, and proxy connections to internal services are refused', async () => {
@@ -643,7 +646,7 @@ integration('pi nested tool pipeline routes registered adapters to child sandbox
 
 // The judgment record is only worth having if a refusal in a real sandbox reaches it. The extension is started with a
 // real session and a tool pipeline like the one pi uses, and the entries it appends are read.
-async function extensionFixture(config: Record<string, unknown>) {
+async function extensionFixture(config: Record<string, unknown>, flags: Record<string, string> = {}, options: { hasUI?: boolean } = {}) {
   const root = mkdtempSync('/tmp/hiraishi-record-');mkdirSync(`${root}/project`);mkdirSync(`${root}/logs`);
   const configPath = `${root}/config`;
   writeFileSync(configPath, JSON.stringify({ ...(socatPath ? { socatPath } : {}), ...config }));
@@ -658,18 +661,26 @@ async function extensionFixture(config: Record<string, unknown>) {
     on: (name: string, handler: unknown) => handlers.set(name, handler),
     registerTool: (tool: any) => definitions.set(tool.name, { ...tool, sourceInfo: { source: 'extension', path: source } }),
     getAllTools: () => [...definitions.values()],
-    registerCommand() {}, registerFlag() {}, getFlag: () => undefined,
+    registerCommand() {}, registerFlag() {}, getFlag: (name: string) => flags[name],
     appendEntry: (type: string, data: unknown) => entries.push({ type, data }),
   };
   const responses: any[] = [];
+  const auditorAnswers: any[] = [];
+  const selects: { title: string; choices: string[] }[] = [];
   const model = { id: 'fixture', provider: 'fixture', api: 'fixture', input: ['text'] };
   const assistant = (content: unknown[]) => ({ role: 'assistant', content, api: 'fixture', provider: 'fixture', model: 'fixture', stopReason: 'toolUse', timestamp: Date.now() }) as any;
   const ctx: any = {
     cwd: `${root}/project`,
-    ui: { setStatus() {}, notify() {} },
+    ui: { setStatus() {}, notify() {}, ...(options.hasUI ? { select: async (title: string, choices: string[]) => { selects.push({ title, choices }); return '拒否'; } } : {}) },
+    ...(options.hasUI ? { hasUI: true } : {}),
     sessionManager: { getSessionFile: () => `${root}/logs/session.jsonl`, getSessionDir: () => `${root}/logs` },
     model,
-    modelRegistry: { find: () => model, complete: async () => responses.shift() ?? assistant([{ type: 'text', text: 'done' }]) },
+    modelRegistry: {
+      find: () => model,
+      complete: async () => responses.shift() ?? assistant([{ type: 'text', text: 'done' }]),
+      // The auditor answers from a fixed shape; the integration test never calls a real model.
+      streamSimple: () => ({ result: async () => auditorAnswers.shift() ?? ({ role: 'assistant', content: [{ type: 'text', text: JSON.stringify({ decision: 'allow', findings: [] }) }], stopReason: 'stop', timestamp: 0 }) }),
+    },
   };
   extension(pi as any);
   const tools: ReturnType<typeof wrapToolDefinition>[] = [...definitions.values()].map(definition => wrapToolDefinition(definition, (id: string, signal?: AbortSignal) => ({
@@ -683,7 +694,7 @@ async function extensionFixture(config: Record<string, unknown>) {
     }),
   });
   await handlers.get('session_start')({}, ctx);
-  return { root, handlers, entries, ctx, responses, assistant, nested, cleanup: async () => {
+  return { root, handlers, entries, ctx, responses, auditorAnswers, selects, assistant, nested, cleanup: async () => {
     await handlers.get('session_shutdown')?.();
     if (previous === undefined) delete process.env.HIRAISHI_CONFIG; else process.env.HIRAISHI_CONFIG = previous;
     rmSync(root, { recursive: true, force: true });
@@ -693,6 +704,38 @@ async function extensionFixture(config: Record<string, unknown>) {
 // Records are found by what they say, not by where they sit in the list: a later entry (a call that was refused because
 // of an earlier one) must not change how an earlier refusal is read.
 const denialsOf = (entries: { data: any }[], tool: string) => entries.map(entry => entry.data).filter(data => data.kind === 'denial' && data.tool === tool);
+
+integration('a caller started session keeps the auditor and never asks the user', async () => {
+  const f = await extensionFixture({ network: { allow: [] } }, { 'hiraishi-grants': '{"networkMode":"allowlist"}' }, { hasUI: true });
+  try {
+    // The auditor is unsure. A session a caller started cannot ask the user, so the request is refused instead.
+    f.auditorAnswers.push({ role: 'assistant', content: [{ type: 'text', text: JSON.stringify({ decision: 'escalate', findings: [] }) }], stopReason: 'stop', timestamp: 0 });
+    const outcome = await f.nested.execute('call-child', 'hiraishi_request', { effect: 'get child.invalid', reason: 'fetch' });
+    assert.equal((outcome.result.details as any).status, 'denied', JSON.stringify(outcome.result));
+    assert.equal((outcome.result.details as any).reason, 'user-required');
+    assert.equal(f.selects.length, 0, 'the child never opens a user dialog');
+  } finally { await f.cleanup(); }
+});
+
+integration('a request grant reaches the live runner and admits the destination without a restart', async () => {
+  const f = await extensionFixture({ network: { allow: [] } });
+  try {
+    const granted = await f.nested.execute('call-grant', 'hiraishi_request', { effect: 'get granted.invalid', reason: 'fetch a fixture page' });
+    assert.equal((granted.result.details as any).status, 'granted', JSON.stringify(granted.result));
+    // The grant is in the live runner: the connection and the request are admitted, so the proxy dials the .invalid
+    // upstream and answers 502 after the allow. A refusal would be 403 with the sandbox's reason.
+    const fetched = await f.nested.execute('call-fetch', 'bash', { command: "curl -sS -o /dev/null -w 'status %{http_code}' --max-time 10 https://granted.invalid/; printf finished" });
+    const output = fetched.result.content.map((part: any) => part.text).join(' ');
+    assert.match(output, /status 502/, output);
+    assert(!output.includes('network access was refused'), output);
+    const use = f.entries.map(entry => entry.data).find(data => data.kind === 'grant' && data.grant === 'network-use');
+    assert(use, JSON.stringify(f.entries));
+    assert.equal(use.target, 'granted.invalid');
+    assert.equal(use.detail.connections, 1);
+    assert.equal(typeof use.detail.lastUsedAt, 'string');
+    assert.equal(use.tool, 'bash', 'the use is attributed to the command that made it');
+  } finally { await f.cleanup(); }
+});
 
 integration('a network refusal in a real sandbox reaches the judgment record with the tool, the command and the destination', async () => {
   const f = await extensionFixture({ networkMode: 'off' });

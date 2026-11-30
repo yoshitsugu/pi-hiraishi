@@ -1,4 +1,4 @@
-import type { Config, NetworkMode, SandboxPathSets } from './policy.ts';
+import type { Config, NetworkGrant, NetworkMode, SandboxPathSets } from './policy.ts';
 export interface RunnerInit {
   cwd: string; configPath: string; config: Config; mode: NetworkMode; runtimeRoot: string; srtRoot: string;
   paths: SandboxPathSets; temp: string; home: string; agentDir: string; delegated?: boolean;
@@ -10,9 +10,13 @@ export type Request = { id: number; op: 'bash'; command: string; timeout?: numbe
   { id: number; op: 'cancel'; target: number } | { id: number; op: 'shutdown' };
 /** A network refusal the sandbox reported, with the destination it was for. */
 export type NetworkDenial = { kind: 'network' | 'network-host'; target: string };
+/** A grant the host hands to a live runner. Request messages carry no `type`, so this cannot be mistaken for one. */
+export type GrantMessage = { type: 'grant'; grant: NetworkGrant };
+/** How much one request used a grant. `connections` counts, `lastUsedAt` is the last use of either kind. */
+export type NetworkUse = { host: string; connections: number; lastUsedAt: number };
 /** The refusals of one request, counted. They travel with the request's result, so the host needs no arrival order. */
 export type DenialCount = NetworkDenial & { count: number };
 export type Response = { type: 'spawned'; id: number; pid: number } | { type: 'reaped'; id: number } | { type: 'ready' } | { type: 'fatal'; error: string } | { type: 'data'; id: number; data: string } |
   // A refusal that belongs to no request (nothing was running, or several commands were).
   { type: 'denial'; denial: NetworkDenial } |
-  { type: 'result'; id: number; exitCode?: number; data?: string; error?: string; networkDenied?: boolean; denials?: DenialCount[] };
+  { type: 'result'; id: number; exitCode?: number; data?: string; error?: string; networkDenied?: boolean; denials?: DenialCount[]; uses?: NetworkUse[] };

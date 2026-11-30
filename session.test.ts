@@ -81,3 +81,20 @@ test('a bash command hands the refusals of its request to the caller that record
   assert.equal(result.exitCode, 0);
   assert.deepEqual(seen, [[{ kind: 'network', target: 'example.com', count: 2 }]]);
 });
+
+test('a grant joins the session list without replacing the runner', () => {
+  const active = session(validateConfig({ networkMode: 'allowlist' }));
+  const epoch = active.epoch, now = Date.now();
+  active.grantNetwork('listed.invalid', now + 60_000);
+  assert.equal(active.epoch, epoch);
+  assert.deepEqual(active.activeGrants(now), [{ host: 'listed.invalid', expiresAt: now + 60_000 }]);
+  // Reading is the only collection: an expired grant is dropped, and it admits nothing either way.
+  assert.deepEqual(active.activeGrants(now + 60_000), []);
+  const extended = now + 120_000;
+  active.grantNetwork('listed.invalid', extended);
+  assert.deepEqual(active.activeGrants(now), [{ host: 'listed.invalid', expiresAt: extended }]);
+  // A grant can only carry a destination the network rules would ever admit.
+  assert.throws(() => active.grantNetwork('127.0.0.1', extended));
+  assert.throws(() => active.grantNetwork('LISTED.invalid', extended));
+  assert.throws(() => active.grantNetwork('listed.invalid', now - 1));
+});

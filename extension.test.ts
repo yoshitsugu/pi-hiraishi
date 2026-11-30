@@ -28,7 +28,7 @@ function harness(flags: Record<string, string | boolean> = {}, session: { file?:
 }
 test('extension replaces all basic tools and exposes network changes only as a human command', () => {
   const h=harness();
-  assert.deepEqual([...h.tools.keys()],['read','write','edit','bash','hiraishi_subagent','hiraishi_host']);
+  assert.deepEqual([...h.tools.keys()],['read','write','edit','bash','hiraishi_subagent','hiraishi_host','hiraishi_request']);
   assert(h.commands.has('hiraishi-network'));
   const guidance=h.tools.get('bash').promptGuidelines.join(' ');
   assert.match(guidance,/pause the affected work/);

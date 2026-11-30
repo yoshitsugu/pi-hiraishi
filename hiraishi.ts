@@ -5,13 +5,15 @@ import {
   createReadToolDefinition, createWriteToolDefinition, createEditToolDefinition, createBashToolDefinition, getAgentDir,
   type ExtensionAPI, type ExtensionContext, type ToolDefinition,
 } from '@earendil-works/pi-coding-agent';
-import { canonicalPath, ceilingOf, ceilingViolations, isNetworkMode, loadConfig, mergeGrants, NETWORK_DENIAL_GUIDANCE, ObsoleteSettingError, parseGrants, restrictGrants, within, type Config, type NetworkMode } from './policy.ts';
+import { canonicalPath, ceilingOf, ceilingViolations, isNetworkMode, loadConfig, mergeGrants, NETWORK_DENIAL_GUIDANCE, ObsoleteSettingError, parseGrants, restrictGrants, startedByCaller, within, type Config, type NetworkMode } from './policy.ts';
 import { SandboxSession } from './session.ts';
 import { createOperations } from './tools.ts';
 import { installSubagent } from './subagent.ts';
 import { installHostBridge, HOST_TOOL } from './host-bridge.ts';
+import { installRequest, REQUEST_TOOL } from './request.ts';
 import { SubagentSandboxes } from './subagent-sandbox.ts';
 import { installFooter } from './footer.ts';
+import type { NetworkUse } from './protocol.ts';
 import { Records } from './records.ts';
 
 // The session log is where the judgment record lives, so a log the sandbox could rewrite has to end the session.
@@ -87,8 +89,9 @@ export default function hiraishi(pi: ExtensionAPI) {
     throw new Error('Hiraishi permission request refused by the user');
   };
   const definitionFor = (name: string, active: SandboxSession, cwd: string, signal?: AbortSignal, onNetworkDenied?: () => void,
-    onDenials?: (denials: { kind: string; target: string; count: number }[]) => void) => {
-    const op = createOperations(active, signal, onNetworkDenied, onDenials);
+    onDenials?: (denials: { kind: string; target: string; count: number }[]) => void,
+    onUses?: (uses: NetworkUse[]) => void) => {
+    const op = createOperations(active, signal, onNetworkDenied, onDenials, onUses);
     switch (name) {
       case 'read': return createReadToolDefinition(cwd, { operations: op.read });
       case 'write': return createWriteToolDefinition(cwd, { operations: op.write });
@@ -117,7 +120,8 @@ export default function hiraishi(pi: ExtensionAPI) {
       try {
         // The refusals this request reports belong to this call, so they carry its id and command.
         const result = await definitionFor(definition.name, active, active.cwd, signal, () => { networkDenied = true; },
-          denials => records.denials(denials, { tool: definition.name, call: id, ...(command !== undefined ? { command } : {}) }, `network mode ${active.mode}`))
+          denials => records.denials(denials, { tool: definition.name, call: id, ...(command !== undefined ? { command } : {}) }, `network mode ${active.mode}`),
+          uses => { for (const use of uses) records.grant('network-use', use.host, { connections: use.connections, lastUsedAt: new Date(use.lastUsedAt).toISOString() }); })
           .execute(id, input as never, signal, onUpdate as never, toolContext);
         active.assertEpoch(epoch);
         if (active !== current(ctx)) throw new Error('Session changed; discard this result');
@@ -144,6 +148,7 @@ export default function hiraishi(pi: ExtensionAPI) {
     },
     records,
   });
+  const request = installRequest(pi, { session: ctx => current(ctx), records });
   pi.on('tool_call', (event, ctx) => {
     // The call never reaches a tool body, so its attribution comes from this event alone.
     const command = event.toolName === 'bash' ? commandOf(event.input) : undefined;
@@ -151,8 +156,9 @@ export default function hiraishi(pi: ExtensionAPI) {
     try {
       current(ctx);
       if (owns(event.toolName) || event.toolName === 'hiraishi_subagent' && subagent.owns(pi.getAllTools().find(tool => tool.name === event.toolName)) ||
+          event.toolName === REQUEST_TOOL && request.owns(pi.getAllTools().find(tool => tool.name === event.toolName)) ||
           event.toolName === HOST_TOOL && bridge.owns(pi.getAllTools().find(tool => tool.name === event.toolName))) return;
-      const reason = `Hiraishi refuses unadapted tool ${event.toolName}. Use read, write, edit, bash, hiraishi_subagent or hiraishi_host.`;
+      const reason = `Hiraishi refuses unadapted tool ${event.toolName}. Use read, write, edit, bash, hiraishi_subagent, hiraishi_request or hiraishi_host.`;
       records.denial('tool', event.toolName, reason, who);
       return { block: true, reason };
     } catch (e) {
@@ -216,6 +222,9 @@ export default function hiraishi(pi: ExtensionAPI) {
           throw recordError;
         }
       });
+      // A session a caller started (host command children) carries its grants on the command line. That is the one
+      // signal that survives into the child process; in-process children are made with `delegated` already set.
+      const delegated = startedByCaller(pi.getFlag('hiraishi-grants'));
       const config = await resolveGrants(ctx, baseline);
       // A log the sandbox could read or rewrite is not a record of what happened. Only a session that has one is
       // checked: with --no-session there is no log to protect.
@@ -231,7 +240,7 @@ export default function hiraishi(pi: ExtensionAPI) {
       // the same digest as one without them.
       try { records.settings(readFileSync(configPath, 'utf8')); } catch { records.settings(''); }
       hostCommands = config.hostCommands ?? [];
-      const active = new SandboxSession(canonicalPath(ctx.cwd), configPath, config, getAgentDir(), false, config.maxNetworkMode);
+      const active = new SandboxSession(canonicalPath(ctx.cwd), configPath, config, getAgentDir(), delegated, config.maxNetworkMode);
       active.onDenial = denial => records.denial(denial.kind, denial.target, `network mode ${active.mode}`);
       session = active;
       await active.start();

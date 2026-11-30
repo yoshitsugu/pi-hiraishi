@@ -4,8 +4,8 @@ import { homedir, tmpdir } from 'node:os';
 import { dirname, isAbsolute, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { once } from 'node:events';
-import { linkHomeGrants, networkRank, sandboxPaths, srtPackageRoot, within, type Config, type NetworkMode } from './policy.ts';
-import type { DenialCount, FileRequest, NetworkDenial, Request, Response, RunnerInit } from './protocol.ts';
+import { linkHomeGrants, networkRank, normalizeHost, sandboxPaths, srtPackageRoot, within, type Config, type NetworkGrant, type NetworkMode } from './policy.ts';
+import type { DenialCount, FileRequest, NetworkDenial, NetworkUse, Request, Response, RunnerInit } from './protocol.ts';
 
 // The directory this package runs from: the runner entry point and the runtime the sandbox must never write to.
 const runtimeRoot = dirname(fileURLToPath(import.meta.url));
@@ -15,6 +15,8 @@ interface Pending {
   onData?: (data: Buffer) => void;
   /** The refusals this request caused, handed over before the request settles. */
   onDenials?: (denials: DenialCount[]) => void;
+  /** The grants this request used, handed over before the request settles. */
+  onUses?: (uses: NetworkUse[]) => void;
   cleanup: () => void;
 }
 // Everything a runner message can mean once the session is up. A refusal is reported to the session as it happens, so it
@@ -39,11 +41,15 @@ export function routeRunnerMessage(message: RunnerNotification, state: RunnerMes
   // A refusal arrives with the result of the request that caused it, so it is handed to that request whatever the
   // command's outcome, and no stack or arrival order is involved.
   if (message.denials?.length) pending.onDenials?.(message.denials);
+  if (message.uses?.length) pending.onUses?.(message.uses);
   message.error ? pending.reject(new Error(message.error)) : pending.resolve(message);
 }
 export class SandboxSession {
   private runner?: ChildProcess;
   private pending = new Map<number, Pending>();
+  // Granted destinations and their expiry. The runner holds the copy that admits; this one is what the auditor sees,
+  // what a new runner receives again, and what the session screen will read. It never decides admission.
+  private grants = new Map<string, NetworkGrant>();
   private processes = new Map<number, number>();
   private directory?: string;
   private generation = 0;
@@ -128,6 +134,25 @@ export class SandboxSession {
     void task.then(clear, clear);
     return task;
   }
+  /**
+   * Add a grant and hand it to the live runner. Adding a grant never replaces the runner: the message is ordered on the
+   * same channel as the requests, so a request sent afterwards already sees it. A failed send is dropped; the grant
+   * stays in this list and the next launch delivers it.
+   */
+  grantNetwork(host: string, expiresAt: number): void {
+    if (normalizeHost(host) !== host || !Number.isFinite(expiresAt) || expiresAt <= Date.now()) throw new Error('Invalid network grant');
+    const grant: NetworkGrant = { host, expiresAt };
+    this.grants.set(host, grant);
+    if (this.state === 'ready' && this.runner?.connected) this.runner.send({ type: 'grant', grant }, () => {});
+  }
+  /** The grants still in force, dropping the expired ones. Reading is the only collection they get. */
+  activeGrants(now = Date.now()): NetworkGrant[] {
+    for (const [host, grant] of this.grants) if (grant.expiresAt <= now) this.grants.delete(host);
+    return [...this.grants.values()];
+  }
+  private sendGrants(child: ChildProcess) {
+    for (const grant of this.activeGrants()) child.send({ type: 'grant', grant }, () => {});
+  }
   private async failedTransition(error: unknown): Promise<never> {
     // Cleanup can run the event loop, and a runner that is still shutting down may report its own failure in the
     // meantime: the error that started the transition is the one the caller must see.
@@ -198,7 +223,9 @@ export class SandboxSession {
         if (message.type === 'spawned') { this.processes.set(message.id, message.pid); return; }
         if (message.type === 'reaped') { this.processes.delete(message.id); return; }
         if (message.type === 'fatal') { const error = new Error(message.error); this.fatal(error); finish(error); return; }
-        if (message.type === 'ready') { finish(); return; }
+        // Before the session is published as ready: a request can only be sent after this, so the runner's table and
+        // this grant list agree at every point a request exists.
+        if (message.type === 'ready') { this.sendGrants(child); finish(); return; }
         // A refusal is reported whenever it happens; results of a replaced runner are not.
         if (message.type !== 'denial' && generation !== this.generation) return;
         routeRunnerMessage(message, { pending: this.pending, processes: this.processes, ...(this.onDenial ? { onDenial: this.onDenial } : {}) });
@@ -247,7 +274,7 @@ export class SandboxSession {
     if (this.cleanupFailure) throw this.cleanupFailure;
     if (this.directory) { rmSync(this.directory, { recursive: true, force: true }); this.directory = undefined; }
   }
-  request(request: Omit<Extract<Request, {op: 'bash'}>, 'id'> | FileRequest, options: { signal?: AbortSignal; onData?: (data: Buffer) => void; onDenials?: (denials: DenialCount[]) => void } = {}) {
+  request(request: Omit<Extract<Request, {op: 'bash'}>, 'id'> | FileRequest, options: { signal?: AbortSignal; onData?: (data: Buffer) => void; onDenials?: (denials: DenialCount[]) => void; onUses?: (uses: NetworkUse[]) => void } = {}) {
     if (this.state !== 'ready') return Promise.reject(this.notReadyError());
     if (options.signal?.aborted) return Promise.reject(new Error('Tool execution cancelled'));
     if (request.op === 'bash' && request.timeout !== undefined && (!Number.isFinite(request.timeout) || request.timeout <= 0 || request.timeout > 3600)) return Promise.reject(new Error('Invalid timeout'));
@@ -256,7 +283,7 @@ export class SandboxSession {
       const cancel = () => { if (child.connected) child.send({ id: ++this.nextId, op: 'cancel', target: id }, () => {}); };
       const cleanup = () => options.signal?.removeEventListener('abort', cancel);
       options.signal?.addEventListener('abort', cancel, { once: true });
-      this.pending.set(id, { resolve, reject, onData: options.onData, onDenials: options.onDenials, cleanup });
+      this.pending.set(id, { resolve, reject, onData: options.onData, onDenials: options.onDenials, onUses: options.onUses, cleanup });
       child.send({ ...request, id }, error => { if (error) { this.pending.delete(id); cleanup(); reject(error); } });
     });
   }

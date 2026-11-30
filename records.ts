@@ -150,8 +150,27 @@ export class Records {
     this.write('grant', { grant, target: recordText(target), ...(detail ? { detail } : {}) });
   }
 
-  dialog(dialog: string, decision: string, waitMs: number) {
-    this.write('dialog', { dialog, decision: recordText(decision, 80), waitMs: Math.max(0, Math.round(waitMs)) });
+  /**
+   * One request for a network effect and the decision it reached. `stage` is how far the request got and `decider` is
+   * who settled it: a request refused by the session policy after an auditor failure is stage `auditor`, decider
+   * `rules`. The reason is a short classification, never the agent's own text or the auditor's findings.
+   */
+  request(effect: string, target: string, decision: { stage: string; decider: string; result: string; reason?: string; expiresAt?: number }) {
+    this.write('request', {
+      effect: recordText(effect, 32), target: recordText(target), stage: decision.stage, decider: decision.decider, result: decision.result,
+      ...(decision.reason ? { reason: recordText(decision.reason, 64) } : {}),
+      ...(decision.expiresAt !== undefined ? { expiresAt: new Date(decision.expiresAt).toISOString() } : {}),
+    });
+  }
+
+  /** One failed attempt to obtain a judgment: an error, the timeout, or output that was not the fixed shape. */
+  auditor(target: string, failure: string, attempts: number) {
+    this.write('auditor', { target: recordText(target), failure: recordText(failure, 32), attempts: Math.max(1, Math.round(attempts)) });
+  }
+
+  /** `dialogKind` tells the two kinds apart: one the user reads a destination or an argument for, one a script. */
+  dialog(dialog: string, decision: string, waitMs: number, dialogKind: 'view' | 'read' = 'view') {
+    this.write('dialog', { dialog, decision: recordText(decision, 80), waitMs: Math.max(0, Math.round(waitMs)), dialogKind });
   }
 
   session(phase: 'start' | 'end', mode: NetworkMode, ceiling?: NetworkMode) {
