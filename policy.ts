@@ -23,6 +23,8 @@ export interface Config {
   networkDeny: string[];
   /** Destinations the user refused in this session. Configuration cannot set them; a caller may carry a parent's. */
   deniedHosts: string[];
+  /** Destinations the user refused to send to, carried from a parent the same way; only GET and HEAD stay open. */
+  deniedSendHosts: string[];
   readOnly: string[];
   readWrite: string[];
   maxReadOnly: string[];
@@ -101,7 +103,7 @@ export function validateConfig(value: unknown): Config {
   if (c.networkMode !== undefined && !isNetworkMode(c.networkMode) || c.maxNetworkMode !== undefined && !isNetworkMode(c.maxNetworkMode))
     throw new Error('Invalid Hiraishi configuration: networkMode and maxNetworkMode take off, allowlist, http-get or http-all');
   const maxNetworkMode = (c.maxNetworkMode as NetworkMode) ?? 'http-all';
-  const result: Config = { networkMode: defaultNetworkMode(maxNetworkMode), maxNetworkMode, networkAllow: [], networkDeny: [], deniedHosts: [], readOnly: [], readWrite: [], maxReadOnly: [], maxReadWrite: [], denyRead: [], protectedNames: [...defaultProtectedNames] };
+  const result: Config = { networkMode: defaultNetworkMode(maxNetworkMode), maxNetworkMode, networkAllow: [], networkDeny: [], deniedHosts: [], deniedSendHosts: [], readOnly: [], readWrite: [], maxReadOnly: [], maxReadWrite: [], denyRead: [], protectedNames: [...defaultProtectedNames] };
   if (c.networkMode !== undefined) result.networkMode = c.networkMode as NetworkMode;
   if (c.network !== undefined) {
     const network = c.network;
@@ -225,6 +227,8 @@ export type Grants = Partial<Pick<Config, 'networkMode' | 'maxNetworkMode' | 're
   parent?: ParentSession;
   /** Destinations the parent's user refused, carried by the bridge so the child can bounce a first request for them. */
   deniedHosts?: string[];
+  /** Destinations the parent's user refused to send to; the child refuses sending to them as its parent does. */
+  deniedSendHosts?: string[];
 };
 // What a session started by another session's host bridge learns about the session that started it. It travels inside
 // the {grants} JSON, which every operation that starts a child must pass and which the bridge always rewrites, so it
@@ -236,6 +240,7 @@ export interface Ceiling { networkMode: NetworkMode; readOnly: string[]; readWri
 // Narrowest first: every ceiling check compares these ranks (off < allowlist < http-get < http-all).
 const networkModes = ['off', 'allowlist', 'http-get', 'http-all'] as const;
 export const networkRank = (mode: NetworkMode) => networkModes.indexOf(mode);
+export const narrowerMode = (a: NetworkMode, b: NetworkMode): NetworkMode => networkRank(a) <= networkRank(b) ? a : b;
 /** A request above the mode the session has now needs the user's decision; everything else starts without asking. */
 export const exceedsNetworkCeiling = (requested: NetworkMode | undefined, limit: NetworkMode): boolean =>
   requested !== undefined && networkRank(requested) > networkRank(limit);
@@ -278,17 +283,18 @@ export function parseGrants(json: string): Grants {
   if ('maxReadOnly' in raw || 'maxReadWrite' in raw) throw new Error('Invalid --hiraishi-grants: maxReadOnly and maxReadWrite are configuration-only ceilings');
   if ('network' in raw) throw new Error('Invalid --hiraishi-grants: the network allow and deny lists are configuration-only');
   if ('auditor' in raw) throw new Error('Invalid --hiraishi-grants: the auditor is configuration-only');
-  const { replace, cwd: expectedCwd, noHostCommands, hostCommands, parent, deniedHosts, ...rest } = raw;
+  const { replace, cwd: expectedCwd, noHostCommands, hostCommands, parent, deniedHosts, deniedSendHosts, ...rest } = raw;
   if (expectedCwd !== undefined && (typeof expectedCwd !== 'string' || !isAbsolute(expectedCwd))) throw new Error('Invalid --hiraishi-grants: cwd must be an absolute path');
   if (noHostCommands !== undefined && typeof noHostCommands !== 'boolean') throw new Error('Invalid --hiraishi-grants: noHostCommands must be a boolean');
   if (hostCommands !== undefined && (!Array.isArray(hostCommands) || hostCommands.length > 16 || hostCommands.some(name => typeof name !== 'string' || !hostName.test(name))))
     throw new Error('Invalid --hiraishi-grants: hostCommands must be an array of configured command names');
   if ('allowCwdGitWrite' in rest) throw new Error('Invalid --hiraishi-grants: allowCwdGitWrite was removed; the sandbox does not write .git or .pi');
   let carriedDenials: string[] | undefined;
-  if (deniedHosts !== undefined) {
-    try { carriedDenials = validateHostList(deniedHosts, 'deniedHosts', INHERITED_LIST_LIMIT); }
-    catch (error) { throw new Error(`Invalid --hiraishi-grants: ${(error as Error).message}`); }
-  }
+  let carriedSendDenials: string[] | undefined;
+  try {
+    if (deniedHosts !== undefined) carriedDenials = validateHostList(deniedHosts, 'deniedHosts', INHERITED_LIST_LIMIT);
+    if (deniedSendHosts !== undefined) carriedSendDenials = validateHostList(deniedSendHosts, 'deniedSendHosts', INHERITED_LIST_LIMIT);
+  } catch (error) { throw new Error(`Invalid --hiraishi-grants: ${(error as Error).message}`); }
   for (const name of ['readOnly', 'readWrite', 'denyRead'] as const) if (name in rest) pathList(rest[name], name);
   const config = validateConfig(rest);
   const grants: Grants = {};
@@ -303,6 +309,7 @@ export function parseGrants(json: string): Grants {
   if (hostCommands !== undefined) grants.hostCommands = [...new Set(hostCommands as string[])];
   // Only the grant path carries these: they are the destinations the parent's user refused, not a configuration key.
   if (carriedDenials !== undefined) grants.deniedHosts = carriedDenials;
+  if (carriedSendDenials !== undefined) grants.deniedSendHosts = carriedSendDenials;
   if (grants.networkMode && grants.maxNetworkMode && networkRank(grants.networkMode) > networkRank(grants.maxNetworkMode))
     throw new Error('Invalid --hiraishi-grants: networkMode cannot exceed maxNetworkMode');
   if (replace !== undefined) {
@@ -372,6 +379,7 @@ export function mergeGrants(baseline: Config, grants: Grants): Config {
     networkAllow: baseline.networkAllow,
     networkDeny: baseline.networkDeny,
     deniedHosts: [...new Set([...baseline.deniedHosts, ...(grants.deniedHosts ?? [])])],
+    deniedSendHosts: [...new Set([...baseline.deniedSendHosts, ...(grants.deniedSendHosts ?? [])])],
     readOnly: grants.replace?.readOnly !== undefined ? unique(grants.replace.readOnly) : unique([...baseline.readOnly, ...(grants.readOnly ?? [])]),
     readWrite: grants.replace?.readWrite !== undefined ? unique(grants.replace.readWrite) : unique([...baseline.readWrite, ...(grants.readWrite ?? [])]),
     // A host-launched child gets exactly the grants the parent passed, so its own configuration cannot widen them.
@@ -394,6 +402,7 @@ export function restrictGrants(baseline: Config, grants: Grants): Config {
   return mergeGrants({ ...baseline, maxNetworkMode: lowered }, {
     ...(replace ? { replace } : {}),
     ...(grants.deniedHosts ? { deniedHosts: grants.deniedHosts } : {}),
+    ...(grants.deniedSendHosts ? { deniedSendHosts: grants.deniedSendHosts } : {}),
     ...(grants.denyRead ? { denyRead: grants.denyRead } : {}),
     ...(grants.hostCommands ? { hostCommands: grants.hostCommands } : {}),
     ...(grants.noHostCommands ? { noHostCommands: true } : {}),

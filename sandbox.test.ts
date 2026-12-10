@@ -575,7 +575,7 @@ integration('pi nested tool pipeline routes registered adapters to child sandbox
   writeFileSync(`${root}/reference/sample`, 'reference');
   const previous = process.env.HIRAISHI_CONFIG;
   process.env.HIRAISHI_CONFIG = `${root}/config`;
-  writeFileSync(`${root}/config`, JSON.stringify({ ...(socatPath ? { socatPath } : {}), readOnly: [`${root}/reference`], networkMode: 'http-all' }));
+  writeFileSync(`${root}/config`, JSON.stringify({ ...(socatPath ? { socatPath } : {}), readOnly: [`${root}/reference`], networkMode: 'allowlist', network: { allow: ['listed.invalid'] } }));
   const handlers = new Map<string, any>();
   const definitions = new Map<string, any>();
   const notices: string[] = [];
@@ -628,11 +628,23 @@ integration('pi nested tool pipeline routes registered adapters to child sandbox
     const confinedRead = requests.at(-1).messages.find((message: any) => message.role === 'toolResult');
     assert.equal(confinedRead.isError, false);
     assert.match(JSON.stringify(confinedRead.content), /inside/);
-    responses.push(childCall('bash', { command: 'curl -sS --max-time 5 https://example.com; true' }));
-    const denied = await invoke({ task: 'Read docs.', mode: 'work' });
+    // A child the parent says nothing about works in the parent's allowlist mode: a listed host is admitted (a .invalid
+    // name has no upstream, so the proxy answers 502 after the allow) and an unlisted one is refused as unlisted, not
+    // because the network is off. Every destination here is .invalid, so no HTTP request reaches an upstream.
+    responses.push(childCall('bash', { command: "curl -sS -o /dev/null -w 'status %{http_code}' --max-time 10 https://listed.invalid/; true" }), assistant([{ type: 'text', text: 'Fetched.' }]));
+    const listed = await invoke({ task: 'Read docs.', mode: 'work' });
+    assert.equal((listed.result.details as any).status, 'complete', JSON.stringify(listed));
+    const listedResult = requests.at(-1).messages.find((message: any) => message.role === 'toolResult');
+    assert.match(JSON.stringify(listedResult.content), /status 502/);
+    responses.push(childCall('bash', { command: 'curl -sS --max-time 5 https://not-listed.invalid/; true' }));
+    const unlisted = await invoke({ task: 'Read docs.', mode: 'work' });
+    assert.equal((unlisted.result.details as any).status, 'blocked');
+    assert.match(JSON.stringify(unlisted.result.content), /not-listed\.invalid: not in the allow list\./);
+    responses.push(childCall('bash', { command: 'curl -sS --max-time 5 https://not-listed.invalid/; true' }));
+    const denied = await invoke({ task: 'Read docs.', mode: 'work', permissions: { networkMode: 'off', reason: 'No network is needed.' } });
     assert.equal((denied.result.details as any).status, 'blocked');
     // The refusal reached the child sandbox and the child's own result says why: the network is off there.
-    assert.match(JSON.stringify(denied.result.content), /example\.com: external network is off\./);
+    assert.match(JSON.stringify(denied.result.content), /not-listed\.invalid: external network is off\./);
     assert.match(JSON.stringify(denied.result.content), /Do not repeat the same request unchanged/);
     // A child never reads a parent command as its way out. The blocked result is one JSON object in the text content:
     // the child's tool, what it printed, and the next step for the parent to take.
@@ -764,6 +776,19 @@ integration('a child refuses a destination the parent refused until its own user
   } finally { await f.cleanup(); }
 });
 
+integration('a refusal to send carried from the parent is enforced by the child runner, and reads stay open', async () => {
+  const f = await extensionFixture({ networkMode: 'http-all' }, { 'hiraishi-grants': '{"deniedSendHosts":["carried.invalid"]}' });
+  try {
+    const run = async (id: string, method: string) => {
+      const outcome = await f.nested.execute(id, 'bash', { command: `curl -sS -o /dev/null -w 'status %{http_code}' --max-time 10 -X ${method} https://carried.invalid/; true` });
+      return JSON.stringify(outcome.result.content);
+    };
+    // A .invalid name has no upstream: 502 says the hook admitted the request, 403 that it refused it.
+    assert.match(await run('call-carried-get', 'GET'), /status 502/);
+    assert.match(await run('call-carried-post', 'POST'), /status 403/);
+  } finally { await f.cleanup(); }
+});
+
 integration('a refusal to send keeps the reads to that host and still refuses the other methods', async () => {
   const f = await fixture({ network: { allow: ['readable.invalid'] } });
   try {
@@ -824,7 +849,7 @@ integration('/hiraishi shows the session, off stops everything, and on restores 
     await f.commands.get('hiraishi').handler('http-get', f.ctx);
     await f.commands.get('hiraishi').handler('off', f.ctx);
     await f.commands.get('hiraishi').handler('', f.ctx);
-    assert.match(f.notices.at(-1)!, /^hiraishi: 通信 off \/ 監査役の許可 1\/20\noff: 何も通さない（一覧も期限内の付与も止まる）\n戻す: \/hiraishi on（http-get に戻る）\n付与:\n- get https:\/\/screen\.invalid\/（残り \d+分）$/);
+    assert.match(f.notices.at(-1)!, /^hiraishi: 通信 off \/ 監査役の許可 1\/20\noff: 何も通さない（一覧も期限内の付与も止まる。ホストコマンドで起動済みの作業者には届かない）\n戻す: \/hiraishi on（http-get に戻る）\n付与:\n- get https:\/\/screen\.invalid\/（残り \d+分）$/);
     refusedBecause(await nestedFetch(f.nested, 'call-off', 'screen.invalid'), 'off stops a grant that is still in force');
     // Choosing off again does not overwrite what the first off remembered, and the older name turns it back on.
     await f.commands.get('hiraishi').handler('off', f.ctx);
@@ -849,7 +874,7 @@ integration('on says the session ceiling leaves nothing to restore, instead of a
   const f = await extensionFixture({ maxNetworkMode: 'off' });
   try {
     await f.commands.get('hiraishi').handler('', f.ctx);
-    assert.equal(f.notices.at(-1), 'hiraishi: 通信 off / 監査役の許可 0/20\noff: 何も通さない（一覧も期限内の付与も止まる）\n戻す先なし（上限 off）\n付与なし');
+    assert.equal(f.notices.at(-1), 'hiraishi: 通信 off / 監査役の許可 0/20\noff: 何も通さない（一覧も期限内の付与も止まる。ホストコマンドで起動済みの作業者には届かない）\n戻す先なし（上限 off）\n付与なし');
     await f.commands.get('hiraishi').handler('on', f.ctx);
     assert(f.notices.some(text => /^Hiraishi: this session's ceiling is off, so there is no mode to restore$/m.test(text)), f.notices.join('\n'));
     const modes = f.entries.map(entry => entry.data).filter(data => data.kind === 'grant' && data.grant === 'network-mode');
@@ -1115,7 +1140,7 @@ integration('host and subagent children reach the same real home grant through t
       ceiling: ceilingOf(f.session.config, f.session.cwd), sessionMode: f.session.mode,
       protectedNames: f.session.config.protectedNames,
       writable: [f.session.cwd, ...f.session.config.readWrite], denyRead: f.session.config.denyRead,
-      deniedHosts: f.session.deniedHosts(), inheritedHosts: f.session.config.deniedHosts,
+      deniedHosts: f.session.deniedHosts(), inheritedHosts: f.session.config.deniedHosts, deniedSendHosts: f.session.deniedSendHosts(),
     }),
     // A host command starts the child pi outside the sandbox; the child reads its configuration and the grants it was
     // given, then starts its own sandbox. Starting it here keeps the bridge's grant reconstruction under test.

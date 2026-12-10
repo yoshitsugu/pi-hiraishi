@@ -146,7 +146,7 @@ test('child-only denyRead and workspace narrow the child without approval', asyn
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
 
-test('a child that asks for no network keeps starting with the network off', async () => {
+test('a child that names no network mode works with the mode the parent has now, without asking', async () => {
   const root = mkdtempSync('/tmp/hiraishi-subagent-off-');
   mkdirSync(`${root}/project/sub`, { recursive: true });
   try {
@@ -155,15 +155,15 @@ test('a child that asks for no network keeps starting with the network off', asy
       (h.ctx as any).cwd = `${root}/project`;
       let received: any;
       h.ctx.hasUI = true;
-      h.ctx.ui = { select: async () => { throw new Error('A child that asks for no network must not ask the user'); } } as any;
+      h.ctx.ui = { select: async () => { throw new Error('A child that names no network mode must not ask the user'); } } as any;
       const result = await executeSubagent({ task: 'Review.', permissions: {
-        workspace: `${root}/project/sub`, reason: 'No network is needed for this review.' } },
+        workspace: `${root}/project/sub`, reason: 'Review the subdirectory only.' } },
         h.ctx, () => true, undefined, async (ctx, permissions) => {
           received = permissions;
           return { executeTool: ctx.executeTool, close: async () => {} };
         }, () => ({ networkMode: parentMode, readOnly: [], readWrite: [] }));
       assert.equal(result.details.status, 'complete', parentMode);
-      assert.equal(received.networkMode, 'off', parentMode);
+      assert.equal(received.networkMode, parentMode, parentMode);
     }
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
@@ -179,6 +179,8 @@ test('declining a widening request keeps the narrowing permissions', async () =>
     h.ctx.ui = { select: async (title: string) => {
       assert.match(title, /Workspace: /);
       assert.match(title, /Deny read: /);
+      // Declining a wider request falls back to the parent's mode, and the dialog says so before the choice.
+      assert.match(title, /^Default permissions: network http-get, workspace only$/m);
       return 'Run with default permissions';
     } } as any;
     const result = await executeSubagent({ task: 'Review.', permissions: {
@@ -188,7 +190,7 @@ test('declining a widening request keeps the narrowing permissions', async () =>
         return { executeTool: ctx.executeTool, close: async () => {} };
       }, () => ({ networkMode: 'http-get' as const, readOnly: [], readWrite: [] }));
     assert.equal(result.details.status, 'complete');
-    assert.deepEqual(received, { networkMode: 'off', readOnly: [], readWrite: [], denyRead: [`${root}/project/.env`], workspace: `${root}/project/sub` });
+    assert.deepEqual(received, { networkMode: 'http-get', readOnly: [], readWrite: [], denyRead: [`${root}/project/.env`], workspace: `${root}/project/sub` });
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
 
@@ -268,7 +270,7 @@ test('any registered model can be selected without requiring a parent model or f
     await assert.rejects(runSubagent({ task: 'Review.', model }, h.ctx, () => true));
 });
 
-test('child starts with minimal permissions and only receives explicit parent grants', async () => {
+test('child starts with the parent\'s mode and workspace access, and only receives explicit parent grants', async () => {
   for (const permissions of [undefined, { networkMode: 'http-get', readOnly: ['/reference'], readWrite: ['/cache'], reason: 'Authorized documentation and cache access.' }]) {
     const h = harness([response([text('Done.')])]);
     let received: unknown;
@@ -278,7 +280,7 @@ test('child starts with minimal permissions and only receives explicit parent gr
       return { executeTool: ctx.executeTool, close: async () => { closed++; } };
     }, wide);
     assert.equal(result.details.status, 'complete');
-    assert.deepEqual(received, permissions ? { networkMode: 'http-get', readOnly: ['/reference'], readWrite: ['/cache'] } : { networkMode: 'off', readOnly: [], readWrite: [] });
+    assert.deepEqual(received, permissions ? { networkMode: 'http-get', readOnly: ['/reference'], readWrite: ['/cache'] } : { networkMode: 'http-all', readOnly: [], readWrite: [] });
     assert.equal(closed, 1);
   }
   const h = harness([]);
@@ -319,6 +321,7 @@ test('uncertain permissions require the user choice before opening a sandbox or 
     h.ctx.ui = { select: async (title: string) => {
       assert.match(title, /Need fresh docs/);
       assert.match(title, /http-get/);
+      assert.match(title, /^Default permissions: network http-get, workspace only$/m);
       assert.equal(h.requests.length, 0);
       assert.equal(received, undefined);
       return choice;
@@ -329,7 +332,8 @@ test('uncertain permissions require the user choice before opening a sandbox or 
     }, wide);
     if (choice === 'Allow requested permissions' || choice === 'Run with default permissions') {
       assert.equal(result.details.status, 'complete');
-      assert.deepEqual(received, { networkMode: choice === 'Allow requested permissions' ? 'http-get' : 'off', readOnly: [], readWrite: [] });
+      // Declining keeps the lower mode the request asked for instead of the parent's wider one.
+      assert.deepEqual(received, { networkMode: 'http-get', readOnly: [], readWrite: [] });
     } else {
       assert.equal(result.details.status, 'cancelled');
       assert.equal(received, undefined);
@@ -383,7 +387,7 @@ test('permission dialog shows normalized grants before a bounded single-line rea
   h.ctx.ui = { select: async (title: string) => {
     assert.match(title, /^Subagent permissions\nNetwork: http-all\nRead: /);
     assert(title.includes(`${homedir()}/reference`));
-    assert.equal(title.split('\n').length, 5);
+    assert.equal(title.split('\n').length, 6);
     assert(!title.includes('\x1b'));
     assert(!title.includes('\u009b'));
     assert(title.includes('\\u{9b}'));
@@ -426,7 +430,7 @@ test('configured path ceilings pass parent approval without a user dialog', asyn
   const h = harness([response([text('Done.')])]);
   const result = await executeSubagent({ task: 'Review.', permissions: { readOnly: ['/tmp/hiraishi-ceiling-reference'], readWrite: ['/tmp/hiraishi-ceiling-cache'], reason: 'Configured ceilings' } }, h.ctx, () => true, undefined, sandbox, () => limit);
   assert.equal(result.details.status, 'complete');
-  assert.deepEqual(received, { networkMode: 'off', readOnly: ['/tmp/hiraishi-ceiling-reference'], readWrite: ['/tmp/hiraishi-ceiling-cache'] });
+  assert.deepEqual(received, { networkMode: 'http-all', readOnly: ['/tmp/hiraishi-ceiling-reference'], readWrite: ['/tmp/hiraishi-ceiling-cache'] });
 });
 
 test('a child above the parent\'s current network mode is the user\'s decision, and never starts without one', async () => {

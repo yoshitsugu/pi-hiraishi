@@ -105,6 +105,7 @@ The default mode is `allowlist`: only the hosts in `network.allow` are reachable
 - A grant lives in memory only. After it expires, new connections and new requests are refused, while a transfer already under way is not cut. `off`, `network.deny` and the shapes no grant opens stay refused.
 - A destination you refused in the dialog stays refused for the session, without asking the auditor or you again. It is refused in the runner too, in every mode, like `network.deny`. A refusal to send is narrower: it is handed to the runner as well and refused in every mode, but only for the methods other than GET and HEAD.
 - A host command child receives every destination you refused when it starts, in `{grants}`; nothing is dropped. A send to one of them is bounced once as well, so a send is not a way around your refusal. A session that has refused more than 400 destinations does not start a child (400 host names of the longest legal length are what one argument can carry), and says so instead of sending a shorter list. Its first request for one is bounced, and a re-ask with a reason goes to that child's own user, not to the auditor. The child's runner refuses such a destination in every mode until that child's user grants it, and the grant opens it in that child only. A destination you refuse after the child has started is not sent to it.
+- A destination you refused to send to (送信だけ拒否) reaches both kinds of child too, a host command child in `{grants}` and a subagent from this session. The child's runner refuses every method but GET and HEAD to it, and no grant there reopens sending. The two lists together count toward the 400.
 - In a session a caller started (a host command child), the auditor still decides and nothing is asked of you, with one exception: a destination you refused before that child started, asked again with a reason, is put to the child's own user. Without an interactive UI it is refused.
 - In `allowlist`, a host that relays to another host (a proxy that fetches by path or URL, a CDN that serves any repository) is admitted only when you write it into `network.allow`.
 - Connections to the model provider work in every mode, including `off`.
@@ -138,7 +139,7 @@ Custom tools that are not adapted are refused.
 
 Each call runs a child in its own sandbox.
 
-- By default: network off, working directory only. The parent's mode and configured extra grants are not inherited; configured `denyRead` rules are.
+- By default: the network mode the parent has now, working directory only. Configured extra grants are not inherited; configured `denyRead` rules are.
 - `review` mode (default): reads and fixed Git diff/status commands only.
 - `work` mode: also writes, edits and bash.
 - A child cannot delegate recursively or change its own permissions.
@@ -231,7 +232,7 @@ An operation that starts the host `pi` without `{hiraishi}` runs outside Hiraish
 
 The bridge rebuilds the child's permissions every time:
 - The requested paths are passed, together with every configured `readOnly` and `readWrite` grant that stays inside the session ceiling. `{grants}` does not have to request those.
-- The network mode and its ceiling are capped at the session ceiling.
+- A `{grants}` that names no `networkMode` gives the child the mode the session has now (lowered to a requested `maxNetworkMode`). The destination lists (`network.allow`, `network.deny`) are the ones in the configuration the child reads. The network mode and its ceiling are capped at the session ceiling.
 - The session `denyRead` is added.
 - The expected working directory is pinned (the child verifies it).
 - `maxReadOnly` and `maxReadWrite` are not passed.

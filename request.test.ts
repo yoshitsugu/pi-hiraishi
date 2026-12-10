@@ -1128,7 +1128,7 @@ test('the screen shows the mode, the quota and every grant in force, counting ex
     h.session.mode = 'off';
     const off = h.installed.screen(h.session, 'http-get');
     assert.match(off, /^hiraishi: 通信 off \/ 監査役の許可 1\/20$/m);
-    assert.match(off, /^off: 何も通さない（一覧も期限内の付与も止まる）$/m);
+    assert.match(off, /^off: 何も通さない（一覧も期限内の付与も止まる。ホストコマンドで起動済みの作業者には届かない）$/m);
     assert.match(off, /^戻す: \/hiraishi on（http-get に戻る）$/m);
     assert.match(off, /^- send https:\/\/first\.invalid\//m);
     // A ceiling of off leaves nothing to restore, and the screen says that instead of naming a mode on refuses.

@@ -195,6 +195,7 @@ export default function hiraishi(pi: ExtensionAPI) {
         writable: [parent.cwd, ...parent.config.readWrite], denyRead: parent.config.denyRead,
         deniedHosts: parent.deniedHosts(),
         inheritedHosts: parent.config.deniedHosts,
+        deniedSendHosts: parent.deniedSendHosts(),
       };
     },
     records,

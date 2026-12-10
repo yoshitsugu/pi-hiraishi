@@ -3,7 +3,7 @@ import { statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { isAbsolute } from 'node:path';
 import type { ExtensionAPI, ExtensionToolContext, ToolInfo } from '@earendil-works/pi-coding-agent';
-import { canonicalPath, ceilingViolations, exceedsNetworkCeiling, inheritedRefusals, INHERITED_LIST_LIMIT, networkRank, parseGrants, within, type Ceiling, type Config, type Grants, type HostCommand, type HostOperation, type NetworkMode } from './policy.ts';
+import { canonicalPath, ceilingViolations, exceedsNetworkCeiling, inheritedRefusals, INHERITED_LIST_LIMIT, narrowerMode, networkRank, parseGrants, within, type Ceiling, type Config, type Grants, type HostCommand, type HostOperation, type NetworkMode } from './policy.ts';
 import type { Records } from './records.ts';
 
 export const HOST_TOOL = 'hiraishi_host';
@@ -20,6 +20,8 @@ export interface HostScope {
   deniedHosts: string[];
   /** Destinations the user refused in the session that started this one; they travel on to a grandchild. */
   inheritedHosts: string[];
+  /** Destinations the user refused to send to, in this session or a parent; a child refuses sending to them too. */
+  deniedSendHosts: string[];
 }
 export interface HostExec { (bin: string, args: string[], options: { timeout: number; cwd: string; env?: string[]; signal?: AbortSignal }): Promise<{ output: string; failed: boolean; aborted?: boolean }> }
 export interface HostOptions {
@@ -44,7 +46,7 @@ const parameters = {
     name: { type: 'string', description: 'Child name for operations that take {name}: 1-32 of a-z, 0-9, - or _.' },
     cwd: { type: 'string', description: 'Existing directory for {cwd}. It becomes the child workspace and its default read/write root, so point it at a subdirectory to narrow the child. It must stay inside this session workspace, its write grants, or the configured write ceiling; otherwise the user is asked to approve it.' },
     task: { type: 'string', maxLength: textLimit, description: 'Text for {task}. It cannot begin with - or @, which the started program could read as an option or file argument.' },
-    grants: { type: 'string', description: 'Optional JSON permissions for {grants}, same shape as --hiraishi-grants except hostCommands. denyRead hides extra child paths, including paths inside the child workspace, and is unioned with the session denyRead. Commands marked delegable in the configuration are passed to the child automatically; hostCommands in this JSON is refused. Grants are checked and then tightened against the session ceiling before the child starts.' },
+    grants: { type: 'string', description: 'Optional JSON permissions for {grants}, same shape as --hiraishi-grants except hostCommands. denyRead hides extra child paths, including paths inside the child workspace, and is unioned with the session denyRead. Commands marked delegable in the configuration are passed to the child automatically; hostCommands in this JSON is refused. Grants are checked and then tightened against the session ceiling before the child starts. Without networkMode the child starts with the mode this session has now, lowered to a maxNetworkMode you give; give networkMode "off" to start it without network.' },
     lines: { type: 'integer', minimum: 0, maximum: 2000, description: 'Value for {lines}.' },
     timeoutSeconds: { type: 'integer', minimum: 1, maximum: 300, description: 'Wall-clock limit for the call; also substitutes {timeout}.' },
   },
@@ -311,8 +313,9 @@ export function installHostBridge(pi: ExtensionAPI, options: HostOptions) {
     // Both lists travel: what this session refused and what it inherited from its own parent, so the rule reaches a
     // grandchild as well.
     const refused = inheritedRefusals(scope.inheritedHosts, scope.deniedHosts);
-    if (refused.length > INHERITED_LIST_LIMIT)
-      throw new Refused(`This session refused ${refused.length} destinations, more than the ${INHERITED_LIST_LIMIT} a child can carry; start a new session to delegate.`);
+    const refusedSend = scope.deniedSendHosts;
+    if (refused.length + refusedSend.length > INHERITED_LIST_LIMIT)
+      throw new Refused(`This session refused ${refused.length + refusedSend.length} destinations, more than the ${INHERITED_LIST_LIMIT} a child can carry; start a new session to delegate.`);
     if (requested?.hostCommands !== undefined)
       throw new Error('Invalid {grants}: hostCommands cannot be selected by the caller; only commands marked delegable in the configuration are passed to a child.');
     const baseline = options.baseline();
@@ -327,8 +330,9 @@ export function installHostBridge(pi: ExtensionAPI, options: HostOptions) {
         ...baseline[name].filter(path => scope.ceiling[name].some(root => within(path, canonicalPath(root)))),
       ]);
     };
-    const requestedMode = requested?.networkMode;
-    const networkMode = requestedMode && networkRank(requestedMode) <= networkRank(networkCeiling) ? requestedMode : 'off';
+    // A child the caller says nothing about works as this session does now, so delegating a task does not take the
+    // network away from it. Raising only the ceiling leaves the child at that mode until it is raised there.
+    const networkMode = narrowerMode(requested?.networkMode ?? scope.sessionMode, networkCeiling);
     return JSON.stringify({
       networkMode,
       maxNetworkMode: networkCeiling,
@@ -339,6 +343,7 @@ export function installHostBridge(pi: ExtensionAPI, options: HostOptions) {
       ...(delegable.length ? { hostCommands: delegable } : {}),
       parent: { protectedNames: [...new Set(scope.protectedNames)] },
       ...(refused.length ? { deniedHosts: refused } : {}),
+      ...(refusedSend.length ? { deniedSendHosts: refusedSend } : {}),
     });
   };
 

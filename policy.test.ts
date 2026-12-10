@@ -26,7 +26,7 @@ test('sandbox paths refuse a missing input with a typed error instead of resolvi
 
 test('configuration rejects unknown settings and malformed grants', () => {
   for (const value of [null, [], { endpoint: 'https://classifier' }, { networkMode: 'all' }, { readOnly: ['relative'] }, { readWrite: ['/'] , unknown: true }, { denyRead: ['/tmp/*'] }, { socatPath: 'socat' }]) assert.throws(() => validateConfig(value));
-  assert.deepEqual(validateConfig({}), { networkMode: 'allowlist', maxNetworkMode: 'http-all', networkAllow: [], networkDeny: [], deniedHosts: [], readOnly: [], readWrite: [], maxReadOnly: [], maxReadWrite: [], denyRead: [], protectedNames: ['.git', '.pi'] });
+  assert.deepEqual(validateConfig({}), { networkMode: 'allowlist', maxNetworkMode: 'http-all', networkAllow: [], networkDeny: [], deniedHosts: [], deniedSendHosts: [], readOnly: [], readWrite: [], maxReadOnly: [], maxReadWrite: [], denyRead: [], protectedNames: ['.git', '.pi'] });
   assert.deepEqual(parseJsonc('{/*comment*/ "url":"http://example.com", // comment\n"value":1}'), { url: 'http://example.com', value: 1 });
 });
 test('open HTTP sessions refuse literal IPs and localhost before the SRT DNS exemption', () => {
@@ -847,6 +847,13 @@ test('a caller carries the parent refusals and the configuration cannot set them
   const many = Array.from({ length: INHERITED_LIST_LIMIT + 1 }, (_, index) => `${index}.refused.invalid`);
   assert.equal(parseGrants(JSON.stringify({ deniedHosts: many.slice(0, INHERITED_LIST_LIMIT) })).deniedHosts?.length, INHERITED_LIST_LIMIT);
   assert.throws(() => parseGrants(JSON.stringify({ deniedHosts: many })), /deniedHosts/);
+  // A refusal to send travels the same way, and only through the grants JSON.
+  assert.throws(() => validateConfig({ deniedSendHosts: ['refused.invalid'] }), /unknown setting/);
+  const sendCarried = mergeGrants(base, parseGrants(JSON.stringify({ deniedSendHosts: ['Send.invalid.', 'send.invalid'] })));
+  assert.deepEqual(sendCarried.deniedSendHosts, ['send.invalid']);
+  assert.deepEqual(restrictGrants(sendCarried, parseGrants(JSON.stringify({ deniedSendHosts: ['other.invalid'] }))).deniedSendHosts, ['send.invalid', 'other.invalid']);
+  assert.throws(() => parseGrants(JSON.stringify({ deniedSendHosts: ['127.0.0.1'] })), /deniedSendHosts/);
+  assert.throws(() => parseGrants(JSON.stringify({ deniedSendHosts: many })), /deniedSendHosts/);
   // A configuration list keeps its own, smaller limit.
   assert.throws(() => validateConfig({ network: { allow: many.slice(0, 65) } }), /up to 64/);
 });

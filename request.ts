@@ -312,7 +312,7 @@ const screenFor = (session: SandboxSession, state: RequestState, restore: Networ
   const quota = session.config.auditor === false ? '監査役なし' : `監査役の許可 ${state.quota.hosts.size}/${state.quota.limit}`;
   const lines = [`hiraishi: 通信 ${session.mode} / ${quota}`];
   if (session.mode === 'off') {
-    lines.push('off: 何も通さない（一覧も期限内の付与も止まる）',
+    lines.push('off: 何も通さない（一覧も期限内の付与も止まる。ホストコマンドで起動済みの作業者には届かない）',
       restore ? `戻す: /hiraishi on（${restore} に戻る）` : `戻す先なし（上限 ${session.ceilingMode}）`);
   }
   const grants = session.activeGrants(now).sort((a, b) => a.host.localeCompare(b.host) || a.effect.localeCompare(b.effect));
