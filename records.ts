@@ -208,6 +208,22 @@ export class Records {
     });
   }
 
+  /**
+   * One request to run a host operation from the dictionary: who decided it and, when it ran, how it ended. The quote is
+   * the user's own instruction the auditor relied on, cut short; the arguments' values are never written.
+   */
+  run(name: string, decision: { stage: string; decider: string; result: string; reason?: string; sha256?: string; instruction?: string; outcome?: string; exitCode?: number | null; signal?: string }) {
+    this.write('run', {
+      target: recordText(name, 64), stage: decision.stage, decider: decision.decider, result: decision.result,
+      ...(decision.reason ? { reason: recordText(decision.reason, 64) } : {}),
+      ...(decision.sha256 ? { sha256: recordText(decision.sha256, 64) } : {}),
+      ...(decision.instruction ? { instruction: recordText(decision.instruction) } : {}),
+      ...(decision.outcome ? { outcome: recordText(decision.outcome, 32) } : {}),
+      ...(typeof decision.exitCode === 'number' ? { exitCode: decision.exitCode } : {}),
+      ...(decision.signal ? { signal: recordText(decision.signal, 16) } : {}),
+    });
+  }
+
   /** `dialogKind` tells the two kinds apart: one the user reads a destination or an argument for, one a script. */
   dialog(dialog: string, decision: string, waitMs: number, dialogKind: 'view' | 'read' = 'view') {
     this.write('dialog', { dialog, decision: recordText(decision, 80), waitMs: Math.max(0, Math.round(waitMs)), dialogKind });

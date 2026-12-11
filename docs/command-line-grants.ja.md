@@ -23,6 +23,7 @@ JSONで指定できる項目：
 - どの項目も、権限を絞る方向か、設定の上限の内側でしか働きません。`socatPath`、`maxReadOnly`、`maxReadWrite`は指定できません。
 - `networkMode`と`maxNetworkMode`は、`{"networkMode":"off","maxNetworkMode":"http-get"}`なら、offで始めて`http-get`まで上げられます。`networkMode`が`maxNetworkMode`を超える指定は拒否します。設定の`maxNetworkMode`を超える値は、ユーザーの承認が必要で、承認された値が上限になります。
 - 空の`hostCommands: []`は、`noHostCommands: true`と同じで、すべて外します。
+- 空でない`--hiraishi-grants`で起動したセッションは、[ホストの操作の実行](host-operations.ja.md#操作の実行)について利用者に聞きません。人の判断が要る実行は拒否します。別のHiraishiのセッションが起動したときは、そのセッションの作業ディレクトリでだけ操作を実行します。
 
 ## 上限を超える要求
 

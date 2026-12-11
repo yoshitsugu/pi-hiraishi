@@ -1,4 +1,4 @@
-import { execFile } from 'node:child_process';
+import { execFile, spawn as spawnProcess } from 'node:child_process';
 import { statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { isAbsolute } from 'node:path';
@@ -18,6 +18,8 @@ export interface HostScope {
   /** The names this session protects; a child keeps them whatever configuration it reads. */
   protectedNames: string[];
   writable: string[];
+  /** Directories the sandboxes of this session's own parents can write; they travel on to a grandchild. */
+  inheritedWriteRoots?: string[];
   denyRead: string[];
   /** Destinations the user refused in this session; a child bounces a first request for them. */
   deniedHosts: string[];
@@ -31,6 +33,9 @@ export interface HostScope {
   instructions: InstructionSet;
 }
 export interface HostExec { (bin: string, args: string[], options: { timeout: number; cwd: string; env?: string[]; signal?: AbortSignal }): Promise<{ output: string; failed: boolean; aborted?: boolean }> }
+/** How one run of a host operation ended. `output` is the tail of stdout and stderr together, as they arrived. */
+export interface ScriptRun { output: string; truncated: boolean; exitCode: number | null; signal?: string; timedOut: boolean; aborted: boolean; error?: string }
+export interface ScriptExec { (script: string, options: { name: string; cwd: string; env: Record<string, string>; timeout: number; signal: AbortSignal }): Promise<ScriptRun> }
 export interface HostOptions {
   hiraishiPath: string;
   scope: (ctx: ExtensionToolContext) => HostScope;
@@ -304,6 +309,62 @@ const defaultExec: HostExec = (bin, args, options) => new Promise(resolve => {
     }));
 });
 
+/** What a run of a host operation returns to the agent: the end of its output, where an error or a summary usually is. */
+export const RUN_OUTPUT_BYTES = 16 * 1024;
+const KILL_GRACE_MS = 2_000;
+
+/**
+ * Run a host operation's reviewed script with /bin/bash and nothing else: the environment is exactly `env`, the arguments
+ * are already in it as values, and no startup file is read. The script leads a process group of its own, so a timeout,
+ * a cancellation or the script's own end stops whatever it started in that group as well.
+ */
+export const runBash: ScriptExec = (script, options) => new Promise(resolve => {
+  let tail = Buffer.alloc(0), total = 0, exitCode: number | null = null, timedOut = false, aborted = false, exited = false, settled = false;
+  let error: string | undefined, hard: NodeJS.Timeout | undefined, ended: string | undefined;
+  const child = spawnProcess('/bin/bash', ['--noprofile', '--norc', '-c', script, options.name],
+    { cwd: options.cwd, env: options.env, detached: true, stdio: ['ignore', 'pipe', 'pipe'] });
+  const group = (signal: NodeJS.Signals) => { try { if (child.pid) process.kill(-child.pid, signal); } catch { /* already gone */ } };
+  const stop = () => { group('SIGTERM'); hard ??= setTimeout(() => { hard = undefined; group('SIGKILL'); }, KILL_GRACE_MS); };
+  const timer = setTimeout(() => { timedOut = true; stop(); }, options.timeout * 1000);
+  // After bash has exited, the run's result is settled: a cancellation then only ends the wait for the leftovers.
+  const abort = () => {
+    if (!exited) { aborted = true; stop(); return; }
+    child.stdout?.destroy(); child.stderr?.destroy(); finish();
+  };
+  if (options.signal.aborted) abort(); else options.signal.addEventListener('abort', abort, { once: true });
+  const keep = (chunk: Buffer) => {
+    total += chunk.length;
+    tail = Buffer.concat([tail, chunk]);
+    if (tail.length > RUN_OUTPUT_BYTES) tail = tail.subarray(tail.length - RUN_OUTPUT_BYTES);
+  };
+  child.stdout?.on('data', keep);
+  child.stderr?.on('data', keep);
+  child.on('exit', (code, killedBy) => {
+    exited = true;
+    exitCode = code;
+    ended = killedBy ?? undefined;
+    clearTimeout(timer);
+    stop();
+    // A process that left the group can keep the output pipes open, and 'close' would then never come: the run ends
+    // without the rest of its output instead of outliving its time limit.
+    setTimeout(() => { child.stdout?.destroy(); child.stderr?.destroy(); finish(); }, KILL_GRACE_MS + 500).unref();
+  });
+  const finish = () => {
+    if (settled) return;
+    settled = true;
+    clearTimeout(timer);
+    // The script has ended, so what it left in the group gets no further grace: it is killed now, not left running.
+    if (hard) { clearTimeout(hard); hard = undefined; group('SIGKILL'); }
+    options.signal.removeEventListener('abort', abort);
+    const truncated = total > RUN_OUTPUT_BYTES;
+    // A cut can fall inside a character; what is left of it is not output.
+    const output = truncated ? tail.toString('utf8').replace(/^\uFFFD+/, '') : tail.toString('utf8');
+    resolve({ output, truncated, exitCode, timedOut, aborted, ...(ended ? { signal: ended } : {}), ...(error ? { error } : {}) });
+  };
+  child.on('error', failure => { error = failure.message; finish(); });
+  child.on('close', finish);
+});
+
 // The dialog shows what the child may do; the user's own instructions would only push those lines off the screen.
 const shownGrants = (preview: string): ApprovalGrants => {
   const { instructions, ...granted } = JSON.parse(preview) as ApprovalGrants & { instructions?: InstructionSet };
@@ -315,6 +376,8 @@ export function installHostBridge(pi: ExtensionAPI, options: HostOptions) {
   const records = options.records;
   const started = new Map<string, Set<string>>();
   const running = new Set<AbortController>();
+  // Runs are also kept apart, because `/hiraishi off` stops them and leaves the host commands alone.
+  const runs = new Set<AbortController>();
   const owns = (info: ToolInfo | undefined) => !!info && info.name === HOST_TOOL &&
     info.parameters === parameters && info.sourceInfo.path === options.hiraishiPath && info.sourceInfo.source !== 'builtin';
 
@@ -359,7 +422,7 @@ export function installHostBridge(pi: ExtensionAPI, options: HostOptions) {
       cwd: workspace ?? canonicalPath(request.cwd ?? scope.writable[0]!),
       noHostCommands: true,
       ...(delegable.length ? { hostCommands: delegable } : {}),
-      parent: { protectedNames: [...new Set(scope.protectedNames)] },
+      parent: { protectedNames: [...new Set(scope.protectedNames)], writeRoots: unique([...scope.writable, ...scope.ceiling.readWrite, ...(scope.inheritedWriteRoots ?? [])]), cwd: canonicalPath(scope.writable[0]!) },
       ...(refused.length ? { deniedHosts: refused } : {}),
       ...(refusedSend.length ? { deniedSendHosts: refusedSend } : {}),
       ...(refusedDefinitions.length ? { refusedDefinitions } : {}),
@@ -488,16 +551,27 @@ export function installHostBridge(pi: ExtensionAPI, options: HostOptions) {
     return { argv };
   };
 
-  const spawn = async (bin: string, argv: string[], timeout: number, cwd: string, env: string[] | undefined, signal?: AbortSignal) => {
-    if (signal?.aborted) return { output: '', failed: false, aborted: true };
+  // Everything this bridge starts is stopped with the session: `reset` aborts what is still running.
+  const stoppedWithSession = async <T>(signal: AbortSignal | undefined, work: (stopping: AbortSignal) => Promise<T>, also?: Set<AbortController>) => {
     const controller = new AbortController();
     running.add(controller);
+    also?.add(controller);
     const abort = () => controller.abort();
-    signal?.addEventListener('abort', abort, { once: true });
-    // The child's argv is exactly what the template asked for: nothing is appended after it.
-    try { return await exec(bin, argv, { timeout, cwd, env, signal: controller.signal }); }
-    finally { running.delete(controller); signal?.removeEventListener('abort', abort); }
+    if (signal?.aborted) abort(); else signal?.addEventListener('abort', abort, { once: true });
+    try { return await work(controller.signal); }
+    finally { running.delete(controller); also?.delete(controller); signal?.removeEventListener('abort', abort); }
   };
+  const spawn = async (bin: string, argv: string[], timeout: number, cwd: string, env: string[] | undefined, signal?: AbortSignal) => {
+    if (signal?.aborted) return { output: '', failed: false, aborted: true };
+    // The child's argv is exactly what the template asked for: nothing is appended after it.
+    return stoppedWithSession(signal, stopping => exec(bin, argv, { timeout, cwd, env, signal: stopping }));
+  };
+  /** Run a host operation from the dictionary. What may run, and with which values, is decided before this is called. */
+  const runOperation = async (script: string, run: { name: string; cwd: string; env: Record<string, string>; timeout: number }, signal?: AbortSignal): Promise<ScriptRun> =>
+    signal?.aborted ? { output: '', truncated: false, exitCode: null, timedOut: false, aborted: true }
+      : stoppedWithSession(signal, stopping => runBash(script, { ...run, signal: stopping }), runs);
+  /** Stop the host operations still running; the host commands keep running. */
+  const stopRuns = () => { for (const controller of runs) controller.abort(); };
 
   pi.registerTool({
     name: HOST_TOOL, label: 'Host command', parameters, executionMode: 'sequential',
@@ -555,5 +629,5 @@ export function installHostBridge(pi: ExtensionAPI, options: HostOptions) {
     for (const controller of running) controller.abort();
     running.clear();
   };
-  return { owns, reset };
+  return { owns, reset, runOperation, stopRuns };
 }

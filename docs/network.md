@@ -7,13 +7,13 @@
 The default mode is `allowlist`: only the hosts in `network.allow` are reachable, over HTTPS (port 443) and only with GET and HEAD. The human command is `/hiraishi`:
 
 - `/hiraishi` shows this session only: the mode, how many destinations the auditor has admitted and the limit (`監査役の許可 3/20`), and every grant in force with its effect, destination, remaining time and how often it was extended.
-- `/hiraishi off` stops everything: the allow list and the grants in force are refused, and the tools and subagent sandboxes that are running are stopped — even when the mode is already `off`. A host command that is already running, and a worker it started, are not stopped: off reaches this session's runner and the subagent sandboxes it started. The screen then says that nothing passes and which mode `/hiraishi on` returns to.
+- `/hiraishi off` stops everything: the allow list and the grants in force are refused, and the tools and subagent sandboxes that are running are stopped — even when the mode is already `off`. A [host operation](host-operations.md#running-an-operation) that is running is stopped too, and none starts until `/hiraishi on` or another mode is chosen. A host command that is already running, and a worker it started, are not stopped: off reaches this session's runner, the subagent sandboxes and the host operations it started. The screen then says that nothing passes and which mode `/hiraishi on` returns to.
 - `/hiraishi on` restores the mode that was in force just before the off; with nothing remembered (the session started with `off`) it returns to `allowlist`, and with a session ceiling (`maxNetworkMode`) of `off` there is nothing to restore and it says so. It restores the mode only: a subagent stopped by `off` stays stopped, so start it again.
 - `/hiraishi <mode>` still switches directly, and `/hiraishi-network` is the older name of the same command: the same screen, the same arguments, the same `off` and `on`.
 
 | Mode | Allowed traffic |
 | --- | --- |
-| `off` | No external access. The allow list is stopped too. |
+| `off` | No external access from the sandbox. The allow list is stopped too. A [host operation](host-operations.md) runs on the host and still reaches the network, unless you stopped it with `/hiraishi off`. |
 | `allowlist` (default) | GET and HEAD over HTTPS (port 443) to the hosts in `network.allow`. |
 | `http-get` | HTTP/HTTPS GET and HEAD to public DNS hostnames, on any port. |
 | `http-all` | All HTTP methods to public DNS hostnames, on any port. |
@@ -75,7 +75,7 @@ These rules cover children started through [host commands](host-commands.md); th
 ## Always blocked, and caveats
 
 - A GET or HEAD that carries a body is refused in every mode.
-- Connections to the model provider work in every mode, including `off`.
+- Connections to the model provider work in every mode, including `off`. So do the [host operations](host-operations.md#running-an-operation) a session runs, which run on the host, until you type `/hiraishi off`.
 - Blocked: literal IPs, localhost, private addresses, host Unix sockets, SSH, arbitrary TCP/UDP, SOCKS and WebSocket upgrades.
 - HTTPS is inspected through SRT's TLS proxy. Clients that pin certificates or use mTLS may fail.
 - **GET alone can still disclose data or trigger remote changes.** `http-all` also allows uploads and remote updates. Readable content may be sent to the model provider.

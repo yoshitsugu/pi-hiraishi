@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, mkdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
-import { installHostBridge, HOST_TOOL, renderApproval, renderApprovalDetail, approvalChoices, displayWidth, type ApprovalInput, type HostExec } from './host-bridge.ts';
+import { existsSync, mkdtempSync, mkdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { installHostBridge, runBash, RUN_OUTPUT_BYTES, HOST_TOOL, renderApproval, renderApprovalDetail, approvalChoices, displayWidth, type ApprovalInput, type HostExec } from './host-bridge.ts';
 import { canonicalPath, INHERITED_DEFINITION_LIMIT, INHERITED_LIST_LIMIT, mergeGrants, parseGrants, validateConfig, type Config, type HostCommand, type NetworkMode } from './policy.ts';
 import { Records } from './records.ts';
 import type { ExtensionAPI, ExtensionToolContext } from '@earendil-works/pi-coding-agent';
@@ -27,6 +27,8 @@ interface Harness {
   calls: { bin: string; args: string[]; timeout: number; env?: string[] }[]; ctx: ExtensionToolContext;
   setFailed(value: boolean): void; setAborted(value: boolean): void; setSessionMode(mode: NetworkMode): void; reset(): void;
   run(input: Record<string, unknown>, signal?: AbortSignal): Promise<{ details: { status: string }; content: { text: string }[] }>;
+  runOperation: ReturnType<typeof installHostBridge>['runOperation'];
+  stopRuns(): void;
 }
 
 function harness(configured: HostCommand[], roots: string[], options: { baseline?: Config; denyRead?: string[]; ceiling?: { networkMode: NetworkMode; readOnly: string[]; readWrite: string[] }; sessionMode?: NetworkMode; protectedNames?: string[]; ctx?: ExtensionToolContext; real?: boolean; records?: Records; deniedHosts?: string[]; inheritedHosts?: string[]; deniedSendHosts?: string[]; refusedDefinitions?: string[]; instructions?: InstructionSet } = {}): Harness {
@@ -71,6 +73,8 @@ function harness(configured: HostCommand[], roots: string[], options: { baseline
     setAborted: (value: boolean) => { abortedAfterStart = value; },
     setSessionMode: (mode: NetworkMode) => { sessionMode = mode; },
     reset: () => installed.reset(),
+    runOperation: installed.runOperation,
+    stopRuns: () => installed.stopRuns(),
     run: (input, signal) => tools.get(HOST_TOOL).execute('id', input, signal, undefined, ctx) as Promise<{ details: { status: string }; content: { text: string }[] }>,
   };
 }
@@ -718,7 +722,8 @@ test('every child is marked as one', async () => {
   try {
     const h = harness(commands, roots);
     await h.run({ command: 'hc', operation: 'run', name: 'fix', cwd: `${root}/workspace`, task: 'work' });
-    assert.deepEqual(grantsOf(h.calls[0]!).parent, { protectedNames: ['.git', '.pi'] });
+    // The write roots of this session travel too: a host operation the child runs must not take its programs from there.
+    assert.deepEqual(grantsOf(h.calls[0]!).parent, { protectedNames: ['.git', '.pi'], writeRoots: [realpathSync(`${root}/workspace`)], cwd: realpathSync(`${root}/workspace`) });
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
 
@@ -738,7 +743,7 @@ test('{hiraishi} and {grants} are one argv element each, whatever the template a
     const args = h.calls[0]!.args;
     assert.equal(args.length, 6);
     assert.deepEqual(args.slice(0, 4), ['-c', 'exec pi -e "$1" --hiraishi-grants "$2" -p "$3"', 'sh', '/opt/hiraishi/hiraishi.ts']);
-    assert.deepEqual(JSON.parse(args[4]!).parent, { protectedNames: ['.git', '.pi'] });
+    assert.deepEqual(JSON.parse(args[4]!).parent.protectedNames, ['.git', '.pi']);
     assert.equal(args[5], 'Fix the test');
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
@@ -904,7 +909,7 @@ test('an operation that passes {grants} works without {hiraishi}', async () => {
     }] }).hostCommands!;
     const h = harness(fixed, roots, { baseline });
     assert.equal((await h.run({ command: 'hc', operation: 'run' })).details.status, 'complete');
-    assert.deepEqual(JSON.parse(h.calls[0]!.args[3]!).parent, { protectedNames: ['.git', '.pi'] });
+    assert.deepEqual(JSON.parse(h.calls[0]!.args[3]!).parent.protectedNames, ['.git', '.pi']);
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
 
@@ -1373,5 +1378,110 @@ test('a request without a body is refused as an input error, not as an exception
     assert.equal(outcome.details.status, 'blocked');
     assert.match(outcome.content[0]!.text, /Invalid host request/);
     assert.equal(h.calls.length, 0);
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+// The runner of host operations, with real bash: what the reviewed script sees, and what it leaves behind.
+const scriptRoot = () => mkdtempSync('/tmp/hiraishi-run-');
+const runIn = (cwd: string, script: string, env: Record<string, string> = {}, timeout = 10, signal = new AbortController().signal) =>
+  runBash(script, { name: 'test-op', cwd, env: { PATH: process.env.PATH!, ...env }, timeout, signal });
+
+test('a run sees its values as data and exactly the environment it is given', async () => {
+  const root = scriptRoot();
+  try {
+    process.env.HIRAISHI_CANARY = 'leaked';
+    const outcome = await runIn(root, 'printf "%s|" "$MESSAGE" "$0" "$(pwd)"; env | cut -d= -f1 | sort | tr "\\n" " "', { MESSAGE: '$(touch pwned) `touch pwned2` *' });
+    delete process.env.HIRAISHI_CANARY;
+    assert.equal(outcome.exitCode, 0, outcome.output);
+    const [message, name, cwd, names] = outcome.output.split('|');
+    assert.equal(message, '$(touch pwned) `touch pwned2` *');
+    assert.equal(name, 'test-op');
+    assert.equal(cwd, root);
+    // bash adds a few of its own (PWD, SHLVL, _), and nothing from the host it was not given.
+    assert.deepEqual(names!.trim().split(' ').filter(key => !['PWD', 'SHLVL', '_', 'OLDPWD'].includes(key)), ['MESSAGE', 'PATH']);
+    assert(!existsSync(`${root}/pwned`) && !existsSync(`${root}/pwned2`));
+    assert.equal(outcome.truncated, false);
+    const failed = await runIn(root, 'echo out; echo err >&2; exit 3');
+    assert.deepEqual([failed.exitCode, failed.output], [3, 'out\nerr\n']);
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test('a run returns the end of a long output and is stopped at its limit with what it started', async () => {
+  const root = scriptRoot();
+  try {
+    const long = await runIn(root, `head -c ${RUN_OUTPUT_BYTES * 3} /dev/zero | tr "\\0" a; echo; echo the-end`);
+    assert.equal(long.truncated, true);
+    assert(Buffer.byteLength(long.output) <= RUN_OUTPUT_BYTES);
+    assert.match(long.output, /a\nthe-end\n$/);
+    const started = Date.now();
+    // The background sleeper keeps the output open; it is in the run's process group and is stopped with it.
+    const slow = await runIn(root, `(sleep 30; touch ${root}/late) & echo $! > ${root}/pid; sleep 30`, {}, 1);
+    assert.equal(slow.timedOut, true);
+    assert(Date.now() - started < 10_000, 'the run ended at its limit, not when the sleep would have');
+    assert(await gone(Number(readFileSync(`${root}/pid`, 'utf8'))), 'what the script started in the background is stopped too');
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+// Gone, or a zombie that only waits for whoever adopted it to reap it: either way it runs nothing any more. A zombie still
+// answers kill(pid, 0), so this reads /proc, and the tests that use it run on Linux only, as the sandbox does.
+async function gone(pid: number) {
+  const running = () => { try { return !/^State:\s+Z/m.test(readFileSync(`/proc/${pid}/status`, 'utf8')); } catch { return false; } };
+  for (let i = 0; i < 60 && running(); i++) await new Promise(resolve => setTimeout(resolve, 50));
+  return !running();
+}
+
+test('what a finished script leaves in its group is killed, and a process that left the group cannot hold the run open', async () => {
+  const root = scriptRoot();
+  let escaped = 0;
+  try {
+    // Ignores SIGTERM and closes its output, so the run closes at once: it is killed then, not left running.
+    const done = await runIn(root, `(trap "" TERM; exec sleep 30) >/dev/null 2>&1 & echo $! > ${root}/pid; echo done`);
+    assert.deepEqual([done.exitCode, done.timedOut, done.aborted, done.output], [0, false, false, 'done\n']);
+    assert(await gone(Number(readFileSync(`${root}/pid`, 'utf8'))), 'the leftover that ignores SIGTERM is killed');
+    // A process in a session of its own keeps the output open after the script ends; the run returns without waiting for it.
+    const started = Date.now();
+    const left = await runIn(root, `setsid sleep 30 & echo $! > ${root}/pid; sleep 0.3; echo left`, {}, 60);
+    escaped = Number(readFileSync(`${root}/pid`, 'utf8'));
+    assert.deepEqual([left.exitCode, left.output], [0, 'left\n']);
+    assert(Date.now() - started < 10_000, 'the run returned soon after the script ended');
+    // A cancellation after the script ended changes nothing about the result and ends the wait for the leftover at once.
+    process.kill(escaped, 'SIGKILL');
+    const controller = new AbortController();
+    const waiting = Date.now();
+    const pending = runIn(root, `setsid sleep 30 & echo $! > ${root}/pid; sleep 0.3; echo late`, {}, 60, controller.signal);
+    await new Promise(resolve => setTimeout(resolve, 800));
+    controller.abort();
+    const late = await pending;
+    escaped = Number(readFileSync(`${root}/pid`, 'utf8'));
+    assert.deepEqual([late.exitCode, late.aborted, late.output], [0, false, 'late\n']);
+    assert(Date.now() - waiting < 2_000, 'the abort ended the wait');
+    // A script ended by a signal says which one.
+    const killed = await runIn(root, 'echo before; kill -KILL $$');
+    assert.deepEqual([killed.exitCode, killed.signal, killed.output], [null, 'SIGKILL', 'before\n']);
+  } finally {
+    if (escaped) try { process.kill(escaped, 'SIGKILL'); } catch { /* already gone */ }
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('the end of the session and /hiraishi off stop a run that is still going, and a missing directory is an error, not a run', async () => {
+  const root = scriptRoot();
+  try {
+    const h = harness([], [root]);
+    const pending = h.runOperation('sleep 30', { name: 'test-op', cwd: root, env: { PATH: process.env.PATH! }, timeout: 60 });
+    await new Promise(resolve => setTimeout(resolve, 200));
+    h.reset();
+    const stopped = await pending;
+    assert.equal(stopped.aborted, true);
+    // /hiraishi off stops the runs that are going, and a later run starts as usual.
+    const second = h.runOperation('sleep 30', { name: 'test-op', cwd: root, env: { PATH: process.env.PATH! }, timeout: 60 });
+    await new Promise(resolve => setTimeout(resolve, 200));
+    h.stopRuns();
+    assert.equal((await second).aborted, true);
+    const after = await h.runOperation('echo after', { name: 'test-op', cwd: root, env: { PATH: process.env.PATH! }, timeout: 60 });
+    assert.deepEqual([after.exitCode, after.output], [0, 'after\n']);
+    const missing = await runIn(`${root}/missing`, 'echo hi');
+    assert.match(missing.error ?? '', /ENOENT/);
+    assert.equal(missing.output, '');
   } finally { rmSync(root, { recursive: true, force: true }); }
 });

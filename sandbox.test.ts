@@ -856,12 +856,17 @@ integration('/hiraishi shows the session, off stops everything, and on restores 
     await f.commands.get('hiraishi').handler('http-get', f.ctx);
     await f.commands.get('hiraishi').handler('off', f.ctx);
     await f.commands.get('hiraishi').handler('', f.ctx);
-    assert.match(f.notices.at(-1)!, /^hiraishi: 通信 off \/ 監査役の許可 1\/20\noff: 何も通さない（一覧も期限内の付与も止まる。ホストコマンドで起動済みの作業者には届かない）\n戻す: \/hiraishi on（http-get に戻る）\n付与:\n- get https:\/\/screen\.invalid\/（残り \d+分）\nホストの操作の定義なし\n利用者の指示: 0 件\(このプロセスで打ったもの\)$/);
+    assert.match(f.notices.at(-1)!, /^hiraishi: 通信 off \/ 監査役の許可 1\/20\noff: 何も通さない（一覧も期限内の付与も止まる。ホストの操作も実行しない。ホストコマンドで起動済みの作業者には届かない）\n戻す: \/hiraishi on（http-get に戻る）\n付与:\n- get https:\/\/screen\.invalid\/（残り \d+分）\nホストの操作の定義なし\n利用者の指示: 0 件\(このプロセスで打ったもの\)$/);
     refusedBecause(await nestedFetch(f.nested, 'call-off', 'screen.invalid'), 'off stops a grant that is still in force');
+    // Off is the user's stop, so a host operation does not start either; on lifts it.
+    const runOff = await f.nested.execute('call-run-off', 'hiraishi_request', { effect: 'run say-hello', reason: 'r', args: {} });
+    assert.equal((runOff.result.details as any).reason, 'mode-off', JSON.stringify(runOff.result));
     // Choosing off again does not overwrite what the first off remembered, and the older name turns it back on.
     await f.commands.get('hiraishi').handler('off', f.ctx);
     await f.commands.get('hiraishi-network').handler('on', f.ctx);
     admitted(await nestedFetch(f.nested, 'call-on', 'anywhere.invalid'), 'on restored http-get, which admits any public host');
+    const runOn = await f.nested.execute('call-run-on', 'hiraishi_request', { effect: 'run say-hello', reason: 'r', args: {} });
+    assert.notEqual((runOn.result.details as any).reason, 'mode-off', JSON.stringify(runOn.result));
     // Back to the allow list, then off and on again: the grant in force admits again, a destination outside the list not.
     await f.commands.get('hiraishi').handler('allowlist', f.ctx);
     await f.commands.get('hiraishi').handler('off', f.ctx);
@@ -883,7 +888,7 @@ integration('on says the session ceiling leaves nothing to restore, instead of a
     await f.commands.get('hiraishi').handler('', f.ctx);
     assert.equal(f.notices.at(-1), 'hiraishi: 通信 off / 監査役の許可 0/20\noff: 何も通さない（一覧も期限内の付与も止まる。ホストコマンドで起動済みの作業者には届かない）\n戻す先なし（上限 off）\n付与なし\nホストの操作の定義なし\n利用者の指示: 0 件(このプロセスで打ったもの)');
     await f.commands.get('hiraishi').handler('on', f.ctx);
-    assert(f.notices.some(text => /^Hiraishi: this session's ceiling is off, so there is no mode to restore$/m.test(text)), f.notices.join('\n'));
+    assert(f.notices.some(text => /^Hiraishi: this session's ceiling is off, so there is no mode to restore; host operations may run again$/m.test(text)), f.notices.join('\n'));
     const modes = f.entries.map(entry => entry.data).filter(data => data.kind === 'grant' && data.grant === 'network-mode');
     assert.deepEqual(modes.map(data => [data.target, data.detail?.command, data.detail?.failed]), [['off', 'on', true]]);
   } finally { await f.cleanup(); }

@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtempSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync, existsSync, readdirSync } from 'node:fs';
-import { DictionaryError, digest, OperationStore, parseDefinition, sameDefinition, type Definition } from './operations.ts';
+import { checkArgs, DictionaryError, digest, OperationStore, parseDefinition, sameDefinition, type Definition } from './operations.ts';
 
 const valid = { description: 'Print the current branch.', script: 'git -c core.hooksPath=/dev/null branch --show-current\n', args: { REMOTE: 'name', COUNT: 'int' }, env: ['TOKEN_B', 'TOKEN_A'] };
 
@@ -131,4 +131,39 @@ test('the lock keeps two writers from losing a change and is never taken over', 
     assert(!existsSync(lock));
     assert.equal(readFileSync(f.store.file, 'utf8'), before);
   } finally { f.close(); }
+});
+
+test('a variable bash, the C library or the loader reads on its own is neither an argument nor an env name', () => {
+  for (const name of ['BASH_ENV', 'ENV', 'SHELLOPTS', 'BASHOPTS', 'IFS', 'PS4', 'LD_PRELOAD', 'DYLD_INSERT_LIBRARIES', 'GCONV_PATH', 'GLIBC_TUNABLES']) {
+    assert.match((parseDefinition({ ...valid, args: { [name]: 'text' } }) as { error: string }).error, /reads on its own/, name);
+    assert.match((parseDefinition({ ...valid, env: [name] }) as { error: string }).error, /reads on its own/, name);
+  }
+  assert(!('error' in parseDefinition({ ...valid, args: { BASHFUL: 'text' }, env: ['LDAP_HOST'] })));
+});
+
+test('an argument never names where a program finds its code, configuration, certificates or a proxy, but the host may pass one', () => {
+  for (const name of ['XDG_CONFIG_HOME', 'OPENSSL_CONF', 'SSL_CERT_FILE', 'LOCPATH', 'TMPDIR', 'HTTPS_PROXY', 'NODE_OPTIONS', 'GIT_SSH_COMMAND', 'GIT_DIR', 'KUBECONFIG', 'NPM_CONFIG_USERCONFIG', 'LC_ALL', 'LANGUAGE'])
+    assert.match((parseDefinition({ ...valid, args: { [name]: 'text' } }) as { error: string }).error, /programs read to find code, configuration, certificates or a proxy/, name);
+  // The user's own value of such a variable is the host's, not the agent's.
+  assert(!('error' in parseDefinition({ ...valid, env: ['XDG_CONFIG_HOME', 'SSL_CERT_FILE', 'GIT_SSH_COMMAND'] })));
+  // What Hiraishi sets for git on every run is neither.
+  for (const name of ['GIT_CONFIG_COUNT', 'GIT_CONFIG_KEY_0', 'GIT_CONFIG_VALUE_3', 'GIT_CONFIG_PARAMETERS']) {
+    assert.match((parseDefinition({ ...valid, args: { [name]: 'text' } }) as { error: string }).error, /set by Hiraishi on every run/, name);
+    assert.match((parseDefinition({ ...valid, env: [name] }) as { error: string }).error, /set by Hiraishi on every run/, name);
+  }
+});
+
+test('the values of a run are every declared argument, of its type, within the size limit', () => {
+  const operation = parseDefinition({ ...valid, args: { MESSAGE: 'text', BRANCH: 'name', COUNT: 'int' } }) as Definition;
+  const ok = { MESSAGE: '-x\nsecond line $(rm -rf /)', BRANCH: 'feature/a.b_c-1', COUNT: '12' };
+  assert.deepEqual(checkArgs(operation, ok), ok);
+  assert.deepEqual(checkArgs(parseDefinition({ ...valid, args: {} }) as Definition, undefined), {});
+  for (const [value, message] of [
+    [[], /must map/], [{ ...ok, EXTRA: 'x' }, /unknown argument "EXTRA"/], [{ BRANCH: 'a', COUNT: '1' }, /MESSAGE is missing/],
+    [{ ...ok, COUNT: 1 }, /COUNT is missing or not a string/], [{ ...ok, MESSAGE: 'a\0b' }, /MESSAGE is not of the type text/],
+    [{ ...ok, BRANCH: '-f' }, /BRANCH is not of the type name/], [{ ...ok, BRANCH: '.git' }, /BRANCH/], [{ ...ok, BRANCH: 'a/../b' }, /BRANCH/],
+    [{ ...ok, BRANCH: 'a b' }, /BRANCH/], [{ ...ok, BRANCH: '' }, /BRANCH/], [{ ...ok, BRANCH: '/home/x' }, /BRANCH/], [{ ...ok, COUNT: '1.5' }, /COUNT is not of the type int/], [{ ...ok, COUNT: '0x1' }, /COUNT/], [{ ...ok, COUNT: '-1' }, /COUNT/], [{ ...ok, COUNT: '012' }, /COUNT/],
+    [{ ...ok, BRANCH: 'a/.git/hooks' }, /BRANCH/],
+    [{ ...ok, MESSAGE: 'é'.repeat(2040) }, /bytes together; at most 4096/],
+  ] as const) assert.match((checkArgs(operation, value) as { error: string }).error, message, JSON.stringify(value).slice(0, 60));
 });

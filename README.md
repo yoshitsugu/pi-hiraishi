@@ -53,7 +53,7 @@ Apply changes with a new session or `/reload`. The full settings table, the path
 | Command | What it does |
 | --- | --- |
 | `/hiraishi` | Shows this session's mode, the grants in force, how many instructions it holds, and the dictionary of host operations. |
-| `/hiraishi off` | Refuses the allow list and every grant, and stops the running tools and subagent sandboxes. Running host commands are not stopped. |
+| `/hiraishi off` | Refuses the allow list and every grant, stops the running tools, subagent sandboxes and host operations, and starts no host operation until `/hiraishi on` or another mode is chosen. Running host commands are not stopped. |
 | `/hiraishi on` | Restores the mode that was in force before `off`, or `allowlist` when there is none. |
 | `/hiraishi <mode>` | Switches to `off`, `allowlist`, `http-get` or `http-all`, up to `maxNetworkMode`. Running tools and connections are stopped. |
 | `/hiraishi revoke <name>` | Removes a host operation from the dictionary for every project. |
@@ -73,7 +73,7 @@ Hiraishi adds three tools for the agent:
 
 | Tool | Purpose |
 | --- | --- |
-| `hiraishi_request` | Asks for a `get` or `send` grant to a host ([Network](docs/network.md)), or proposes a host operation ([Dictionary of host operations](docs/host-operations.md)). |
+| `hiraishi_request` | Asks for a `get` or `send` grant to a host ([Network](docs/network.md)), or proposes and runs a host operation ([Dictionary of host operations](docs/host-operations.md)). |
 | `hiraishi_subagent` | Runs a child in its own sandbox ([Subagents](docs/subagents.md)). |
 | `hiraishi_host` | Calls an operation of a host program declared in `hostCommands` ([Host commands](docs/host-commands.md)). |
 
@@ -93,7 +93,7 @@ Hiraishi adds three tools for the agent:
 | [Subagents](docs/subagents.md) | `hiraishi_subagent`: `review` and `work` modes, inherited grants, adding and narrowing permissions. |
 | [Host commands](docs/host-commands.md) | `hostCommands` and `hiraishi_host`: placeholders, starting children, `env` and `delegable`. |
 | [Recording your instructions](docs/instructions.md) | How Hiraishi records what you type and passes it to children. |
-| [Dictionary of host operations](docs/host-operations.md) | Host operations the agent proposes, and who admits them. |
+| [Dictionary of host operations](docs/host-operations.md) | Host operations the agent proposes and runs, and who admits them. |
 | [Command-line grants](docs/command-line-grants.md) | Starting pi with session-scoped permissions through `--hiraishi-grants`. |
 | [SECURITY.md](SECURITY.md) | The security boundary and its limitations. |
 

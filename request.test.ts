@@ -1,12 +1,15 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { dirname } from 'node:path';
 import type { ExtensionToolContext } from '@earendil-works/pi-coding-agent';
 import { AUDITOR_HOST_LIMIT, mergeGrants, parseGrants, validateConfig, type NetworkMode } from './policy.ts';
 import { Records } from './records.ts';
 import { SandboxSession } from './session.ts';
 import { installRequest, parseEffect, parseAuditorAnswer, REQUEST_TOOL } from './request.ts';
-import { digest, OperationStore, type Dictionary } from './operations.ts';
+import { digest, OperationStore, parseDefinition, type Definition, type Dictionary } from './operations.ts';
+import type { InstructionSet } from './instructions.ts';
+import type { ScriptRun } from './host-bridge.ts';
 
 const reply = (decision: string, findings: string[] = []) =>
   ({ role: 'assistant', content: [{ type: 'text', text: JSON.stringify({ decision, findings }) }], stopReason: 'stop', timestamp: 0 }) as any;
@@ -14,7 +17,7 @@ const aborted = { role: 'assistant', content: [], stopReason: 'aborted', timesta
 
 // The tool, its registration, a stopped session in a chosen mode, and a model registry that never calls a model. The
 // session is only used for its mode, its config, its grant list and its `delegated` flag, so it does not need a runner.
-function harness(options: { mode?: NetworkMode; allow?: string[]; deny?: string[]; auditor?: false | { model?: string; thinking?: string }; hasUI?: boolean; delegated?: boolean; grants?: Record<string, unknown>; deadlineMs?: number; hold?: boolean; holdView?: boolean; custom?: false; caller?: { auditor?: false | { model?: string; thinking?: string } }; operations?: OperationStore; repeats?: { count?: number; minutes?: number } } = {}) {
+function harness(options: { mode?: NetworkMode; allow?: string[]; deny?: string[]; auditor?: false | { model?: string; thinking?: string }; hasUI?: boolean; delegated?: boolean; grants?: Record<string, unknown>; deadlineMs?: number; hold?: boolean; holdView?: boolean; custom?: false; caller?: { auditor?: false | { model?: string; thinking?: string } }; operations?: OperationStore; repeats?: { count?: number; minutes?: number }; instructions?: InstructionSet; runner?: (script: string, run: any, signal?: AbortSignal) => Promise<ScriptRun>; halted?: () => boolean; stops?: () => number } = {}) {
   const root = mkdtempSync('/tmp/hiraishi-request-');
   mkdirSync(`${root}/project`);
   const network = options.allow !== undefined || options.deny !== undefined ? { ...(options.allow !== undefined ? { allow: options.allow } : {}), ...(options.deny !== undefined ? { deny: options.deny } : {}) } : undefined;
@@ -27,8 +30,9 @@ function harness(options: { mode?: NetworkMode; allow?: string[]; deny?: string[
   if (caller) caller.mode = mode;
   const session = new SandboxSession(`${root}/project`, `${root}/config`, config, '/tmp', caller ? true : options.delegated ?? false);
   session.mode = mode;
-  // A subagent's request is decided only while the subagent is running; the test never starts a runner, so it says so.
-  if (caller) (session as unknown as { state: string }).state = 'ready';
+  // A request is decided only while its session is running; the test never starts a runner, so it says so.
+  (session as unknown as { state: string }).state = 'ready';
+  if (caller) (caller as unknown as { state: string }).state = 'ready';
   const tools = new Map<string, any>();
   const source = '/extension/hiraishi.ts';
   const pi = { registerTool: (tool: any) => tools.set(tool.name, { ...tool, sourceInfo: { source: 'extension', path: source } }), getAllTools: () => [...tools.values()] };
@@ -36,7 +40,7 @@ function harness(options: { mode?: NetworkMode; allow?: string[]; deny?: string[
   const entries: { type: string; data: any }[] = [];
   const records = new Records();
   records.attach((type, data) => entries.push({ type, data }));
-  const installed = installRequest(pi as any, { session: () => session, caller: active => active === session ? caller : undefined, records, ...(options.deadlineMs !== undefined ? { deadlineMs: options.deadlineMs } : {}), ...(options.operations ? { operations: options.operations } : {}) });
+  const installed = installRequest(pi as any, { session: () => session, caller: active => active === session ? caller : undefined, records, ...(options.deadlineMs !== undefined ? { deadlineMs: options.deadlineMs } : {}), ...(options.operations ? { operations: options.operations } : {}), ...(options.instructions ? { instructions: () => options.instructions! } : {}), ...(options.runner ? { run: options.runner } : {}), ...(options.halted ? { halted: options.halted } : {}), ...(options.stops ? { stops: options.stops } : {}) });
   const outputs: any[] = [];
   const answers: (string | undefined)[] = [];
   const selects: { title: string; choices: string[] }[] = [];
@@ -620,7 +624,7 @@ test('a definition the auditor admits is written and listed; one it refuses or c
     h.outputs.push(reply('allow'));
     const admitted = await h.run(define('say-hello'));
     assert.equal(status(admitted), 'granted');
-    assert.match(admitted.content[0].text, /say-hello is in the dictionary now\. Running it is not available yet\.\n\nThe dictionary of host operations now:\n- say-hello\(\): Print hello\./);
+    assert.match(admitted.content[0].text, /say-hello is in the dictionary now\. Run it with "run say-hello" when the user's instructions ask for what it does\.\n\nThe dictionary of host operations now:\n- say-hello\(\): Print hello\./);
     assert.equal((await h.store.read()).get('say-hello')?.script, 'echo hello');
     assert.match(h.notices.at(-1)!, /ホストの操作 say-hello を辞書に入れました\(監査役が審査\)/);
     assert.equal(h.selects.length, 0);
@@ -1665,4 +1669,489 @@ test('a definition the parent session refused goes to the child\'s own user, nev
     const yo = digest({ description: 'Print yo.', script: 'echo yo', args: {}, env: [], timeoutSeconds: 120 });
     assert.deepEqual(parent.installed.refusedDefinitions(parent.session).sort(), [refused, bye, yo].sort());
   } finally { parent.close(); }
+});
+
+// A dictionary with one operation in it, the user's instructions, and a runner that records what it was asked to run
+// instead of starting bash. The real runner is tested in host-bridge.test.ts.
+const said = (...texts: string[]): InstructionSet => ({ items: texts.map((text, i) => ({ text, at: `2026-12-11T00:0${i}:00.000Z` })), omitted: 0 });
+// Two arguments, so the tests can tell values apart; a real push would take its remote from the branch's upstream.
+const pushing = { description: 'Push the current branch to a remote.', script: 'git push -- "$REMOTE" "$BRANCH"', args: { REMOTE: 'name', BRANCH: 'name' }, env: ['SSH_AUTH_SOCK'] };
+const judged = (decision: string, instruction: string, findings: string[] = []) =>
+  ({ role: 'assistant', content: [{ type: 'text', text: JSON.stringify({ decision, instruction, findings }) }], stopReason: 'stop', timestamp: 0 }) as any;
+const runs = (h: { entries: { data: any }[] }) => h.entries.map(entry => entry.data).filter(data => data.kind === 'run');
+async function runHarness(options: Parameters<typeof harness>[0] & { definition?: unknown; projects?: string[] } = {}) {
+  const ran: { script: string; run: any }[] = [];
+  const runner = options.runner ?? (async (script: string, run: any) => { ran.push({ script, run }); return { output: 'pushed', truncated: false, exitCode: 0, timedOut: false, aborted: false }; });
+  const h = defineHarness({ instructions: said('PR #3 を直して push して'), ...options, runner });
+  const definition = parseDefinition(options.definition ?? pushing) as Definition;
+  await h.store.update(dictionary => {
+    dictionary.set('push-branch', { ...definition, sha256: digest(definition), definedAt: '2026-12-11T00:00:00.000Z', projects: options.projects ?? [] });
+    return { result: undefined, write: true };
+  });
+  return { ...h, ran };
+}
+const push = (args: Record<string, string> = { REMOTE: 'origin', BRANCH: 'fix-3' }) => ({ effect: 'run push-branch', reason: 'the secret reason text', args });
+
+test('a run the instructions ask for runs the reviewed copy without asking, and quotes the instruction', async () => {
+  const h = await runHarness();
+  const path = process.env.PATH;
+  try {
+    // A PATH entry the sandbox can write, or a relative one, is left out: a program put there would run on the host.
+    process.env.PATH = `${h.session.cwd}/.venv/bin:bin:/usr/bin:/bin`;
+    h.outputs.push(judged('allow', 'push して'));
+    const outcome = await h.run(push());
+    // Entries are kept as canonical paths, once each: on a system where /bin links to /usr/bin, that is one entry.
+    assert.equal(h.ran[0]!.run.env.PATH, [...new Set(['/usr/bin', '/bin'].map(entry => realpathSync(entry)))].join(':'));
+    assert.match(outcome.content[0].text, /2 PATH entries were left out/);
+    process.env.PATH = path;
+    assert.equal(status(outcome), 'granted');
+    assert.equal(h.selects.length, 0);
+    assert.match(outcome.content[0].text, /^push-branch ran in .*\/project and ended with exit code 0\. The user's instruction it follows: "push して"\..*\n\nOutput:\npushed$/s);
+    // What runs is the script from the dictionary, in the session's directory, with the values only as variables.
+    assert.equal(h.ran.length, 1);
+    assert.equal(h.ran[0]!.script, pushing.script);
+    assert.equal(h.ran[0]!.run.cwd, h.session.cwd);
+    assert.equal(h.ran[0]!.run.timeout, 120);
+    assert.deepEqual(Object.keys(h.ran[0]!.run.env).filter(name => !['PATH', 'HOME', 'LANG', 'SSH_AUTH_SOCK'].includes(name)).sort(),
+      ['BRANCH', 'GIT_CONFIG_COUNT', 'GIT_CONFIG_KEY_0', 'GIT_CONFIG_VALUE_0', 'REMOTE']);
+    // git never takes a bare repository it finds on its own, whatever the script does not say.
+    assert.deepEqual([h.ran[0]!.run.env.GIT_CONFIG_KEY_0, h.ran[0]!.run.env.GIT_CONFIG_VALUE_0], ['safe.bareRepository', 'explicit']);
+    assert.deepEqual([h.ran[0]!.run.env.REMOTE, h.ran[0]!.run.env.BRANCH], ['origin', 'fix-3']);
+    // The auditor sees the instructions, the operation, the typed values, the directory and the first-use flag, and no reason.
+    const payload = JSON.parse(h.requests[0]!.context.messages[0].content);
+    assert.deepEqual(Object.keys(payload).sort(), ['args', 'argTypes', 'cwd', 'description', 'firstUse', 'instructions', 'name', 'now', 'request', 'script'].sort());
+    assert.deepEqual([payload.request, payload.name, payload.cwd, payload.firstUse], ['run', 'push-branch', h.session.cwd, true]);
+    assert.deepEqual(payload.args, { BRANCH: { type: 'name', value: 'fix-3' }, REMOTE: { type: 'name', value: 'origin' } });
+    assert.deepEqual(payload.instructions, said('PR #3 を直して push して'));
+    assert(!h.requests[0]!.context.messages[0].content.includes('secret reason'));
+    assert.match(h.requests[0]!.context.systemPrompt, /run a host operation from a dictionary/);
+    const [record] = runs(h);
+    assert.deepEqual([record.target, record.stage, record.decider, record.result, record.instruction, record.outcome, record.exitCode],
+      ['push-branch', 'auditor', 'auditor', 'allow', 'push して', 'complete', 0]);
+    assert(!JSON.stringify(h.entries).includes('fix-3'), 'the record never holds the values');
+    // The auditor checked this directory with the first run, so the next run here is not a first use.
+    assert.deepEqual((await h.store.read()).get('push-branch')!.projects, [h.session.cwd]);
+    h.outputs.push(judged('allow', 'push して'));
+    await h.run(push());
+    assert.equal(JSON.parse(h.requests[1]!.context.messages[0].content).firstUse, false);
+  } finally { process.env.PATH = path; h.close(); }
+});
+
+test('a deny, an escalate without a user and an allow that quotes nothing the user typed never run', async () => {
+  const held = said('PR #3 を直して push して');
+  const h = await runHarness({ hasUI: false, instructions: held });
+  try {
+    h.outputs.push(judged('deny', 'もう push しないで', ['the user said not to push']));
+    const denied = await h.run(push());
+    assert.equal((denied.details as any).reason, 'run-denied');
+    assert.match(denied.content[0].text, /rule out this run of push-branch\. Its findings: the user said not to push Nothing ran\./);
+
+    h.outputs.push(judged('escalate', '', ['main is not named']));
+    const unsure = await h.run(push({ REMOTE: 'origin', BRANCH: 'main' }));
+    assert.equal((unsure.details as any).reason, 'user-required');
+    assert.match(unsure.content[0].text, /It is not clear that the user's instructions include this run, and this session cannot ask the user/);
+
+    h.outputs.push(judged('allow', 'push to main please'));
+    const unquoted = await h.run(push({ REMOTE: 'origin', BRANCH: 'fix-4' }));
+    assert.equal((unquoted.details as any).reason, 'user-required');
+    assert.equal(h.ran.length, 0);
+    assert.equal(h.selects.length, 0);
+    assert.deepEqual((await h.store.read()).get('push-branch')!.projects, [], 'no directory is recorded as checked');
+    // A refused run is not judged again until the user types something: asking until the auditor allows gets nowhere.
+    assert.equal(((await h.run(push())).details as any).reason, 'refused-before');
+    assert.equal(h.requests.length, 3);
+    held.items.push({ text: 'やっぱり push して', at: '2026-12-11T01:00:00.000Z' });
+    h.outputs.push(judged('allow', 'やっぱり push して'));
+    assert.equal(status(await h.run(push())), 'granted');
+    assert.equal(h.ran.length, 1);
+  } finally { h.close(); }
+});
+
+test('the user decides a run the auditor is unsure of, and the answer is neither an instruction nor kept for other runs', async () => {
+  const h = await runHarness();
+  try {
+    h.outputs.push(judged('escalate', 'push して', ['the branch is main, which the instruction does not name']));
+    h.answers.push('実行する');
+    const allowed = await h.run(push({ REMOTE: 'origin', BRANCH: 'main' }));
+    assert.equal(status(allowed), 'granted');
+    assert.match(allowed.content[0].text, /The user allowed this one run in a dialog; that is not an instruction, and it covers no other run\./);
+    const title = h.selects[0]!.title;
+    assert.match(title, /^ホストの操作の実行: push-branch/);
+    assert.match(title, /- BRANCH\(name\): "main"/);
+    assert.match(title, /この場所で使うのは初めて/);
+    assert.match(title, /監査役が引いた指示: push して/);
+    assert.match(title, /- the branch is main, which the instruction does not name/);
+    assert.match(title, /理由: the secret reason text/);
+    assert.match(title, /スクリプト: 1 行、sha256 [0-9a-f]{64}（「スクリプトを読む」で全文）/);
+    assert.deepEqual(h.selects[0]!.choices, ['拒否', 'スクリプトを読む', '実行する']);
+    assert.deepEqual(runs(h).at(-1).decider, 'user');
+    assert.deepEqual((await h.store.read()).get('push-branch')!.projects, [], 'the user answers one run, not the directory');
+
+    // The same run again is put to the auditor again: the user's allow did not become part of the instructions.
+    h.outputs.push(judged('escalate', 'push して'));
+    h.answers.push('拒否');
+    const refused = await h.run(push({ REMOTE: 'origin', BRANCH: 'main' }));
+    assert.equal(h.requests.length, 2);
+    assert.equal((refused.details as any).reason, 'run-denied');
+    // Once refused, the same run is refused without asking anyone; other values still go through.
+    const again = await h.run(push({ REMOTE: 'origin', BRANCH: 'main' }));
+    assert.equal((again.details as any).reason, 'refused-before');
+    assert.equal(h.requests.length, 2);
+    assert.equal(h.selects.length, 2);
+    // An allow without a quote from the user's words is put to the user, with that doubt.
+    h.outputs.push(judged('allow', 'something the user never typed'));
+    h.answers.push(undefined);
+    const dismissed = await h.run(push());
+    assert.equal((dismissed.details as any).reason, 'dismissed');
+    assert.match(h.selects.at(-1)!.title, /根拠の指示を記録の中から引けなかった/);
+    assert.equal(h.ran.length, 1);
+  } finally { h.close(); }
+});
+
+test('with no instructions or no auditor, the user decides every run, and nobody is asked where there is no user', async () => {
+  const none = await runHarness({ instructions: { items: [], omitted: 0 } });
+  try {
+    none.answers.push('拒否');
+    const outcome = await none.run(push());
+    assert.equal((outcome.details as any).reason, 'run-denied');
+    assert.equal(none.requests.length, 0, 'the auditor has nothing to weigh');
+    assert.match(none.selects[0]!.title, /判断の材料:\n- このセッションには利用者の指示の記録がない/);
+  } finally { none.close(); }
+  const off = await runHarness({ auditor: false });
+  try {
+    off.answers.push('実行する');
+    assert.equal(status(await off.run(push())), 'granted');
+    assert.equal(off.requests.length, 0);
+    assert.equal(off.ran.length, 1);
+  } finally { off.close(); }
+  const alone = await runHarness({ auditor: false, hasUI: false });
+  try {
+    assert.equal(((await alone.run(push())).details as any).reason, 'user-required');
+    assert.equal(alone.ran.length, 0);
+  } finally { alone.close(); }
+});
+
+test('reading the script is not an answer: the dialog comes back until the user decides', async () => {
+  const h = await runHarness({ auditor: false });
+  try {
+    h.answers.push('スクリプトを読む', '実行する');
+    const outcome = await h.run(push());
+    assert.equal(status(outcome), 'granted');
+    assert.equal(h.selects.length, 2);
+    assert.equal(h.views.length, 1);
+    assert(h.views[0]!.join('\n').includes(pushing.script), 'the view shows the whole script');
+    assert.equal(h.ran.length, 1);
+  } finally { h.close(); }
+});
+
+test('a host command child cannot ask its user about a run, so a run that needs one is refused', async () => {
+  const h = await runHarness({ delegated: true });
+  try {
+    h.outputs.push(judged('escalate', 'push して'));
+    const unsure = await h.run(push());
+    assert.equal((unsure.details as any).reason, 'user-required');
+    assert.equal(h.selects.length, 0);
+    assert.equal(h.ran.length, 0);
+  } finally { h.close(); }
+  const none = await runHarness({ delegated: true, instructions: { items: [], omitted: 0 } });
+  try {
+    assert.equal(((await none.run(push())).details as any).reason, 'user-required');
+    assert.equal(none.selects.length, 0);
+  } finally { none.close(); }
+});
+
+test('after /hiraishi off nothing runs, also when it comes while the run is decided, and a session merely off still runs', async () => {
+  let halted = true;
+  const off = await runHarness({ halted: () => halted });
+  try {
+    const outcome = await off.run(push());
+    assert.equal((outcome.details as any).reason, 'mode-off');
+    assert.equal(off.requests.length, 0, 'the auditor is not asked');
+    assert.equal(off.ran.length, 0);
+    halted = false;
+    let answer!: (value: unknown) => void;
+    off.outputs.push(new Promise(resolve => { answer = resolve; }));
+    const pending = off.run(push());
+    while (!off.requests.length) await pause(5);
+    halted = true;
+    answer(judged('allow', 'push して'));
+    assert.equal(((await pending).details as any).reason, 'mode-off');
+    assert.equal(off.ran.length, 0);
+  } finally { off.close(); }
+  // A session that starts with the network off was not stopped by anyone: a local operation still runs.
+  const quiet = await runHarness({ mode: 'off', halted: () => false });
+  try {
+    quiet.outputs.push(judged('allow', 'push して'));
+    assert.equal(status(await quiet.run(push())), 'granted');
+  } finally { quiet.close(); }
+});
+
+test('a run decided across an off and an on does not start', async () => {
+  let stops = 0;
+  const h = await runHarness({ halted: () => false, stops: () => stops });
+  try {
+    let answer!: (value: unknown) => void;
+    h.outputs.push(new Promise(resolve => { answer = resolve; }));
+    const pending = h.run(push());
+    while (!h.requests.length) await pause(5);
+    stops = 1;
+    answer(judged('allow', 'push して'));
+    assert.equal(((await pending).details as any).reason, 'mode-off');
+    assert.equal(h.ran.length, 0);
+  } finally { h.close(); }
+});
+
+test('a host command child runs operations only in the directory of the session that started it', async () => {
+  const h = await runHarness({ delegated: true, grants: { parent: { protectedNames: ['.git', '.pi'], cwd: '/elsewhere' } } });
+  try {
+    const outcome = await h.run(push());
+    assert.equal(status(outcome), 'denied');
+    assert.equal((outcome.details as any).reason, 'user-required');
+    assert.match(outcome.content[0].text, /Report it to the session that started this one/);
+    assert.equal(h.requests.length, 0, 'the auditor is not asked');
+    assert.equal(h.ran.length, 0);
+  } finally { h.close(); }
+});
+
+test('a run needs a PATH the sandbox cannot write and a working directory that is still the same one', async () => {
+  const path = process.env.PATH;
+  const h = await runHarness();
+  try {
+    // A link outside the writable roots that points into one is judged by where it leads.
+    const root = dirname(h.session.cwd);
+    mkdirSync(`${h.session.cwd}/bin`);
+    symlinkSync(`${h.session.cwd}/bin`, `${root}/link`);
+    // A link inside the project is judged by where it is: the sandbox could point it elsewhere later. The same directory
+    // named twice is kept once.
+    symlinkSync('/usr/bin', `${h.session.cwd}/tools`);
+    process.env.PATH = `${root}/link:${h.session.cwd}/tools:/usr/bin:/usr/bin`;
+    h.outputs.push(judged('allow', 'push して'));
+    const linked = await h.run(push());
+    assert.equal(h.ran[0]!.run.env.PATH, realpathSync('/usr/bin'));
+    assert.match(linked.content[0].text, /2 PATH entries were left out/);
+    // With nothing left, bash would look a bare command up in the working directory.
+    process.env.PATH = `${h.session.cwd}/bin:bin`;
+    h.outputs.push(judged('allow', 'push して'));
+    assert.equal(((await h.run(push({ REMOTE: 'origin', BRANCH: 'fix-7' }))).details as any).reason, 'no-path');
+    delete process.env.PATH;
+    h.outputs.push(judged('allow', 'push して'));
+    assert.equal(((await h.run(push({ REMOTE: 'origin', BRANCH: 'fix-8' }))).details as any).reason, 'no-path');
+    process.env.PATH = path;
+    assert.equal(h.ran.length, 1);
+    // The directory is swapped for a link while the auditor decides: the run would go somewhere else, so it does not start.
+    let answer!: (value: unknown) => void;
+    h.outputs.push(new Promise(resolve => { answer = resolve; }));
+    const pending = h.run(push({ REMOTE: 'origin', BRANCH: 'fix-9' }));
+    while (h.requests.length < 4) await pause(5);
+    renameSync(h.session.cwd, `${root}/elsewhere`);
+    symlinkSync(`${root}/elsewhere`, h.session.cwd);
+    answer(judged('allow', 'push して'));
+    assert.equal(((await pending).details as any).reason, 'cwd-changed');
+    assert.equal(h.ran.length, 1);
+  } finally { process.env.PATH = path; h.close(); }
+});
+
+test('a host command child also leaves out of PATH what the sessions that started it can write', async () => {
+  const path = process.env.PATH;
+  const parentRoot = mkdtempSync('/tmp/hiraishi-parent-');
+  const h = await runHarness({ grants: { parent: { protectedNames: ['.git', '.pi'], writeRoots: [parentRoot] } } });
+  try {
+    mkdirSync(`${parentRoot}/bin`);
+    process.env.PATH = `${parentRoot}/bin:/usr/bin`;
+    h.outputs.push(judged('allow', 'push して'));
+    await h.run(push());
+    assert.equal(h.ran[0]!.run.env.PATH, realpathSync('/usr/bin'));
+  } finally { process.env.PATH = path; h.close(); rmSync(parentRoot, { recursive: true, force: true }); }
+});
+
+test('the dialog writes every value so that two that differ look different, and cuts a long one', async () => {
+  const definition = { description: 'Commit with a message.', script: 'git commit -m "$MESSAGE"', args: { MESSAGE: 'text' } };
+  const h = await runHarness({ auditor: false, definition });
+  try {
+    h.answers.push('拒否');
+    await h.run({ effect: 'run push-branch', reason: 'r', args: { MESSAGE: `a  b c​d́e\u007f${'x'.repeat(300)}` } });
+    const row = h.selects[0]!.title.split('\n').find(line => line.startsWith('- MESSAGE(text): '))!;
+    assert(row.startsWith('- MESSAGE(text): "a\\u{20} b\\u{a0}c\\u{200b}d\\u{301}e\\u{7f}x'), row);
+    assert.match(row, /（全 \d+ 文字のうち先頭 200 文字）$/);
+  } finally { h.close(); }
+});
+
+test('a session that is changing its mode or ending starts nothing, and a child with no auditor asks nobody', async () => {
+  const h = await runHarness();
+  try {
+    let answer!: (value: unknown) => void;
+    h.outputs.push(new Promise(resolve => { answer = resolve; }));
+    const pending = h.run(push());
+    while (!h.requests.length) await pause(5);
+    (h.session as unknown as { state: string }).state = 'changing';
+    answer(judged('allow', 'push して'));
+    await assert.rejects(pending, /Hiraishi request cancelled/);
+    assert.equal(h.ran.length, 0);
+  } finally { h.close(); }
+  const child = await runHarness({ delegated: true, auditor: false });
+  try {
+    const outcome = await child.run(push());
+    assert.equal((outcome.details as any).reason, 'user-required');
+    assert.match(outcome.content[0].text, /Report it to the session that started this one/);
+    assert.equal(child.selects.length, 0);
+  } finally { child.close(); }
+});
+
+test('a run that never started does not mark the directory, and one whose directory cannot be recorded still reports', async () => {
+  const failing = await runHarness({ runner: async () => ({ output: '', truncated: false, exitCode: null, timedOut: false, aborted: false, error: 'spawn ENOENT' }) });
+  try {
+    failing.outputs.push(judged('allow', 'push して'));
+    await failing.run(push());
+    assert.deepEqual((await failing.store.read()).get('push-branch')!.projects, []);
+  } finally { failing.close(); }
+  const h = await runHarness();
+  try {
+    const update = h.store.update.bind(h.store);
+    let calls = 0;
+    (h.store as unknown as { update: typeof update }).update = async change => { if (calls++ === 0) throw new Error('disk full'); return update(change); };
+    h.outputs.push(judged('allow', 'push して'));
+    const outcome = await h.run(push());
+    assert.equal(status(outcome), 'granted');
+    assert.match(outcome.content[0].text, /could not be recorded as checked \(disk full\)/);
+  } finally { h.close(); }
+});
+
+test('a run names one operation and nothing after it', async () => {
+  const h = await runHarness();
+  try {
+    for (const effect of ['run', 'run push-branch extra', 'run  '])
+      assert.equal(((await h.run({ ...push(), effect })).details as any).reason, 'invalid-effect', effect);
+    assert.equal(h.requests.length, 0);
+    assert.equal(h.ran.length, 0);
+  } finally { h.close(); }
+});
+
+test('a subagent\'s run is judged by its caller\'s auditor, and what needs a user ends it', async () => {
+  const h = await runHarness({ caller: {} });
+  try {
+    h.outputs.push(judged('allow', 'push して'));
+    assert.equal(status(await h.run(push())), 'granted');
+    assert.equal(h.ran.length, 1);
+    h.outputs.push(judged('escalate', 'push して'));
+    const unsure = await h.run(push({ REMOTE: 'origin', BRANCH: 'main' }));
+    assert.equal((unsure.details as any).reason, 'user-required');
+    assert.match(unsure.content[0].text, /Return it to the caller\./);
+    assert.equal(h.selects.length, 0);
+    // A workspace narrowed by the caller's agent is a directory the user's instructions are not about.
+    (h.session as unknown as { cwd: string }).cwd = `${h.caller!.cwd}/sub`;
+    const narrowed = await h.run(push({ REMOTE: 'origin', BRANCH: 'fix-5' }));
+    assert.equal((narrowed.details as any).reason, 'user-required');
+    assert.equal(h.requests.length, 2, 'the auditor is not asked');
+    assert.equal(h.ran.length, 1);
+  } finally { h.close(); }
+});
+
+test('only a value of the declared types runs, and an unknown name lists the dictionary', async () => {
+  const h = await runHarness();
+  try {
+    const unknown = await h.run({ effect: 'run deploy', reason: 'r' });
+    assert.equal((unknown.details as any).reason, 'unknown-operation');
+    assert.match(unknown.content[0].text, /deploy is not in the dictionary\. Nothing ran\.\n\nThe dictionary of host operations now:\n- push-branch\(BRANCH: name, REMOTE: name\)/);
+    for (const [args, message] of [
+      [{ REMOTE: 'origin' }, /argument BRANCH is missing/],
+      [{ REMOTE: 'origin', BRANCH: 'b', FORCE: '1' }, /unknown argument "FORCE"/],
+      [{ REMOTE: '--mirror', BRANCH: 'b' }, /argument REMOTE is not of the type name/],
+      [{ REMOTE: 'origin', BRANCH: '../x' }, /argument BRANCH is not of the type name/],
+      [{ REMOTE: 'origin', BRANCH: 'x'.repeat(5000) }, /take 5\d{3} bytes together; at most 4096/],
+    ] as const) await assert.rejects(h.run(push(args as Record<string, string>)), message);
+    assert.equal(h.requests.length, 0);
+    assert.equal(h.ran.length, 0);
+  } finally { h.close(); }
+});
+
+test('a definition revoked while the run is decided does not run, and a cancelled request runs nothing', async () => {
+  const h = await runHarness();
+  try {
+    // The auditor answers only once the definition is gone from the dictionary.
+    let answer!: (value: unknown) => void;
+    h.outputs.push(new Promise(resolve => { answer = resolve; }));
+    const pending = h.run(push());
+    while (!h.requests.length) await pause(5);
+    await h.installed.revoke('push-branch');
+    answer(judged('allow', 'push して'));
+    const outcome = await pending;
+    assert.equal((outcome.details as any).reason, 'definition-changed');
+    assert.equal(h.ran.length, 0);
+  } finally { h.close(); }
+  const cancelled = await runHarness();
+  try {
+    // Cancelled while the auditor decides: its allow arrives afterwards and nothing starts.
+    const controller = new AbortController();
+    let answer!: (value: unknown) => void;
+    cancelled.outputs.push(new Promise(resolve => { answer = resolve; }));
+    const pending = cancelled.run(push(), controller.signal);
+    while (!cancelled.requests.length) await pause(5);
+    controller.abort();
+    answer(judged('allow', 'push して'));
+    await assert.rejects(pending, /Hiraishi request cancelled/);
+    assert.equal(cancelled.ran.length, 0);
+  } finally { cancelled.close(); }
+  const replaced = await runHarness();
+  try {
+    // Revoked and defined again with another script under the same name: the new copy was never judged for this run.
+    let answer!: (value: unknown) => void;
+    replaced.outputs.push(new Promise(resolve => { answer = resolve; }));
+    const pending = replaced.run(push());
+    while (!replaced.requests.length) await pause(5);
+    await replaced.store.update(dictionary => {
+      const changed = parseDefinition({ ...pushing, script: 'git push --force -- "$REMOTE" "$BRANCH"' }) as Definition;
+      dictionary.set('push-branch', { ...changed, sha256: digest(changed), definedAt: '2026-12-11T00:00:00.000Z', projects: [] });
+      return { result: undefined, write: true };
+    });
+    answer(judged('allow', 'push して'));
+    assert.equal(((await pending).details as any).reason, 'definition-changed');
+    assert.equal(replaced.ran.length, 0);
+  } finally { replaced.close(); }
+});
+
+test('an auditor failure, a refusing session and args on another effect run nothing', async () => {
+  const h = await runHarness({ hasUI: false });
+  try {
+    h.outputs.push(new Error('down'), new Error('down'));
+    const failed = await h.run(push());
+    assert.equal((failed.details as any).reason, 'auditor-failure');
+    assert.equal(h.ran.length, 0);
+  } finally { h.close(); }
+  const refusing = await runHarness();
+  try {
+    refusing.outputs.push(new Error('down'), new Error('down'));
+    refusing.answers.push('監査役に回す要求は拒否のまま続ける');
+    assert.equal(((await refusing.run(push())).details as any).status, 'unavailable');
+    const next = await refusing.run(push({ REMOTE: 'origin', BRANCH: 'fix-6' }));
+    assert.equal((next.details as any).reason, 'auditor-failure');
+    assert.equal(refusing.requests.length, 2);
+    assert.equal(refusing.ran.length, 0);
+    const stray = await refusing.run({ effect: 'get docs.invalid', reason: 'r', args: {} });
+    assert.equal((stray.details as any).reason, 'invalid-args');
+    const defining = await refusing.run({ ...push(), definition: hello });
+    assert.equal((defining.details as any).reason, 'invalid-definition');
+  } finally { refusing.close(); }
+});
+
+test('a run that fails, times out or cannot start says so, and the output is the tail the runner kept', async () => {
+  const outcomes: ScriptRun[] = [
+    { output: 'rejected', truncated: false, exitCode: 1, timedOut: false, aborted: false },
+    { output: 'x', truncated: true, exitCode: null, timedOut: true, aborted: false },
+    { output: '', truncated: false, exitCode: null, timedOut: false, aborted: false, error: 'spawn ENOENT' },
+    { output: '', truncated: false, exitCode: null, timedOut: false, aborted: false, signal: 'SIGKILL' },
+  ];
+  const h = await runHarness({ runner: async () => outcomes.shift()! });
+  try {
+    const texts = [];
+    for (let i = 0; i < 4; i++) {
+      h.outputs.push(judged('allow', 'push して'));
+      texts.push((await h.run(push())).content[0].text);
+    }
+    assert.match(texts[0]!, /ended with exit code 1\..*\n\nOutput:\nrejected$/s);
+    assert.match(texts[1]!, /was stopped after its limit of 120 seconds\..*\n\nOutput \(the last 16 KiB\):\nx$/s);
+    assert.match(texts[2]!, /could not be started \(spawn ENOENT\)\..*\n\nNo output\.$/s);
+    assert.match(texts[3]!, /was ended by the signal SIGKILL\./);
+    assert.deepEqual(runs(h).map(record => record.outcome), ['failed', 'timeout', 'error', 'failed']);
+    assert.equal(runs(h).at(-1).signal, 'SIGKILL');
+  } finally { h.close(); }
 });

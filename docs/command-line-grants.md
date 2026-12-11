@@ -23,6 +23,7 @@ Fields of the JSON:
 - Every field either narrows the session or stays inside the configured ceilings. `socatPath`, `maxReadOnly` and `maxReadWrite` are rejected.
 - `{"networkMode":"off","maxNetworkMode":"http-get"}` starts with the network off and allows raising it up to `http-get`. A `networkMode` above `maxNetworkMode` is rejected. A value above the configured `maxNetworkMode` needs the user's approval, and the approved value becomes the ceiling.
 - An empty `hostCommands: []` drops everything, like `noHostCommands: true`.
+- A session started with a non-empty `--hiraishi-grants` never asks its user about a [host operation run](host-operations.md#running-an-operation): a run that would need a person is refused. When the session was started by another Hiraishi session, it runs operations only in that session's working directory.
 
 ## Requests beyond the ceiling
 
