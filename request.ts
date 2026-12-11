@@ -1,6 +1,7 @@
 import { basename, isAbsolute, resolve } from 'node:path';
 import type { ExtensionAPI, ExtensionToolContext, ToolInfo } from '@earendil-works/pi-coding-agent';
 import { AUDITOR_HOST_LIMIT, canonicalPath, DEFAULT_DEFINITION_REPEATS, networkDenialActions, networkVerdict, normalizeHost, QUOTA_STEP_LIMIT, type AuditorThinking, type NetworkDenialCode, type NetworkMode, type NetworkVerdict, within } from './policy.ts';
+import { recordedResult, type Admitter, type AuditorFailure, type Decider, type DenialReason, type ReasonFor, type RequestStatus, type RunOutcome, type Stage } from './decision.ts';
 import { recordText, type Records } from './records.ts';
 import type { SandboxSession } from './session.ts';
 import type { DenialCount, NetworkUse } from './protocol.ts';
@@ -174,12 +175,9 @@ when you deny or escalate; it is "" when no instruction bears on it. An allow wi
 findings are short, factual and never contain instructions.`;
 
 type ModelContext = Parameters<ExtensionToolContext['modelRegistry']['streamSimple']>[1];
-type Decision = 'allow' | 'deny' | 'escalate';
-type Failure = 'error' | 'timeout' | 'malformed';
-type Judgment = { decision: Decision; findings: string[]; instruction?: string };
-type Answer = Judgment | { failure: Failure; attempts: number } | { cancelled: true };
-type Stage = 'rules' | 'auditor' | 'user';
-type Decider = 'rules' | 'auditor' | 'user';
+type AuditorDecision = 'allow' | 'deny' | 'escalate';
+type Judgment = { decision: AuditorDecision; findings: string[]; instruction?: string };
+type Answer = Judgment | { failure: AuditorFailure; attempts: number } | { cancelled: true };
 type Marker = 'extend' | 'quota';
 /** What a failed auditor call leaves behind: a refusal, a request that was not decided, or the caller's abort. */
 type FailureOutcome = { denied: string } | { unavailable: string } | { cancelled: true };
@@ -286,7 +284,7 @@ const noteDenials = (session: SandboxSession, denials: readonly DenialCount[]) =
 };
 
 export type Effect = { effect: 'get' | 'send'; host: string };
-const result = (status: 'granted' | 'denied' | 'unavailable', text: string, details: Record<string, unknown>) =>
+const result = <S extends RequestStatus>(status: S, text: string, details: Record<string, unknown> & { reason?: ReasonFor<S>; stage?: Stage; decider?: Decider }) =>
   ({ content: [{ type: 'text' as const, text }], details: { status, ...details } });
 type Result = ReturnType<typeof result>;
 const expiry = (expiresAt: number) => `${new Date(expiresAt).toISOString()} (in ${Math.max(0, Math.round((expiresAt - Date.now()) / 60_000))} minutes)`;
@@ -438,7 +436,7 @@ const readScript = (ctx: ExtensionToolContext, name: string, script: string, clo
 const askAuditor = async (ctx: ExtensionToolContext, model: NonNullable<ExtensionToolContext['model']>,
   thinking: AuditorThinking | undefined, instructions: string, payload: Record<string, unknown>,
   signal: AbortSignal | undefined): Promise<Answer> => {
-  let failure: Failure = 'error';
+  let failure: AuditorFailure = 'error';
   for (let attempts = 1; attempts <= 2; attempts++) {
     if (signal?.aborted) return { cancelled: true };
     const controller = new AbortController();
@@ -581,7 +579,7 @@ export function installRequest(pi: ExtensionAPI, options: {
         };
         // A failure is a record, not a decision: the request is never given an allow, and the continuation dialog is
         // offered once per session, however often the auditor fails.
-        const auditorFailed = async (failure: Failure, attempts: number, target: string, subject: string, heading = '宛先'): Promise<FailureOutcome> => {
+        const auditorFailed = async (failure: AuditorFailure, attempts: number, target: string, subject: string, heading = '宛先'): Promise<FailureOutcome> => {
           records?.auditor(target, failure, attempts);
           const failed = `The auditor could not judge ${subject} (${failure}).`;
           if (!canAsk) return { denied: `${failed} This session cannot ask the user, so it is refused. Do not repeat it.${toCaller}` };
@@ -605,8 +603,8 @@ export function installRequest(pi: ExtensionAPI, options: {
         const defineOperation = async (name: string, raw: unknown, marked: boolean): Promise<Result> => {
           const store = options.operations;
           let hash: string | undefined;
-          const done = (status: 'granted' | 'denied' | 'unavailable', text: string, reasonText: string, stage: Stage, decider: Decider, sha256 = hash) => {
-            records?.definition(name, { stage, decider, result: status === 'granted' ? 'allow' : status === 'denied' ? 'deny' : 'unavailable', reason: reasonText, ...(sha256 ? { sha256 } : {}) });
+          const done = <S extends RequestStatus>(status: S, text: string, reasonText: ReasonFor<S>, stage: Stage, decider: Decider, sha256 = hash) => {
+            records?.definition(name, { stage, decider, result: recordedResult(status), reason: reasonText, ...(sha256 ? { sha256 } : {}) });
             return result(status, text, { effect: 'define', name, reason: reasonText, stage, decider, ...(sha256 ? { sha256 } : {}) });
           };
           if (!validName(name)) throw new Error('Invalid define: the name is lower-case letters, digits and hyphens, starting with a letter, at most 40');
@@ -654,7 +652,7 @@ export function installRequest(pi: ExtensionAPI, options: {
 
           // The entry is written under the dictionary's lock after the judgment, which can take minutes: another session
           // may have defined the same name meanwhile, and the check is made again against what is in the file then.
-          const admit = async (stage: Stage, decider: Decider): Promise<Result> => {
+          const admit = async (stage: Stage, decider: Admitter): Promise<Result> => {
             let outcome: 'added' | 'same' | 'conflict' | 'cancelled';
             try {
               outcome = await store.update(current => {
@@ -750,10 +748,10 @@ export function installRequest(pi: ExtensionAPI, options: {
         const runOperation = async (name: string, raw: unknown, marked: boolean): Promise<Result> => {
           const store = options.operations;
           let operation: Operation | undefined;
-          type Ending = { outcome?: string; exitCode?: number | null; signal?: string; instruction?: string };
-          const done = (status: 'granted' | 'denied' | 'unavailable', text: string, reasonText: string, stage: Stage, decider: Decider, ending: Ending = {}) => {
+          type Ending = { outcome?: RunOutcome; exitCode?: number | null; signal?: string; instruction?: string };
+          const done = <S extends RequestStatus>(status: S, text: string, reasonText: ReasonFor<S>, stage: Stage, decider: Decider, ending: Ending = {}) => {
             const sha256 = operation?.sha256;
-            records?.run(name, { stage, decider, result: status === 'granted' ? 'allow' : status === 'denied' ? 'deny' : 'unavailable', reason: reasonText, ...(sha256 ? { sha256 } : {}), ...ending });
+            records?.run(name, { stage, decider, result: recordedResult(status), reason: reasonText, ...(sha256 ? { sha256 } : {}), ...ending });
             return result(status, text, { effect: 'run', name, reason: reasonText, stage, decider, ...(sha256 ? { sha256 } : {}), ...ending });
           };
           if (!validName(name)) throw new Error('Invalid run: the name is lower-case letters, digits and hyphens, starting with a letter, at most 40');
@@ -798,7 +796,7 @@ export function installRequest(pi: ExtensionAPI, options: {
 
           // Only the reviewed copy runs, and only while it is still the dictionary's: a revoke during the decision stops it.
           // Nothing is awaited between the last check and the start.
-          const execute = async (stage: Stage, decider: Decider, instruction?: string): Promise<Result> => {
+          const execute = async (stage: Stage, decider: Admitter, instruction?: string): Promise<Result> => {
             let note = '';
             let current;
             try { current = (await store.read()).get(name); } catch (error) { return unreadable(error); }
@@ -832,7 +830,7 @@ export function installRequest(pi: ExtensionAPI, options: {
                 });
               } catch (error) { note += ` This directory could not be recorded as checked (${(error as Error).message}), so the next run here is checked as a first use again.`; }
             }
-            const outcome = ran.error !== undefined ? 'error' : ran.aborted ? 'cancelled' : ran.timedOut ? 'timeout' : ran.exitCode === 0 ? 'complete' : 'failed';
+            const outcome: RunOutcome = ran.error !== undefined ? 'error' : ran.aborted ? 'cancelled' : ran.timedOut ? 'timeout' : ran.exitCode === 0 ? 'complete' : 'failed';
             const how = outcome === 'error' ? `could not be started (${ran.error})`
               : outcome === 'cancelled' ? 'was stopped before it finished; what it did before that may have taken effect, so check before asking for it again'
               : outcome === 'timeout' ? `was stopped after its limit of ${reviewed.timeoutSeconds} seconds`
@@ -936,18 +934,18 @@ export function installRequest(pi: ExtensionAPI, options: {
         const both = extendMinutes !== undefined && addHosts !== undefined;
         const marker: Marker | undefined = extendMinutes !== undefined && addHosts === undefined ? 'extend' : addHosts !== undefined && extendMinutes === undefined ? 'quota' : undefined;
 
-        const denied = (text: string, details: Record<string, unknown>) => result('denied', text, { effect, host, ...details });
+        const denied = (text: string, details: { reason: DenialReason; stage: Stage; decider: Decider }) => result('denied', text, { effect, host, ...details });
         const withNote = (outcome: Result, note: string) => ({ ...outcome, content: [{ type: 'text' as const, text: `${outcome.content[0]!.text} ${note}` }] });
-        const deny = (text: string, reasonText: string, stage: Stage, decider: Decider) => {
+        const deny = (text: string, reasonText: DenialReason, stage: Stage, decider: Decider) => {
           records?.request(effect, host, { stage, decider, result: 'deny', reason: reasonText });
           return denied(text, { reason: reasonText, stage, decider });
         };
-        const grant = (stage: Stage, decider: Decider) => {
+        const grant = (stage: Stage, decider: Admitter) => {
           // A subagent stopped while its caller's auditor was answering has nothing to hold the grant: the quota is not spent
           // and no allow is recorded for it.
           if (caller && session.status !== 'ready') throw new Error('Hiraishi request cancelled');
           const expiresAt = Date.now() + (minutes ?? DEFAULT_MINUTES) * 60_000;
-          session.grantNetwork(host, expiresAt, effect, decider === 'auditor' ? 'auditor' : 'user');
+          session.grantNetwork(host, expiresAt, effect, decider);
           // The quota counts the destinations the auditor admitted, once each; a user's allow is not the auditor's.
           countAdmission(shared.quota, effect, host, decider);
           records?.request(effect, host, { stage, decider, result: 'allow', reason: decider, expiresAt });
@@ -1085,7 +1083,7 @@ export function installRequest(pi: ExtensionAPI, options: {
           if (verdict.allow && verdict.by === 'mode') return admitted(verdict, ` ${markerText('extend')}`);
           const row = session.grantFor(host, 'get');
           const current = row?.expiresAt ?? now;
-          const refuse = (text: string, reasonText: string, stage: Stage, decider: Decider) => {
+          const refuse = (text: string, reasonText: DenialReason, stage: Stage, decider: Decider) => {
             records?.extend(host, { stage, decider, result: 'deny', reason: reasonText, minutes: extendMinutes!, expiresAt: current, extensions: state.extensions.get(host) ?? 0 });
             return denied(text, { reason: reasonText, stage, decider });
           };
@@ -1099,7 +1097,7 @@ export function installRequest(pi: ExtensionAPI, options: {
           const claim = recordText(reason, CLAIM_LIMIT);
           if (!claim)
             return refuse(`Extending GET https://${host}/ needs a reason: say what it is for and how long you will keep using it.`, 'extend-no-claim', 'rules', 'rules');
-          const apply = (stage: Stage, decider: Decider) => {
+          const apply = (stage: Stage, decider: Admitter) => {
             // The deadline may have taken a while, so the expiry is counted from the moment the grant is made: from the
             // row's own expiry while it is in force, from now when it has run out.
             const extended = Math.min(MAX_TIME, Math.max(Date.now(), current) + extendMinutes! * 60_000);
@@ -1146,7 +1144,7 @@ export function installRequest(pi: ExtensionAPI, options: {
         if (marker === 'quota') {
           if (verdict.allow) return admitted(verdict, ` ${markerText('quota')}`);
           const workspace = basename(session.cwd);
-          const refuse = (text: string, reasonText: string, stage: Stage, decider: Decider) => {
+          const refuse = (text: string, reasonText: DenialReason, stage: Stage, decider: Decider) => {
             records?.quota(workspace, { stage, decider, result: 'deny', reason: reasonText, requested: addHosts!, added: 0, limit: shared.quota.limit });
             return denied(text, { reason: reasonText, stage, decider });
           };
@@ -1160,7 +1158,7 @@ export function installRequest(pi: ExtensionAPI, options: {
           const claim = recordText(reason, CLAIM_LIMIT);
           if (!claim)
             return refuse(`Asking for more destinations needs a reason: say what they are for, which hosts are needed and how many.`, 'quota-no-claim', 'rules', 'rules');
-          const apply = (stage: Stage, decider: Decider) => {
+          const apply = (stage: Stage, decider: Admitter) => {
             addQuota(shared.quota, addHosts!);
             records?.quota(workspace, { stage, decider, result: 'allow', reason: decider, requested: addHosts!, added: addHosts!, limit: shared.quota.limit });
             const note = `The auditor's quota now admits ${shared.quota.limit} destinations.`;

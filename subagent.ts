@@ -1,5 +1,6 @@
 import type { ExtensionAPI, ExtensionToolContext, ToolInfo } from '@earendil-works/pi-coding-agent';
 import { canonicalPath, ceilingViolations, exceedsNetworkCeiling, isWorkspacePath, narrowerMode, type Ceiling, validateConfig, validateWorkspace } from './policy.ts';
+import type { DenialReason } from './decision.ts';
 import type { Records } from './records.ts';
 import { REQUEST_TOOL } from './request.ts';
 import type { OpenSubagentSandbox, SubagentPermissions } from './subagent-sandbox.ts';
@@ -12,7 +13,7 @@ type Request = {
 };
 type ModelContext = Parameters<ExtensionToolContext['modelRegistry']['complete']>[1];
 // The reasons a subagent's request is refused for that only its caller (or the caller's user) can resolve.
-const CALLER_REASONS = new Set(['user-required', 'caller-only', 'quota-full', 'auditor-failure', 'mode-off']);
+const CALLER_REASONS: ReadonlySet<string> = new Set<DenialReason>(['user-required', 'caller-only', 'quota-full', 'auditor-failure', 'mode-off']);
 // A review child reads and runs commands in a sandbox whose working directory is mounted read-only: it inspects a
 // repository with whatever version control the project uses, and nothing it runs can change the files.
 const modes = { review: ['read', 'bash'], work: ['read', 'write', 'edit', 'bash'] } as const;
