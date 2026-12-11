@@ -1,6 +1,6 @@
 # Host commands
 
-English | [日本語](host-commands.ja.md)
+[README](../README.md) · English | [日本語](host-commands.ja.md)
 
 When you need a host program the sandbox cannot reach, declare it under `hostCommands`. A typical case is the control client of a terminal multiplexer that talks over a Unix socket. Nothing runs without an entry.
 
@@ -42,7 +42,7 @@ What the child needs to know about the session that started it travels inside `{
 A `{hiraishi}` placed where `pi` does not load an extension (after `--`, or as the value of another option) starts a child without Hiraishi; because `{grants}` is required with it and is passed as `--hiraishi-grants`, such a `pi` normally stops on the unknown option, but write templates so that `{hiraishi}` follows `-e`.
 
 How `{cwd}` is handled:
-- The session workspace, write grants and anything inside `maxReadWrite` are used without asking.
+- The session workspace, write grants and anything inside [`maxReadWrite`](configuration.md#settings) are used without asking.
 - Any other directory asks the user in interactive sessions; without an interactive UI the request is refused. The dialog names the command and the resolved `cwd`, then shows what the child would hold beyond the session. New read and write paths carry `+`, a dropped or replaced value carries `±`, write paths and `denyRead` paths the session already holds say "same as the session". Network is compared with the mode the session has now (a child may use the session's own mode without a question), delegation with the session ceiling, and reads say "no additions beyond the session ceiling" because the child's read set may be narrower than the ceiling. Every shown path and value is stripped of control, ANSI and bidi characters, so a path cannot forge a line. Read paths are shortened to `~` and folded to three plus a remainder; write destinations, hidden paths and delegable commands are listed in full. The danger level and its reasons come from four deterministic conditions: a write outside the working directory, network enabled, delegation to a child, and a relaxed `denyRead`. The choices are 実行 (run), 拒否 (refuse) and 詳細 (details); a high danger level puts 拒否 first, so the first Enter does not grant it. 詳細 shows every path and the normalized grants, then returns to the same dialog. Only 実行 starts the command. An operation that does not use `{grants}` says so and shows no diff or danger level. The task text appears last, on one line with control and bidi characters removed: it is information for the user, not a permission argument.
 - A child workspace is writable, so a read-only path outside the write ceiling cannot be used.
 - Pass a subdirectory to narrow the child's working directory and default read/write root. `{cwd}` does not narrow its permissions: the configured `readOnly` and `readWrite` grants inside the session ceiling still pass to the child, and `denyRead` in `{grants}` can hide parts of them, including inside `{cwd}`.
@@ -61,7 +61,7 @@ The bridge rebuilds the child's permissions every time:
 - `maxReadOnly` and `maxReadWrite` are not passed.
 - Commands with `starts` are not passed, so a child cannot delegate again.
 - A requested path the configuration cannot hold is refused, not dropped.
-- Your instructions are passed (see [Your instructions](instructions.md)). A `{grants}` that carries `instructions` itself is refused.
+- Your instructions are passed (see [Recording your instructions](instructions.md)). A `{grants}` that carries `instructions` itself is refused.
 
 Operations that take `{name}` reach only children started by the same command in the same session. Switching sessions or cancelling clears that list and aborts a running host call. Only the direct host process stops: a child the program started in the background keeps running, and this session can no longer control it.
 

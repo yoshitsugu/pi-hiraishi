@@ -6,10 +6,11 @@ Filesystem and HTTP isolation for pi, powered by [Anthropic Sandbox Runtime](htt
 
 ## How it works
 
-- **Tools run in a sandbox.** pi's file and shell tools run inside SRT. The session working directory is readable and writable; other paths need a grant in the configuration.
-- **The network follows a mode.** The default mode, `allowlist`, admits only GET and HEAD over HTTPS to the hosts in `network.allow`. You switch the mode with `/hiraishi`.
-- **The agent asks for more when it needs it.** When a host is refused, the agent can ask `hiraishi_request` for a time-limited grant. The auditor, one model call, decides a `get` or passes it to you; only you decide a `send`.
-- **Delegation stays inside the session's ceilings.** Subagents, host commands and pi started with `--hiraishi-grants` are checked against them, and anything beyond asks you or is refused.
+- **Tools run in a sandbox.** pi's file and shell tools run inside SRT. The session working directory is readable and writable; other paths need a grant, in the configuration or for one run.
+- **The network follows a mode.** The default mode, `allowlist`, admits only GET and HEAD over HTTPS (port 443) to the hosts in `network.allow`. You switch the mode with `/hiraishi`.
+- **The agent asks for more when it needs it.** When a destination or a method is refused, the agent can ask `hiraishi_request` for a time-limited grant: `get` (GET and HEAD) or `send` (every method). The auditor, one model call, decides a `get` or passes it to you; only you decide a `send`.
+- **Delegation is checked against the ceilings.** Subagents, host commands and pi started with `--hiraishi-grants` are checked against the network ceiling (`maxNetworkMode`) and the path ceiling (your grants plus `maxReadOnly` and `maxReadWrite`). Going beyond them needs your approval or is refused.
+- **Host commands reach host programs.** A host command runs a program on the host that the sandbox cannot reach, as you declared it; the agent supplies only the values for its placeholders.
 
 ## Install
 
@@ -23,9 +24,16 @@ pi install git:github.com/yoshitsugu/pi-hiraishi
 - Use a separate installed copy when developing this repository.
 - If isolation fails, tools are refused; there is no unconfined fallback.
 
-## Configure
+## Configuration
 
-Save settings to `~/.pi/agent/hiraishi/config.json`. `HIRAISHI_CONFIG` overrides the path, and a missing file uses the defaults. [config.sample.json](config.sample.json) is a commented starting point.
+Save settings to `~/.pi/agent/hiraishi/config.json`. `HIRAISHI_CONFIG` overrides the path, and a missing file uses the defaults. [config.sample.json](config.sample.json) is a commented starting point. For example:
+
+```json
+{
+  "readOnly": ["~/src/docs"],
+  "network": { "allow": ["registry.npmjs.org"] }
+}
+```
 
 The settings most sessions need:
 
@@ -36,19 +44,19 @@ The settings most sessions need:
 | `denyRead` | Files or directories to hide, such as `.env`. |
 | `network` | `allow` and `deny` host lists for the network. |
 
-Apply changes with a new session or `/reload`. Every setting, the path rules and the protected names are in [Configuration](docs/configuration.md).
+Apply changes with a new session or `/reload`. The full settings table, the path rules and the protected names are in [Configuration](docs/configuration.md).
 
 ## Commands
 
 | Command | What it does |
 | --- | --- |
-| `/hiraishi` | Shows this session's mode, the grants in force, how many instructions it has recorded, and the dictionary of host operations. |
-| `/hiraishi off` | Refuses the allow list and every grant, and stops the running tools and subagent sandboxes. |
-| `/hiraishi on` | Restores the mode that was in force before `off`. |
-| `/hiraishi <mode>` | Switches to `off`, `allowlist`, `http-get` or `http-all`. |
+| `/hiraishi` | Shows this session's mode, the grants in force, how many instructions it holds, and the dictionary of host operations. |
+| `/hiraishi off` | Refuses the allow list and every grant, and stops the running tools and subagent sandboxes. Running host commands are not stopped. |
+| `/hiraishi on` | Restores the mode that was in force before `off`, or `allowlist` when there is none. |
+| `/hiraishi <mode>` | Switches to `off`, `allowlist`, `http-get` or `http-all`, up to `maxNetworkMode`. Running tools and connections are stopped. |
 | `/hiraishi revoke <name>` | Removes a host operation from the dictionary for every project. |
 
-`/hiraishi-network` is the older name of the same command.
+`/hiraishi-network` is the older name of the same command. See [Network](docs/network.md) for the details.
 
 ## Tools
 
@@ -67,15 +75,22 @@ Hiraishi adds three tools for the agent:
 | `hiraishi_subagent` | Runs a child in its own sandbox ([Subagents](docs/subagents.md)). |
 | `hiraishi_host` | Calls an operation of a host program declared in `hostCommands` ([Host commands](docs/host-commands.md)). |
 
+## Limits
+
+- Writes change host files directly. Keep a separate copy of work you cannot lose.
+- `.git` and `.pi` are protected by default, so `git commit`, `git add`, `git init`, `git stash` and other commands that change the repository fail inside the sandbox. Run them through a host command ([Configuration](docs/configuration.md#safety-and-protected-names)).
+- **GET alone can still disclose data or trigger remote changes.** Readable content may be sent to the model provider, and connections to the model provider work in every mode, including `off` ([Network](docs/network.md)).
+- Pi and installed extensions remain trusted host code. See [SECURITY.md](SECURITY.md) for the full boundary and limitations.
+
 ## Documentation
 
 | Document | Covers |
 | --- | --- |
-| [Configuration](docs/configuration.md) | Every setting, path ceilings, path rules and protected names. |
+| [Configuration](docs/configuration.md) | The settings table, path ceilings, path rules and protected names. |
 | [Network](docs/network.md) | Network modes, `/hiraishi`, the allow and deny lists, `get` and `send` grants, and the auditor. |
 | [Subagents](docs/subagents.md) | `hiraishi_subagent`: `review` and `work` modes, inherited grants, adding and narrowing permissions. |
 | [Host commands](docs/host-commands.md) | `hostCommands` and `hiraishi_host`: placeholders, starting children, `env` and `delegable`. |
-| [Your instructions](docs/instructions.md) | How Hiraishi records what you type and passes it to children. |
+| [Recording your instructions](docs/instructions.md) | How Hiraishi records what you type and passes it to children. |
 | [Dictionary of host operations](docs/host-operations.md) | Host operations the agent proposes, and who admits them. |
 | [Command-line grants](docs/command-line-grants.md) | Starting pi with session-scoped permissions through `--hiraishi-grants`. |
 | [SECURITY.md](SECURITY.md) | The security boundary and its limitations. |
@@ -90,6 +105,3 @@ npm test
 
 - `HIRAISHI_REQUIRE_SANDBOX=1`: fail when sandbox prerequisites are missing.
 - `HIRAISHI_TEST_SOCAT=/absolute/path/to/socat`: use a test-only socat.
-
-Pi and installed extensions remain trusted host code.
-See [SECURITY.md](SECURITY.md) for the full boundary and limitations.

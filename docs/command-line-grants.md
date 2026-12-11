@@ -1,6 +1,6 @@
 # Command-line grants
 
-English | [日本語](command-line-grants.ja.md)
+[README](../README.md) · English | [日本語](command-line-grants.ja.md)
 
 An outer agent or a shell script can start pi with session-scoped permissions through `--hiraishi-grants`.
 
@@ -15,7 +15,7 @@ Fields of the JSON:
 | `networkMode` | The startup mode. |
 | `maxNetworkMode` | The ceiling for this run. |
 | `readOnly`<br>`readWrite`<br>`denyRead` | **Added** to the configuration. Configured grants stay even if you leave them out. `denyRead` only grows. |
-| `replace` | `{"readOnly": [...], "readWrite": [...]}`. Only when given, it replaces the configured grants. Giving both `readOnly` and `replace.readOnly` is an error. The result must still stay inside the session ceiling. |
+| `replace` | `{"readOnly": [...], "readWrite": [...]}`. Only when given, it replaces the configured grants. Giving both `readOnly` and `replace.readOnly` is an error. The result must still stay inside the session ceiling ([Configuration](configuration.md#settings)). |
 | `cwd` | The expected working directory. A session whose working directory resolves elsewhere refuses to start. |
 | `hostCommands` | Names of configured commands to keep; all others are dropped. Unknown names and commands with `starts` are refused. |
 | `noHostCommands` | `true` drops every host command. Combined with `hostCommands`, only those names stay. |
@@ -24,7 +24,8 @@ Fields of the JSON:
 - `{"networkMode":"off","maxNetworkMode":"http-get"}` starts with the network off and allows raising it up to `http-get`. A `networkMode` above `maxNetworkMode` is rejected. A value above the configured `maxNetworkMode` needs the user's approval, and the approved value becomes the ceiling.
 - An empty `hostCommands: []` drops everything, like `noHostCommands: true`.
 
-**Requests beyond the ceiling**
+## Requests beyond the ceiling
+
 - Interactive sessions ask the user: allow as requested, start with the baseline, or refuse.
 - "Start with the baseline" drops only what the request adds. Restrictions still apply: added `denyRead`, `noHostCommands`, `hostCommands` and `replace` narrowing, and a lowered ceiling.
 - Without an interactive UI, a refused or malformed request ends the process and prints the reason to stderr. Other startup failures leave the session running with tools unavailable.
