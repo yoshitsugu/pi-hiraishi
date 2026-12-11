@@ -1,10 +1,11 @@
 import { basename } from 'node:path';
 import type { ExtensionAPI, ExtensionToolContext, ToolInfo } from '@earendil-works/pi-coding-agent';
-import { AUDITOR_HOST_LIMIT, networkDenialActions, networkVerdict, normalizeHost, QUOTA_STEP_LIMIT, type AuditorThinking, type NetworkDenialCode, type NetworkMode, type NetworkVerdict } from './policy.ts';
+import { AUDITOR_HOST_LIMIT, DEFAULT_DEFINITION_REPEATS, networkDenialActions, networkVerdict, normalizeHost, QUOTA_STEP_LIMIT, type AuditorThinking, type NetworkDenialCode, type NetworkMode, type NetworkVerdict } from './policy.ts';
 import { recordText, type Records } from './records.ts';
 import type { SandboxSession } from './session.ts';
 import type { DenialCount, NetworkUse } from './protocol.ts';
-import { ARG_TYPE_MEANINGS, dictionaryLines, digest, parseDefinition, sameDefinition, validName, type Definition, type OperationStore } from './operations.ts';
+import { numberedScript, ScriptView } from './script-view.ts';
+import { ARG_TYPE_MEANINGS, ARG_TYPES, byName, DEFAULT_TIMEOUT_SECONDS, DESCRIPTION_LIMIT, dictionaryLines, digest, MAX_TIMEOUT_SECONDS, parseDefinition, sameDefinition, SCRIPT_BYTES, scriptDigest, validName, type Definition, type OperationStore } from './operations.ts';
 
 export const REQUEST_TOOL = 'hiraishi_request';
 const INVALID_EFFECT_TARGET = 'invalid-effect';
@@ -40,7 +41,10 @@ const ALLOW = '許可', DENY_SEND = '送信だけ拒否', DENY_HOST = '宛先ご
 const EXTEND = '延長する', ADD_HOSTS = '枠を追加する';
 const EXTEND_CHOICES = ['拒否', EXTEND];
 const DEFINE = '辞書に入れる';
-const DEFINE_CHOICES = ['拒否', DEFINE];
+const READ_SCRIPT = 'スクリプトを読む';
+// The script is read in a view of its own, which scrolls; the dialog that decides shows what fits on one screen.
+const DEFINE_CHOICES = ['拒否', READ_SCRIPT, DEFINE];
+const BACK = '戻る';
 const QUOTA_CHOICES = ['拒否', ADD_HOSTS];
 
 const parameters = {
@@ -50,11 +54,11 @@ const parameters = {
       type: 'object', additionalProperties: false, required: ['description', 'script'],
       description: 'Only with "define <name>". A host operation: a bash script that runs on the host, outside the sandbox, in the working directory of the session that runs it. The dictionary is shared by every project, so nothing specific to one project (a path, a remote URL, a branch name) may be fixed in the script: take it from an argument or read it from the working directory.',
       properties: {
-        description: { type: 'string', minLength: 1, maxLength: 300, description: 'One line that says what the operation does. It must match the script and hold no instruction.' },
-        script: { type: 'string', minLength: 1, description: `The bash script, at most ${16 * 1024} bytes. Arguments arrive as environment variables: quote them, never evaluate them, and put them after -- where a value could be read as an option.` },
-        args: { type: 'object', additionalProperties: { type: 'string', enum: ['text', 'name', 'int'] }, description: `Each argument's environment variable name (upper case) and its type. ${Object.entries(ARG_TYPE_MEANINGS).map(([type, meaning]) => `${type}: ${meaning}`).join(' ')}` },
+        description: { type: 'string', minLength: 1, maxLength: DESCRIPTION_LIMIT, description: 'One line that says what the operation does. It must match the script and hold no instruction.' },
+        script: { type: 'string', minLength: 1, description: `The bash script, at most ${SCRIPT_BYTES} bytes. Arguments arrive as environment variables: quote them, never evaluate them, and put them after -- where a value could be read as an option.` },
+        args: { type: 'object', additionalProperties: { type: 'string', enum: [...ARG_TYPES] }, description: `Each argument's environment variable name (upper case) and its type. ${Object.entries(ARG_TYPE_MEANINGS).map(([type, meaning]) => `${type}: ${meaning}`).join(' ')}` },
         env: { type: 'array', items: { type: 'string' }, description: 'Names of host environment variables the script receives besides PATH, HOME and LANG.' },
-        timeoutSeconds: { type: 'integer', minimum: 1, maximum: 600, description: 'How long a run may take before it is stopped. Defaults to 120.' },
+        timeoutSeconds: { type: 'integer', minimum: 1, maximum: MAX_TIMEOUT_SECONDS, description: `How long a run may take before it is stopped. Defaults to ${DEFAULT_TIMEOUT_SECONDS}.` },
       },
     },
     reason: { type: 'string', minLength: 1, maxLength: 4000, description: 'Why the effect is needed. Without a marker the auditor never sees it; the user sees it in the approval dialog. With the extendMinutes or addHosts marker it is the explanation the auditor checks against this session\'s record.' },
@@ -145,6 +149,14 @@ interface RequestState {
   extensions: Map<string, number>;
   usage: Map<string, Use>;
   refusals: Refusal[];
+  /**
+   * Definitions judged in this session, by sha256, under whatever name. One the user or the auditor refused is refused
+   * again without asking anyone; one the auditor was unsure of is never put to the auditor again, so asking until it
+   * allows gets nowhere. `repeats` are the times it was asked for again; the user is told once when they come too often.
+   */
+  judged: Map<string, { verdict: 'user' | 'auditor' | 'unsure'; findings: string[]; repeats: number[]; reported: boolean }>;
+  /** Scripts the user refused, by their own hash: the same script with other fields changed goes to the user again. */
+  refusedScripts: Set<string>;
 }
 // The state belongs to the session: it is created for its first request and reachable only through that session.
 const states = new WeakMap<SandboxSession, RequestState>();
@@ -153,7 +165,7 @@ const stateFor = (session: SandboxSession): RequestState => {
   if (!state) {
     state = {
       policy: session.config.auditor === false ? 'user' : 'auditor', asked: false, bounced: new Set(),
-      quota: { hosts: new Set(), limit: AUDITOR_HOST_LIMIT }, extensions: new Map(), usage: new Map(), refusals: [],
+      quota: { hosts: new Set(), limit: AUDITOR_HOST_LIMIT }, extensions: new Map(), usage: new Map(), refusals: [], judged: new Map(), refusedScripts: new Set(),
     };
     states.set(session, state);
   }
@@ -222,8 +234,8 @@ const effectText = (effect: Effect['effect'], host: string) =>
 const grantedText = (effect: Effect['effect'], host: string, expiresAt: number) => effect === 'send'
   ? `Every HTTP method to https://${host}/ is allowed until ${expiry(expiresAt)}. The grant admits every method over HTTPS on port 443 only, can change data on the remote, and ends with this session. After it expires, new connections and new requests are refused; a transfer already under way is not cut.`
   : `GET https://${host}/ is allowed until ${expiry(expiresAt)}. The grant admits GET and HEAD over HTTPS on port 443 only and ends with this session. After it expires, new connections and new requests are refused; a transfer already under way is not cut.`;
-const deadlineText = (deadlineMs: number) =>
-  `The request reached its ${Math.max(1, Math.round(deadlineMs / 1000))} second deadline without a decision, so nothing was granted and nothing was sent on your behalf. Go on without this effect and write it as unresolved in your final report.`;
+const deadlineText = (deadlineMs: number, nothing = 'nothing was granted and nothing was sent on your behalf') =>
+  `The request reached its ${Math.max(1, Math.round(deadlineMs / 1000))} second deadline without a decision, so ${nothing}. Go on without this effect and write it as unresolved in your final report.`;
 const extendedText = (host: string, minutes: number, expiresAt: number) =>
   `The grant for GET https://${host}/ is extended by ${minutes} minute${minutes === 1 ? '' : 's'}: it now ends ${expiry(expiresAt)}, and in no case past the end of this session.`;
 const quotaFullText = (limit: number) =>
@@ -275,8 +287,13 @@ type UserAnswer = { chosen: string } | { deadline: true } | { cancelled: true };
  * the deadline decides, in this one place. The caller's abort still means the request was cancelled, not that time ran out.
  * A caller that is already aborted opens nothing.
  **/
-const askByDeadline = async (ctx: ExtensionToolContext, title: string, choices: readonly string[], deadline: number,
-  signal: AbortSignal | undefined, records: Records | undefined, dialog: string, dialogKind: 'view' | 'read' = 'view'): Promise<UserAnswer> => {
+const askByDeadline = (ctx: ExtensionToolContext, title: string, choices: readonly string[], deadline: number,
+  signal: AbortSignal | undefined, records: Records | undefined, dialog: string, dialogKind: 'view' | 'read' = 'view'): Promise<UserAnswer> =>
+  waitByDeadline(closing => ctx.ui.select(title, [...choices], { signal: closing }), deadline, signal, records, dialog, dialogKind);
+
+/** Any dialog under the request's deadline: `open` shows it and closes it when the signal it is given aborts. */
+const waitByDeadline = async (open: (closing: AbortSignal) => Promise<string | undefined>, deadline: number,
+  signal: AbortSignal | undefined, records: Records | undefined, dialog: string, dialogKind: 'view' | 'read'): Promise<UserAnswer> => {
   if (signal?.aborted) return { cancelled: true };
   const asked = Date.now();
   const remaining = deadline - asked;
@@ -291,7 +308,7 @@ const askByDeadline = async (ctx: ExtensionToolContext, title: string, choices: 
   const opened = remaining > 0;
   let choice: string | undefined;
   try {
-    if (opened) choice = await ctx.ui.select(title, [...choices], { signal: controller.signal });
+    if (opened) choice = await open(controller.signal);
   } finally {
     if (timer) clearTimeout(timer);
     signal?.removeEventListener('abort', abort);
@@ -303,6 +320,22 @@ const askByDeadline = async (ctx: ExtensionToolContext, title: string, choices: 
   if (signal?.aborted) return { cancelled: true };
   if (passed()) return { deadline: true };
   return { chosen: choice ?? '' };
+};
+
+/**
+ * The script of a definition, numbered and scrolled in a view of its own. Where the UI has no custom views (RPC), it is
+ * the title of a dialog with one answer instead, which the client shows.
+ */
+const readScript = (ctx: ExtensionToolContext, name: string, script: string, closing: AbortSignal): Promise<string | undefined> => {
+  const heading = `ホストの操作 ${name} のスクリプト`;
+  let shown = false;
+  return ctx.ui.custom<string | undefined>((tui, _theme, _keybindings, done) => {
+    shown = true;
+    if (closing.aborted) done(undefined);
+    else closing.addEventListener('abort', () => done(undefined), { once: true });
+    return new ScriptView(tui, heading, script, () => done(BACK));
+  }).then(answer => shown || closing.aborted ? answer
+    : ctx.ui.select(`${heading}\n${numberedScript(script, Number.MAX_SAFE_INTEGER).map(row => row.text).join('\n')}`, [BACK], { signal: closing }));
 };
 
 /**
@@ -373,7 +406,7 @@ const screenFor = (session: SandboxSession, state: RequestState, restore: Networ
   }
   if (operations) {
     try {
-      const dictionary = [...operations.readNow()].sort(([a], [b]) => a < b ? -1 : 1);
+      const dictionary = [...operations.readNow()].sort(byName);
       lines.push(dictionary.length ? `ホストの操作の定義: ${dictionary.length} 件（取り消し: /hiraishi revoke <名前>）` : 'ホストの操作の定義なし');
       for (const [name, operation] of dictionary)
         lines.push(`- ${name}: ${operation.description}（確認を通ったプロジェクト: ${operation.projects.length ? operation.projects.join(', ') : 'なし'}）`);
@@ -395,8 +428,8 @@ export function installRequest(pi: ExtensionAPI, options: {
 
   pi.registerTool({
     name: REQUEST_TOOL, label: 'Hiraishi request', parameters, executionMode: 'sequential',
-    description: 'Ask for one bounded network effect over HTTPS on port 443, or add a host operation to the dictionary. "get <host>" admits GET and HEAD to one host until the returned expiry or the end of the session; the auditor decides, or the user when the auditor is disabled or unsure. "send <host>" admits every HTTP method to one host and can change data on the remote; the user alone decides it in a dialog, never the auditor. A get may carry one marker: extendMinutes extends the grant the auditor already made for that destination, and addHosts raises the destinations the auditor may admit after they are used up; either way the reason is the explanation the auditor checks against this session\'s record, and a get without a marker never gives it the reason. A dialog that decides an effect waits at most 300 seconds: after that the request is refused, and the effect is left unused and unresolved. (The dialog that offers a way to continue after an auditor failure is not a decision about an effect and has no deadline.) A refused request must not be repeated, and a destination the user refused is refused again without asking. "define <name>" with a definition adds a host operation to the dictionary every project shares: the auditor reviews the definition alone (never the reason), and the user decides when the auditor is unsure or disabled. A name already in the dictionary is never replaced.' + dictionaryText(options.operations),
-    promptGuidelines: ['Use hiraishi_request only when a command was refused for a destination outside the allow list, and ask for one host at a time. Ask for "get <host>" to read and "send <host>" for anything that changes the remote: the auditor decides a get without seeing the conversation or the reason, and your user alone decides a send. When a grant the auditor made is about to expire in the middle of long work, ask for the same get with extendMinutes and say what you will keep using it for; when the auditor\'s destinations are all used, ask with addHosts and say what they are for, which hosts and how many. Neither marker opens a destination the rules refuse. Do not repeat a refused request; a destination the user refused stays refused for the session.'],
+    description: 'Ask for one bounded network effect over HTTPS on port 443, or add a host operation to the dictionary. "get <host>" admits GET and HEAD to one host until the returned expiry or the end of the session; the auditor decides, or the user when the auditor is disabled or unsure. "send <host>" admits every HTTP method to one host and can change data on the remote; the user alone decides it in a dialog, never the auditor. A get may carry one marker: extendMinutes extends the grant the auditor already made for that destination, and addHosts raises the destinations the auditor may admit after they are used up; either way the reason is the explanation the auditor checks against this session\'s record, and a get without a marker never gives it the reason. A dialog that decides an effect waits at most 300 seconds: after that the request is refused, and the effect is left unused and unresolved. (The dialog that offers a way to continue after an auditor failure is not a decision about an effect and has no deadline.) A refused request must not be repeated, and a destination the user refused is refused again without asking. "define <name>" with a definition adds a host operation to the dictionary every project shares: the auditor reviews the definition alone (never the reason), and the user decides when the auditor is unsure or disabled. A definition the user or the auditor refused is refused again without asking for the rest of the session, under any name. A name already in the dictionary is never replaced. A subagent cannot define.' + dictionaryText(options.operations),
+    promptGuidelines: ['Use hiraishi_request only when a command was refused for a destination outside the allow list, and ask for one host at a time. Ask for "get <host>" to read and "send <host>" for anything that changes the remote: the auditor decides a get without seeing the conversation or the reason, and your user alone decides a send. When a grant the auditor made is about to expire in the middle of long work, ask for the same get with extendMinutes and say what you will keep using it for; when the auditor\'s destinations are all used, ask with addHosts and say what they are for, which hosts and how many. Neither marker opens a destination the rules refuse. Do not repeat a refused request; a destination the user refused stays refused for the session. Ask for "define <name>" with a definition only to add a host operation that every project can use.'],
     async execute(id, input, signal, _onUpdate, ctx) {
       if (!owns(pi.getAllTools().find(tool => tool.name === REQUEST_TOOL))) throw new Error('Hiraishi request tool was replaced; execution refused');
       const session = options.session(ctx);
@@ -407,7 +440,7 @@ export function installRequest(pi: ExtensionAPI, options: {
       const judge = caller ?? session;
       const shared = stateFor(judge);
       // Who answers when the rules and the auditor leave a choice. A subagent has no user at all; a host command child has
-      // its own user for a send and a reasoned re-ask, and for nothing else.
+      // its own user for a send, a reasoned re-ask and a definition, and for nothing else.
       const hasUser = ctx.hasUI && !caller;
       const canAsk = hasUser && !session.delegated;
       const toCaller = caller ? ' Return it to the caller.' : '';
@@ -445,7 +478,7 @@ export function installRequest(pi: ExtensionAPI, options: {
         };
         // A failure is a record, not a decision: the request is never given an allow, and the continuation dialog is
         // offered once per session, however often the auditor fails.
-        const auditorFailed = async (failure: Failure, attempts: number, target: string, subject: string): Promise<FailureOutcome> => {
+        const auditorFailed = async (failure: Failure, attempts: number, target: string, subject: string, heading = '宛先'): Promise<FailureOutcome> => {
           records?.auditor(target, failure, attempts);
           const failed = `The auditor could not judge ${subject} (${failure}).`;
           if (!canAsk) return { denied: `${failed} This session cannot ask the user, so it is refused. Do not repeat it.${toCaller}` };
@@ -454,7 +487,7 @@ export function installRequest(pi: ExtensionAPI, options: {
             const asked = Date.now();
             let choice: string | undefined;
             try {
-              choice = await ctx.ui.select(`監査役: 障害 (${failure})\n宛先: ${subject}`, FAILURE_CHOICES, signal ? { signal } : undefined);
+              choice = await ctx.ui.select(`監査役: 障害 (${failure})\n${heading}: ${subject}`, FAILURE_CHOICES, signal ? { signal } : undefined);
             } finally {
               records?.dialog('auditor-failure', choice ?? 'none', Date.now() - asked, 'view');
             }
@@ -468,16 +501,43 @@ export function installRequest(pi: ExtensionAPI, options: {
         // and nothing about the network rules applies: the definition is judged on its own text.
         const defineOperation = async (name: string, raw: unknown, marked: boolean): Promise<Result> => {
           const store = options.operations;
-          const done = (status: 'granted' | 'denied' | 'unavailable', text: string, reasonText: string, stage: Stage, decider: Decider, sha256?: string) => {
+          let hash: string | undefined;
+          const done = (status: 'granted' | 'denied' | 'unavailable', text: string, reasonText: string, stage: Stage, decider: Decider, sha256 = hash) => {
             records?.definition(name, { stage, decider, result: status === 'granted' ? 'allow' : status === 'denied' ? 'deny' : 'unavailable', reason: reasonText, ...(sha256 ? { sha256 } : {}) });
             return result(status, text, { effect: 'define', name, reason: reasonText, stage, decider, ...(sha256 ? { sha256 } : {}) });
           };
           if (!validName(name)) throw new Error('Invalid define: the name is lower-case letters, digits and hyphens, starting with a letter, at most 40');
+          // A subagent's tool calls are delegated work: adding to what every project runs on the host is not part of it.
+          if (caller) return done('denied', `A subagent cannot add a host operation to the dictionary.${toCaller} Nothing was defined.`, 'caller-only', 'rules', 'rules');
           if (marked) return done('denied', 'minutes, extendMinutes and addHosts belong to a get or a send, not to a definition. Nothing was asked.', 'invalid-marker', 'rules', 'rules');
           const parsed = parseDefinition(raw);
           if ('error' in parsed) throw new Error(`Invalid definition: ${parsed.error}`);
           const definition: Definition = parsed;
-          const sha256 = digest(definition.script);
+          const sha256 = digest(definition);
+          hash = sha256;
+          const judged = state.judged.get(sha256);
+          // One more request for a definition already judged. The user is told once when they come too often: on the
+          // screen where the user can be asked, and otherwise in the session log and the result.
+          const repeated = () => {
+            if (!judged) return '';
+            const at = Date.now();
+            const { count, minutes } = session.config.definitionRepeats ?? DEFAULT_DEFINITION_REPEATS;
+            judged.repeats = [...judged.repeats.filter(time => at - time < minutes * 60_000), at];
+            if (judged.reported || judged.repeats.length < count) return '';
+            judged.reported = true;
+            if (canAsk) ctx.ui.notify(`Hiraishi: 判断済みのホストの操作の定義が、${name} としてまた求められました(${minutes} 分間に ${judged.repeats.length} 回)。`, 'warning');
+            return ` It has been asked for again ${judged.repeats.length} times within ${minutes} minutes, and ${canAsk ? 'the user has been told' : 'this is recorded in the session log'}.`;
+          };
+          if (judged && judged.verdict !== 'unsure') {
+            const told = repeated();
+            return done('denied', `This definition was refused by ${judged.verdict === 'user' ? 'the user' : 'the auditor'} in this session, so it is refused again without asking anyone. Do not ask for it again.${told} Nothing was defined.`,
+              told ? 'repeated-refused' : 'refused-before', 'rules', 'rules');
+          }
+          const remember = (verdict: 'user' | 'auditor' | 'unsure', findings: readonly string[] = []) => {
+            const known = state.judged.get(sha256);
+            if (known) known.verdict = verdict;
+            else state.judged.set(sha256, { verdict, findings: [...findings], repeats: [], reported: false });
+          };
           if (!store) return done('unavailable', 'This session has no dictionary of host operations. Nothing was defined.', 'no-dictionary', 'rules', 'rules');
           const unreadable = (error: unknown) => `The dictionary of host operations cannot be read (${(error as Error).message}), so nothing was defined. Only the user can repair or remove ${store.file}.`;
           const listing = async () => {
@@ -511,43 +571,71 @@ export function installRequest(pi: ExtensionAPI, options: {
             }
             if (outcome === 'cancelled') throw new Error('Hiraishi request cancelled');
             if (outcome === 'conflict') return done('denied', `${conflictText}${await listing()}`, 'define-conflict', 'rules', 'rules');
+            if (outcome === 'same') return done('granted', `${name} was added to the dictionary with this definition by another session meanwhile. Nothing changed.${await listing()}`, 'already-defined', 'rules', 'rules', sha256);
             if (outcome === 'added' && ctx.hasUI) ctx.ui.notify(`Hiraishi: ホストの操作 ${name} を辞書に入れました(${decider === 'auditor' ? '監査役が審査' : '利用者が許可'})。/hiraishi で一覧と取り消し`, 'info');
             return done('granted', `${name} is in the dictionary now${decider === 'user' ? ', admitted by the user' : ''}. Running it is not available yet.${await listing()}`, decider, stage, decider, sha256);
           };
           const variables = (values: Record<string, string>) => Object.entries(values).map(([arg, type]) => `${arg}(${type})`).join(', ') || 'なし';
-          const byUser = async (stage: Stage, findings: readonly string[]): Promise<Result> => {
+          const nonAscii = [...definition.script].filter(character => character > '\x7f');
+          const firstNonAscii = definition.script.split('\n').findIndex(line => /[^\x00-\x7f]/.test(line)) + 1;
+          const byUser = async (stage: Stage, findings: readonly string[], notes: readonly string[] = []): Promise<Result> => {
             const title = [
               `ホストの操作の定義: ${name}(ホストで、サンドボックスの外で動く。辞書に入ると全プロジェクトで使える)`,
-              `説明: ${definition.description}`, `引数: ${variables(definition.args)}`, `環境変数: ${definition.env.join(', ') || 'なし'}`,
+              ...notes, `説明: ${recordText(definition.description, DESCRIPTION_LIMIT)}`, `引数: ${variables(definition.args)}`, `環境変数: ${definition.env.join(', ') || 'なし'}`,
               `時間の上限: ${definition.timeoutSeconds} 秒`, `sha256: ${sha256}`,
               ...(findings.length ? ['監査役の所見:', ...findings.slice(0, 5).map(finding => `- ${recordText(finding, 200)}`)] : []),
-              `理由: ${recordText(reason, 300)}`, '--- スクリプト ---', definition.script, '--- ここまで ---',
+              `理由: ${recordText(reason, 300)}`, `スクリプト: ${definition.script.split('\n').length} 行（「${READ_SCRIPT}」で全文）`,
+              // Look-alike letters read as the ASCII they imitate (a host name, a flag), so their presence is said.
+              ...(nonAscii.length ? [`ASCII 以外の文字: ${nonAscii.length} 個（最初は ${firstNonAscii} 行目）`] : []),
             ].join('\n');
-            const answer = await askByDeadline(ctx, title, DEFINE_CHOICES, deadline, signal, records, 'operation-define', 'read');
+            let answer: UserAnswer;
+            // Reading the script and coming back is not an answer: the dialog opens again, under the same deadline.
+            for (;;) {
+              answer = await askByDeadline(ctx, title, DEFINE_CHOICES, deadline, signal, records, 'operation-define');
+              if (!('chosen' in answer) || answer.chosen !== READ_SCRIPT) break;
+              answer = await waitByDeadline(closing => readScript(ctx, name, definition.script, closing), deadline, signal, records, 'operation-script', 'read');
+              if (!('chosen' in answer)) break;
+            }
             if ('cancelled' in answer) throw new Error('Hiraishi request cancelled');
-            if ('deadline' in answer) return done('denied', deadlineText(deadlineMs), 'deadline', stage, 'user');
+            if ('deadline' in answer) return done('denied', deadlineText(deadlineMs, 'nothing was defined'), 'deadline', stage, 'user');
             if (answer.chosen === DEFINE) return admit(stage, 'user');
+            // Closing the dialog decides nothing to remember: only the refusal itself is the user's answer to the text.
+            if (answer.chosen !== DEFINE_CHOICES[0]) return done('denied', `The user closed the dialog without deciding on the definition ${name}. Nothing was defined.`, 'dismissed', stage, 'user');
+            remember('user');
+            state.refusedScripts.add(scriptDigest(definition.script));
             return done('denied', `The user refused the definition ${name}. Do not define it again in this session.`, 'define-denied', stage, 'user');
           };
           const cannotAsk = `The definition ${name} needs the user's decision, and this session cannot ask for one.${toCaller} Nothing was defined.`;
           if (shared.policy === 'refuse')
             return done('denied', `The auditor is not asked in this session, so the definition ${name} is refused. Do not repeat it.`, 'auditor-failure', 'auditor', 'rules');
-          if (shared.policy === 'user') return hasUser ? byUser('user', []) : done('denied', cannotAsk, 'user-required', 'user', 'rules');
+          const scriptRefused = state.refusedScripts.has(scriptDigest(definition.script));
+          const notes = scriptRefused ? ['このスクリプトは、このセッションで一度拒否した定義と同じです'] : [];
+          if (shared.policy === 'user') return hasUser ? byUser('user', [], notes) : done('denied', cannotAsk, 'user-required', 'user', 'rules');
+          // The auditor is not asked again about what it already left to the user, nor about a script the user refused:
+          // either goes to the user, and is refused where there is none.
+          if (judged?.verdict === 'unsure' || scriptRefused) {
+            if (hasUser) return byUser('auditor', judged?.findings ?? [], notes);
+            const told = repeated();
+            return done('denied', `${scriptRefused ? `The user refused a definition with this script in this session, so` : `The auditor was unsure about this definition earlier in this session, so it is not asked again and`} the definition ${name} needs the user's decision, which this session cannot ask for.${toCaller}${told} Nothing was defined.`,
+              told ? 'repeated-refused' : 'user-required', 'rules', 'rules');
+          }
           const answer = await askSessionAuditor(DEFINITION_INSTRUCTIONS, {
             request: 'define', name, ...definition, argTypes: ARG_TYPE_MEANINGS, workspace: basename(session.cwd),
           });
           if ('cancelled' in answer) throw new Error('Hiraishi request cancelled');
           if ('failure' in answer) {
-            const failed = await auditorFailed(answer.failure, answer.attempts, name, `the definition ${name}`);
+            const failed = await auditorFailed(answer.failure, answer.attempts, name, `the definition ${name}`, '定義');
             if ('cancelled' in failed) throw new Error('Hiraishi request cancelled');
             if ('denied' in failed) return done('denied', failed.denied, 'auditor-failure', 'auditor', 'rules');
             return done('unavailable', failed.unavailable, 'auditor-failure', 'auditor', 'auditor');
           }
           if (answer.decision === 'allow') return admit('auditor', 'auditor');
           if (answer.decision === 'deny') {
+            remember('auditor');
             const findings = answer.findings.slice(0, 5).map(finding => recordText(finding, 300)).filter(Boolean);
             return done('denied', `The auditor refused the definition ${name}.${findings.length ? ` Its findings: ${findings.join(' / ')}` : ''} Change the definition and define it again; the same text is refused again.`, 'define-denied', 'auditor', 'auditor');
           }
+          remember('unsure', answer.findings);
           return hasUser ? byUser('auditor', answer.findings) : done('denied', `The auditor was unsure about the definition ${name}, and this session cannot ask the user, so it is refused.${toCaller}`, 'user-required', 'auditor', 'rules');
         };
         const named = typeof fields.effect === 'string' ? /^define\s+(\S+)$/.exec(fields.effect.trim()) : null;
@@ -559,7 +647,7 @@ export function installRequest(pi: ExtensionAPI, options: {
         const parsed = parseEffect(fields.effect);
         if (!parsed) {
           records?.request('invalid', INVALID_EFFECT_TARGET, { stage: 'rules', decider: 'rules', result: 'deny', reason: 'invalid-effect' });
-          return result('denied', 'The effect could not be read. This release admits "get <host>" and "send <host>". Nothing was asked.', { reason: 'invalid-effect' });
+          return result('denied', 'The effect could not be read. This release admits "get <host>", "send <host>" and "define <name>" with a definition. Nothing was asked.', { reason: 'invalid-effect' });
         }
         const { effect, host } = parsed;
         const both = extendMinutes !== undefined && addHosts !== undefined;
@@ -853,10 +941,11 @@ export function installRequest(pi: ExtensionAPI, options: {
   const revoke = async (name: string): Promise<string> => {
     const store = options.operations;
     if (!store) return 'このセッションにはホストの操作の辞書がありません。';
+    if (!name) return '取り消す定義の名前を指定してください: /hiraishi revoke <名前>';
     if (!validName(name)) return `定義の名前ではありません: ${recordText(name, 64)}`;
-    const removed = await store.update(dictionary => { const deleted = dictionary.delete(name); return { result: deleted, write: deleted }; });
+    const removed = await store.update(dictionary => { const entry = dictionary.get(name); dictionary.delete(name); return { result: entry, write: !!entry }; });
     if (!removed) return `辞書に ${name} はありません。`;
-    options.records?.definition(name, { stage: 'user', decider: 'user', result: 'revoke' });
+    options.records?.definition(name, { stage: 'user', decider: 'user', result: 'revoke', sha256: removed.sha256 });
     return `ホストの操作 ${name} を辞書から取り消しました。全プロジェクトで使えなくなります。`;
   };
   return { owns, noteUses, noteDenials, revoke, screen: (session: SandboxSession, restore?: NetworkMode) => screenFor(session, stateFor(session), restore, options.operations) };

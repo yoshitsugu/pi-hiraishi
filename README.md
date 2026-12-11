@@ -43,6 +43,7 @@ The session working directory is readable and writable, including deletion. Ever
 | `maxNetworkMode` | The highest mode that can be reached while running. Modes are ordered `off` < `allowlist` < `http-get` < `http-all`. Defaults to `http-all`, so a person can always raise the mode. |
 | `network` | `allow` and `deny` host lists for the network (see below). Both are empty by default. |
 | `auditor` | Who judges a `get` request for a destination outside the allow list (see below). Omitted: the auditor uses the session's model and thinking. `false`: the user decides. |
+| `definitionRepeats` | When you are told that a refused definition is asked for again (see [Dictionary of host operations](#dictionary-of-host-operations)). Defaults to 3 times within 10 minutes. |
 | `maxReadOnly`<br>`maxReadWrite` | Path ceilings for requests that need no confirmation (next paragraph). |
 
 `maxReadOnly` and `maxReadWrite` grant nothing by themselves. They widen the path ceiling that `--hiraishi-grants`, `hiraishi_subagent` and a host command's `{cwd}` are checked against before a dialog. The session working directory and the configured `readOnly` and `readWrite` grants are already inside that ceiling, so requests for them need no dialog. Add an entry here to accept, without asking, a request for a path outside them. `maxReadWrite` also counts as a read ceiling.
@@ -143,7 +144,7 @@ Each call runs a child in its own sandbox.
 - `review` mode (default): `read` and `bash`, with the working directory mounted read-only. The child runs `git diff`, `git status` or any other inspection itself; a command that writes the workspace fails, and only its temporary directory and home (both discarded at the end) are writable. A command that exits non-zero comes back to the child unless a destination was refused; a refused destination, or a command that never exits, goes to the parent. A review child cannot be given `readWrite` grants. Only the files are read-only: `bash` has the network the child is given, so pass `permissions.networkMode: "off"` (a narrowing, no approval) when the review needs none.
 - `work` mode: also `write` and `edit`, and the workspace is writable.
 - A child also starts with the parent's `get` grants that are still in force (more than a second left), with the same expiry; extending them stays the parent's. A `send` grant is not passed on, nor a grant for a destination the parent's user refused, and nothing is passed on while the parent is `off`.
-- In `work` mode a child may call `hiraishi_request` for a `get` when a destination is refused. The parent's auditor decides it, the parent's quota counts it, and the grant ends with the call; the parent does not keep it. What the child's mode, lists and grants already admit needs no request, and what the rules refuse is refused as at the top level. Anything else that would need the parent or the user — a `send`, `extendMinutes`, `addHosts`, a destination the parent's user refused, an auditor escalation or failure, a full quota — is refused without a dialog, and the run ends there as `blocked` so the parent receives it. The parent's `/hiraishi` screen counts the child's destinations in the auditor's quota, but does not list the child's grants, which ended with it.
+- In `work` mode a child may call `hiraishi_request` for a `get` when a destination is refused. The parent's auditor decides it, the parent's quota counts it, and the grant ends with the call; the parent does not keep it. What the child's mode, lists and grants already admit needs no request, and what the rules refuse is refused as at the top level. A child cannot define a host operation. Anything else that would need the parent or the user — a `send`, `extendMinutes`, `addHosts`, a destination the parent's user refused, an auditor escalation or failure, a full quota — is refused without a dialog, and the run ends there as `blocked` so the parent receives it. The parent's `/hiraishi` screen counts the child's destinations in the auditor's quota, but does not list the child's grants, which ended with it.
 - A child cannot delegate recursively or change its own permissions (it can only ask for a `get` as above).
 - Choose a model with `model: { "provider": "...", "id": "..." }`. Omit it to use the parent's model. An unknown model or a provider failure stops the run without switching models. Pi handles authentication on the host; credentials never reach the sandbox.
 
@@ -280,6 +281,29 @@ A command with `"delegable": true` stays available to delegated children. The de
 - Its operations cannot use `{hiraishi}` or `{grants}`.
 - Only commands the parent still has are passed. `{grants}` cannot add names.
 - A kept command runs host programs with the child's permissions. Mark only fixed commands you are sure are safe to delegate, such as a dedicated wrapper that runs tests inside a sandbox.
+
+## Dictionary of host operations
+
+The agent can propose a host operation: a bash script that will run on the host, outside the sandbox, with your credentials. It asks `hiraishi_request` for `define <name>` with a `definition`, and an admitted definition goes into a dictionary that every project shares. Running an operation is not available yet; this release only builds the dictionary.
+
+- The dictionary is `~/.pi/agent/hiraishi/operations.json` (directory mode 0700, file mode 0600). The sandbox can neither read nor write it.
+- A name is lower-case letters, digits and hyphens, starting with a letter, at most 40 characters. A definition has a one-line `description` (at most 300 characters), a `script` (at most 16 KiB, no control characters other than tabs and line breaks), `args` (up to 16 upper-case names, each `text`, `name` or `int`, passed as environment variables), `env` (up to 16 host variable names to pass on) and `timeoutSeconds` (1 to 600, default 120).
+- Who decides:
+  - The auditor reviews the definition alone, never the agent's reason or the conversation. Allow adds it; deny refuses it; escalate asks you.
+  - With `auditor: false`, every definition is your decision.
+  - Without an interactive UI, a definition that needs you is refused. A host command child asks its own user. A subagent cannot define at all.
+- Your dialog shows a summary: the name, description, arguments, environment variables, time limit, sha256, the auditor's findings, the agent's reason, the line count of the script, and how many characters other than ASCII it holds (look-alike letters can make a host name read as another). Choose `スクリプトを読む` to read the whole script with line numbers, scrolling with ↑↓ and PgUp/PgDn; Enter or Esc returns to the dialog. The dialog closes after 300 seconds, counted from the request, and nothing is defined. Closing it without choosing defines nothing and is not remembered as a refusal.
+- A definition you or the auditor refused is refused for the rest of the session without asking anyone, whatever name it is asked under. A definition the auditor left to you is not put to the auditor again: it comes to you, and is refused where you cannot be asked. A script you refused comes to you again, not to the auditor, when only the other fields change. Any other changed definition is judged anew. When the same definition is refused again 3 times within 10 minutes, you are told once: as a warning on the screen, or, without a screen and in a host command child, in the session log and the request's result. `definitionRepeats` changes both numbers:
+
+  ```json
+  "definitionRepeats": { "count": 3, "minutes": 10 }
+  ```
+
+  `count` is a whole number from 1 to 100 and `minutes` a number above 0 and at most 1440. It is configuration only: `--hiraishi-grants` cannot set it.
+- A name in the dictionary is never replaced. Asking for the same definition again changes nothing; another definition under that name is refused. `/hiraishi` lists the dictionary, and `/hiraishi revoke <name>` removes a definition for every project.
+- Each entry stores the sha256 of its whole definition. An entry whose definition is edited by hand no longer matches it, and the dictionary is then unreadable: nothing is defined or revoked until you repair or remove the file. Sessions write the file under a lock; a lock older than 30 seconds is not taken over, and the error names the file to remove when no pi session is changing the dictionary.
+- The session log records each decision with the name, and with the sha256 once the definition could be read; never the script.
+- The descriptions in the dictionary are part of the tool's description in every project, from the next session or `/reload`.
 
 ## Command-line grants
 

@@ -132,6 +132,8 @@ test('grants cannot expose session internals, HOME, or pi state, including alias
     const p=runtimePolicy({...input,config:validateConfig({readOnly:[`${root}/agent/skills`]})});
     assert(p.credentials?.files?.some(f=>f.path===`${root}/agent/models.json`));
     assert(p.credentials?.files?.some(f=>f.path===`${root}/agent/sessions`));
+    // The dictionary of host operations, its lock and its temporary files: the whole directory, not only the file.
+    assert(p.credentials?.files?.some(f=>f.path===`${root}/agent/hiraishi`));
   } finally {if(previous===undefined)delete process.env.HOME;else process.env.HOME=previous;rmSync(root,{recursive:true,force:true});}
 });
 
@@ -724,6 +726,7 @@ test('the auditor is configured once and a caller cannot name the judge', () => 
     assert.throws(() => validateConfig({ auditor: bad }), /auditor/, JSON.stringify(bad));
   // The judge is configuration-only: a child may not choose who approves its own request.
   assert.throws(() => parseGrants(JSON.stringify({ auditor: false })), /configuration-only/);
+  assert.throws(() => parseGrants(JSON.stringify({ definitionRepeats: { count: 100 } })), /configuration-only/);
   // A caller's grants never replace it, and the session keeps the configured one.
   const configured = validateConfig({ auditor: { thinking: 'high' } });
   assert.deepEqual(mergeGrants(configured, { readOnly: ['/tmp'] }).auditor, { thinking: 'high' });
@@ -921,4 +924,12 @@ test('a destination the parent refused is closed unless this session holds a gra
   // The deny list wins over an inherited refusal, and a session refusal is distinguished from both.
   assert.equal((networkVerdict({ ...base, deny: ['inherited.invalid'] }) as any).code, 'deny-list');
   assert.equal((networkVerdict({ ...base, deniedHosts: ['inherited.invalid'] }) as any).code, 'user-denied');
+});
+
+test('when a refused definition is reported is configuration, with defaults for what it leaves out', () => {
+  assert.deepEqual(validateConfig({ definitionRepeats: {} }).definitionRepeats, { count: 3, minutes: 10 });
+  assert.deepEqual(validateConfig({ definitionRepeats: { count: 5, minutes: 0.5 } }).definitionRepeats, { count: 5, minutes: 0.5 });
+  for (const bad of [null, [], 3, { count: 0 }, { count: 1.5 }, { count: 101 }, { minutes: 0 }, { minutes: 1441 }, { minutes: '10' }, { window: 10 }])
+    assert.throws(() => validateConfig({ definitionRepeats: bad }), /definitionRepeats/, JSON.stringify(bad));
+  assert.deepEqual(mergeGrants(validateConfig({ definitionRepeats: { count: 4 } }), { readOnly: ['/tmp'] }).definitionRepeats, { count: 4, minutes: 10 });
 });
