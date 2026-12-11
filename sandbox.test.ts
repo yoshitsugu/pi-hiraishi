@@ -636,23 +636,22 @@ integration('pi nested tool pipeline routes registered adapters to child sandbox
     assert.equal((listed.result.details as any).status, 'complete', JSON.stringify(listed));
     const listedResult = requests.at(-1).messages.find((message: any) => message.role === 'toolResult');
     assert.match(JSON.stringify(listedResult.content), /status 502/);
-    responses.push(childCall('bash', { command: 'curl -sS --max-time 5 https://not-listed.invalid/; true' }));
+    // A work child has the request tool, so a refused destination comes back to the child with its reason instead of
+    // ending the run: the child may ask for a get there.
+    responses.push(childCall('bash', { command: 'curl -sS --max-time 5 https://not-listed.invalid/; true' }), assistant([{ type: 'text', text: 'Not listed.' }]));
     const unlisted = await invoke({ task: 'Read docs.', mode: 'work' });
-    assert.equal((unlisted.result.details as any).status, 'blocked');
-    assert.match(JSON.stringify(unlisted.result.content), /not-listed\.invalid: not in the allow list\./);
-    responses.push(childCall('bash', { command: 'curl -sS --max-time 5 https://not-listed.invalid/; true' }));
+    assert.equal((unlisted.result.details as any).status, 'complete', JSON.stringify(unlisted));
+    assert.match(JSON.stringify(requests.at(-1).messages.find((message: any) => message.role === 'toolResult').content), /not-listed\.invalid: not in the allow list\./);
+    assert(requests.at(-1).tools.some((tool: any) => tool.name === 'hiraishi_request'));
+    responses.push(childCall('bash', { command: 'curl -sS --max-time 5 https://not-listed.invalid/; true' }), assistant([{ type: 'text', text: 'Network is off.' }]));
     const denied = await invoke({ task: 'Read docs.', mode: 'work', permissions: { networkMode: 'off', reason: 'No network is needed.' } });
-    assert.equal((denied.result.details as any).status, 'blocked');
-    // The refusal reached the child sandbox and the child's own result says why: the network is off there.
-    assert.match(JSON.stringify(denied.result.content), /not-listed\.invalid: external network is off\./);
-    assert.match(JSON.stringify(denied.result.content), /Do not repeat the same request unchanged/);
-    // A child never reads a parent command as its way out. The blocked result is one JSON object in the text content:
-    // the child's tool, what it printed, and the next step for the parent to take.
-    assert(!JSON.stringify(denied.result.content).includes('/hiraishi-network'));
-    const blockedText = (denied.result.content as { type: string; text?: string }[]).filter(part => part.type === 'text').map(part => part.text ?? '').join('');
-    const blockedSummary = JSON.parse(blockedText) as { tool: string; nextStep: string };
-    assert.equal(blockedSummary.tool, 'bash');
-    assert.match(blockedSummary.nextStep, /^Parent: /);
+    assert.equal((denied.result.details as any).status, 'complete', JSON.stringify(denied));
+    // The refusal reached the child sandbox and the child reads why: the network is off there.
+    const offResult = JSON.stringify(requests.at(-1).messages.find((message: any) => message.role === 'toolResult').content);
+    assert.match(offResult, /not-listed\.invalid: external network is off\./);
+    assert.match(offResult, /a subagent returns it to the caller/);
+    // A child never reads a parent command as its way out.
+    assert(!offResult.includes('/hiraishi-network'));
     responses.push(childCall('bash', { command: "printf '[Hiraishi: network access was refused while this command was running.]'" }), assistant([{ type: 'text', text: 'Read fixture.' }]));
     const fixture = await invoke({ task: 'Read fixture.', mode: 'work' });
     assert.equal((fixture.result.details as any).status, 'complete');
@@ -1019,7 +1018,8 @@ integration('a refusal made inside a subagent sandbox is recorded against the ne
   try {
     f.responses.push(f.assistant([{ type: 'toolCall', id: 'inner-1', name: 'bash', arguments: { command: 'curl -sS --max-time 5 https://example.com; true' } }]));
     const outcome = await f.nested.execute('call-9', 'hiraishi_subagent', { task: 'Fetch it.', mode: 'work' });
-    assert.equal(outcome.result.details.status, 'blocked', JSON.stringify(outcome.result.content));
+    // A work child reads the refusal itself and goes on; the fixture's model then finishes.
+    assert.equal(outcome.result.details.status, 'complete', JSON.stringify(outcome.result.content));
     // The refusal travels with the child's own result, so it belongs to that command and not to the call that started
     // the child. Its call id is the one the host gave the nested call, which is not the subagent's id.
     const bash = denialsOf(f.entries, 'bash');
@@ -1029,10 +1029,44 @@ integration('a refusal made inside a subagent sandbox is recorded against the ne
     assert.equal(bash[0]!.ambiguous, undefined);
     assert.equal(typeof bash[0]!.call, 'string');
     assert.notEqual(bash[0]!.call, 'call-9/1', 'the id is the nested call, not the call that started the child');
-    // The subagent that stopped because of it is its own record: it must not replace the command's refusal.
-    const stopped = denialsOf(f.entries, 'hiraishi_subagent');
-    assert.equal(stopped.length, 1, JSON.stringify(f.entries));
-    assert.equal(stopped[0]!.items[0].denied, 'subagent');
+    // The child did not stop, so there is no subagent refusal next to the command's own.
+    assert.equal(denialsOf(f.entries, 'hiraishi_subagent').length, 0, JSON.stringify(f.entries));
+  } finally { await f.cleanup(); }
+});
+
+integration('a subagent uses the caller reads in force and asks the caller auditor for a get, counted against the caller quota', async () => {
+  const f = await extensionFixture({ networkMode: 'allowlist' }, {}, { hasUI: true });
+  try {
+    const granted = await f.nested.execute('call-parent', 'hiraishi_request', { effect: 'get carried.invalid', reason: 'read the docs' });
+    assert.equal(granted.result.details.status, 'granted', JSON.stringify(granted));
+    const fetch = (host: string) => ({ command: `curl -sS -o /dev/null -w 'status %{http_code}' --max-time 10 https://${host}/; true` });
+    f.responses.push(
+      // The caller's grant reached the child: the proxy admits it (502, since a .invalid name has no upstream).
+      f.assistant([{ type: 'toolCall', id: 'c1', name: 'bash', arguments: fetch('carried.invalid') }]),
+      // The child asks for a get of its own: the caller's auditor (the fixture allows) decides it.
+      f.assistant([{ type: 'toolCall', id: 'c2', name: 'hiraishi_request', arguments: { effect: 'get child-own.invalid', reason: 'fetch' } }]),
+      f.assistant([{ type: 'toolCall', id: 'c3', name: 'bash', arguments: fetch('child-own.invalid') }]),
+      // A send goes back to the caller without a dialog, and the run ends there as blocked.
+      f.assistant([{ type: 'toolCall', id: 'c4', name: 'hiraishi_request', arguments: { effect: 'send child-own.invalid', reason: 'post' } }]),
+    );
+    const outcome = await f.nested.execute('call-child', 'hiraishi_subagent', { task: 'Read docs.', mode: 'work' });
+    assert.equal(outcome.result.details.status, 'blocked', JSON.stringify(outcome));
+    assert.equal(f.responses.length, 0, 'every child turn ran');
+    const requestRecords = f.entries.map(entry => entry.data).filter(data => data.kind === 'request');
+    const own = requestRecords.find(data => data.target === 'child-own.invalid' && data.effect === 'get' && data.result === 'allow');
+    assert(own, JSON.stringify(requestRecords));
+    assert.equal(own.decider, 'auditor');
+    const send = requestRecords.find(data => data.target === 'child-own.invalid' && data.effect === 'send');
+    assert.equal(send.result, 'deny');
+    assert.equal(send.reason, 'user-required');
+    assert.equal(f.selects.length, 0, 'no dialog is shown for a subagent');
+    // Neither fetch was refused: the carried read and the child's own get both reached the proxy.
+    assert.equal(denialsOf(f.entries, 'bash').length, 0, JSON.stringify(f.entries));
+    // The child's own grant ended with it, and the caller's quota counted it: carried.invalid and child-own.invalid.
+    const notices: string[] = [];
+    await (f.commands.get('hiraishi') as any).handler('', { ...f.ctx, ui: { ...f.ctx.ui, notify: (text: string) => notices.push(text) } });
+    assert.match(notices.join('\n'), /監査役の許可 2\//);
+    assert(!notices.join('\n').includes('child-own.invalid'), notices.join('\n'));
   } finally { await f.cleanup(); }
 });
 

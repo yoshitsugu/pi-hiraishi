@@ -16,6 +16,7 @@ export type OpenSubagentSandbox = (ctx: ExtensionToolContext, permissions: Subag
 export class SubagentSandboxes {
   private scope = new AsyncLocalStorage<SandboxSession>();
   private children = new Set<SandboxSession>();
+  private callers = new WeakMap<SandboxSession, SandboxSession>();
   private create: (parent: SandboxSession, config: Config, cwd: string) => SandboxSession;
   private onDenial?: (child: SandboxSession, denial: NetworkDenial) => void;
   constructor(create = (parent: SandboxSession, config: Config, cwd: string) => new SandboxSession(cwd, parent.configPath, config, parent.agentDir, true, config.maxNetworkMode),
@@ -30,6 +31,9 @@ export class SubagentSandboxes {
     if (child.status !== 'ready') throw new Error('Subagent sandbox is unavailable');
     return child;
   }
+
+  /** The session that started this one in process, if it is a subagent's. */
+  callerOf(session: SandboxSession): SandboxSession | undefined { return this.callers.get(session); }
 
   async open(parent: SandboxSession, ctx: ExtensionToolContext, permissions: SubagentPermissions, signal: AbortSignal, workspaceCwd?: string) {
     const { workspace, denyRead, ...grants } = permissions;
@@ -47,6 +51,18 @@ export class SubagentSandboxes {
     };
     const child = this.create(parent, config, cwd);
     child.onDenial = denial => this.onDenial?.(child, denial);
+    this.callers.set(child, parent);
+    // The caller's reads in force reach the child with the same expiry; extending them stays the caller's. A send stays
+    // the caller's too: it is the user's decision for the caller's work. Nothing is carried while the caller is off (off
+    // stops its grants), and no row for a destination the caller's user refused: such a row can outlive the refusal, and
+    // in the child an inherited refusal yields to a grant. The second of slack keeps a row that runs out between the
+    // listing and the copy from making grantNetwork throw.
+    if (parent.mode !== 'off') {
+      const refused = new Set(parent.deniedHosts());
+      for (const grant of parent.activeGrants(Date.now() + 1000)) {
+        if (grant.effect === 'get' && !refused.has(grant.host)) child.grantNetwork(grant.host, grant.expiresAt, 'get', 'user');
+      }
+    }
     this.children.add(child);
     const close = async () => {
       signal.removeEventListener('abort', cancel);

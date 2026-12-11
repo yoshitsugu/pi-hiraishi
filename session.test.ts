@@ -157,7 +157,7 @@ test('a bash call that fails still reports the grant that ends soon, and a deleg
   };
   const shared: string[] = [];
   await createOperations(delegated as unknown as SandboxSession).bash.exec('curl https://x.example', '/tmp', { onData: data => { shared.push(data.toString()); }, timeout: 5 });
-  assert.match(shared.join(''), /If this session has hiraishi_request, ask it for the destination there: your auditor decides a get, and your user decides a send; otherwise return the blocked operation and the permission it needs to the caller\./);
+  assert.match(shared.join(''), /If this session has hiraishi_request, ask it for the destination there: the auditor decides a get, and a send is a user's decision \(a subagent returns it to the caller\); otherwise return the blocked operation and the permission it needs to the caller\./);
 });
 
 test('a bash result carries the refusals that belonged to no command even when the command was admitted', async () => {
@@ -189,7 +189,7 @@ test('an error result in a child session ends with the line that sends the work 
     unattributed: new Map([['k', { kind: 'network', target: 'x.example', code: 'not-listed', count: 1 }]]), cleanup: () => {} });
   routeRunnerMessage({ type: 'result', id: 1, error: 'Tool execution cancelled' }, { pending, processes: new Map<number, number>(), delegated: true });
   assert.match(message, /x\.example: not in the allow list/);
-  assert.match(message, /If this session has hiraishi_request, ask it for the destination there: your auditor decides a get, and your user decides a send; otherwise return the blocked operation and the permission it needs to the caller\./);
+  assert.match(message, /If this session has hiraishi_request, ask it for the destination there: the auditor decides a get, and a send is a user's decision \(a subagent returns it to the caller\); otherwise return the blocked operation and the permission it needs to the caller\./);
 });
 
 test('a tool result takes the refusals that belonged to no command at the end of its content', () => {

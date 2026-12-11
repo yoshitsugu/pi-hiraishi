@@ -200,7 +200,7 @@ export default function hiraishi(pi: ExtensionAPI) {
     },
     records,
   });
-  const request = installRequest(pi, { session: ctx => current(ctx), records });
+  const request = installRequest(pi, { session: ctx => current(ctx), caller: active => children.callerOf(active), records });
   pi.on('tool_call', (event, ctx) => {
     // The call never reaches a tool body, so its attribution comes from this event alone.
     const command = event.toolName === 'bash' ? commandOf(event.input) : undefined;

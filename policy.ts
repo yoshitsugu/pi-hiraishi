@@ -68,7 +68,8 @@ export const QUOTA_STEP_LIMIT = 20;
 /**
  * The most refusals a parent may carry to a child. The list travels inside one argv element, and Linux caps a single
  * argument at MAX_ARG_STRLEN (128 KiB): 400 host names of the longest legal length (253 characters) plus quoting stay
- * under 105 KiB, leaving room for the rest of {grants}. The bridge and the parser share this number; longer stops the child.
+ * under 105 KiB, leaving room for the rest of {grants}. The bridge counts the refused and the send-refused destinations
+ * together against it; the parser holds each list to it. Longer stops the child.
  */
 export const INHERITED_LIST_LIMIT = 400;
 const isLiteralAbsolute = (path: string) => path.length <= 4096 && !/[\x00-\x1f\x7f*?[\]{}]/.test(path);
@@ -441,10 +442,10 @@ function validateHostList(value: unknown, name: string, limit = HOST_LIST_LIMIT)
 }
 export const NETWORK_DENIAL_GUIDANCE = 'When sandbox network access is denied, choose one: go on without the destination; add the host to network.allow in the configuration; ask hiraishi_request for the host (get for reads, which the auditor decides, or send for any method, which the user decides); or raise the session network mode (/hiraishi-network allowlist for the listed hosts, http-get for any public host with GET and HEAD, http-all for any host and method). The user changes the mode and the configuration; never change permissions yourself, and do not repeat the same request unchanged. Forms no mode opens stay refused whatever the mode: IP literals, localhost and single-label names, network.deny, a GET or HEAD with a body, CONNECT tunnels and upgrades. Do not ask for a mode change for those.';
 
-// A child started by a caller may or may not carry hiraishi_request: an in-process child has no request tool, a host
-// command child runs this extension and does. Both sentences are built from the two fragments below, so the guidance
-// without a refusal and the closing of a refusal report cannot disagree about which route a child has.
-const childHasRequest = 'If this session has hiraishi_request, ask it for the destination there: your auditor decides a get, and your user decides a send';
+// A child started by a caller may or may not carry hiraishi_request: a review subagent has no request tool, a work
+// subagent and a host command child do. Both sentences are built from the two fragments below, so the guidance without a
+// refusal and the closing of a refusal report cannot disagree about which route a child has.
+const childHasRequest = 'If this session has hiraishi_request, ask it for the destination there: the auditor decides a get, and a send is a user\'s decision (a subagent returns it to the caller)';
 const childNoRequest = 'return the blocked operation and the permission it needs to the caller';
 export const SUBAGENT_NETWORK_DENIAL_GUIDANCE = `Network access was denied in a session that was started by a caller. ${childHasRequest} instead of repeating the command. Otherwise ${childNoRequest}. The mode and the configuration are the caller user's decisions. Forms no mode opens (IP literals, localhost and single-label names, network.deny, a body on GET or HEAD, CONNECT tunnels, upgrades) stay refused; do not request a mode change for them.`;
 export const networkDenialGuidance = (delegated = false) => delegated ? SUBAGENT_NETWORK_DENIAL_GUIDANCE : NETWORK_DENIAL_GUIDANCE;

@@ -360,13 +360,59 @@ test('cancellation during permission choice prevents sandbox startup', async () 
   assert.equal(opened, false);
 });
 
-test('network denials return to the parent even when a shell command exits successfully', async () => {
+test('without the request tool, network denials return to the parent even when a shell command exits successfully', async () => {
   const h = harness([response([call('bash', { command: 'read-docs; true' })], 'toolUse')]);
   h.ctx.executeTool = async () => ({ isError: false, result: { content: [text('[Hiraishi: network access was refused while this command was running.]')], details: { networkDenied: true } } }) as any;
   const result = await runSubagent({ task: 'Read docs.', mode: 'work' }, h.ctx, () => true);
   assert.equal(result.details.status, 'blocked');
   assert.match(result.content[0]!.text, /permissions.approval=user/);
   assert.equal(h.requests.length, 1);
+});
+
+test('a work child with the request tool reads a network refusal itself and may ask for a get; a review child has no request tool', async () => {
+  const h = harness([
+    response([call('bash', { command: 'read-docs; true' })], 'toolUse'),
+    response([call('hiraishi_request', { effect: 'get docs.invalid', reason: 'read' })], 'toolUse'),
+    response([text('Done.')]),
+  ]);
+  (h.ctx.tools as unknown[]).push({ name: 'hiraishi_request', description: 'request', parameters: { type: 'object', properties: {} } });
+  h.ctx.executeTool = (async (name: string, args: unknown, options: unknown) => {
+    h.forwarded.push({ name, args, options });
+    return name === 'bash'
+      ? { isError: false, result: { content: [text('[Hiraishi: network access was refused while this command was running.]')], details: { networkDenied: true } } }
+      : { isError: false, result: { content: [text('granted')], details: { status: 'granted' } } };
+  }) as any;
+  const result = await runSubagent({ task: 'Read docs.', mode: 'work' }, h.ctx, () => true);
+  assert.equal(result.details.status, 'complete', JSON.stringify(result));
+  assert.deepEqual(h.forwarded.map(entry => entry.name), ['bash', 'hiraishi_request']);
+  assert(h.requests[0]!.context.tools.some((tool: { name: string }) => tool.name === 'hiraishi_request'));
+  assert.match(h.requests[0]!.context.systemPrompt, /the parent's auditor decides it and counts it against the parent's quota/);
+  assert.match(h.requests[1]!.context.messages.at(-1).content[0].text, /network access was refused/);
+  const review = harness([response([text('Reviewed.')])]);
+  (review.ctx.tools as unknown[]).push({ name: 'hiraishi_request', description: 'request', parameters: { type: 'object', properties: {} } });
+  await runSubagent({ task: 'Review.' }, review.ctx, () => true);
+  assert(!review.requests[0]!.context.tools.some((tool: { name: string }) => tool.name === 'hiraishi_request'));
+  assert.doesNotMatch(review.requests[0]!.context.systemPrompt, /hiraishi_request/);
+});
+
+test('a refused command that exits non-zero still comes back to a work child, and a request only the caller can resolve ends the run as blocked', async () => {
+  const h = harness([
+    response([call('bash', { command: 'curl https://docs.invalid/' })], 'toolUse'),
+    response([call('hiraishi_request', { effect: 'send docs.invalid', reason: 'post' })], 'toolUse'),
+  ]);
+  (h.ctx.tools as unknown[]).push({ name: 'hiraishi_request', description: 'request', parameters: { type: 'object', properties: {} } });
+  h.ctx.executeTool = (async (name: string, args: unknown, options: unknown) => {
+    h.forwarded.push({ name, args, options });
+    // A connection refused at connect time makes curl exit non-zero, which pi's bash returns as an error result.
+    return name === 'bash'
+      ? { isError: true, result: { content: [text('[Hiraishi: network access was refused while this command was running.]')], details: { networkDenied: true } } }
+      : { isError: false, result: { content: [text('needs the user. Return it to the caller.')], details: { status: 'denied', reason: 'user-required' } } };
+  }) as any;
+  const result = await runSubagent({ task: 'Post docs.', mode: 'work' }, h.ctx, () => true);
+  assert.deepEqual(h.forwarded.map(entry => entry.name), ['bash', 'hiraishi_request']);
+  assert.equal(result.details.status, 'blocked', JSON.stringify(result));
+  assert.equal(JSON.parse(result.content[0]!.text).tool, 'hiraishi_request');
+  assert.equal(h.requests.length, 2);
 });
 
 test('sandbox setup failures preserve the reason and teardown failures cannot report success', async () => {

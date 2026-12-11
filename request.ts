@@ -215,7 +215,6 @@ export function parseAuditorAnswer(text: string): Decision | undefined {
   return decision;
 }
 
-const canAskUser = (ctx: ExtensionToolContext, session: SandboxSession) => ctx.hasUI && !session.delegated;
 const dialogTitle = (effect: Effect['effect'], host: string, session: SandboxSession, reason: string) => effect === 'send'
   ? [`通信: send https://${host}/（すべてのメソッド。リモートを変えうる）`,
     // A send grant is the user's decision, and it is not capped by the session's mode ceiling the way a mode change is.
@@ -329,7 +328,12 @@ const screenFor = (session: SandboxSession, state: RequestState, restore: Networ
   return lines.join('\n');
 };
 
-export function installRequest(pi: ExtensionAPI, options: { session: (ctx: ExtensionToolContext) => SandboxSession; records?: Records; deadlineMs?: number }) {
+export function installRequest(pi: ExtensionAPI, options: {
+  session: (ctx: ExtensionToolContext) => SandboxSession;
+  /** The session that started this one in process (a subagent's caller): its auditor and quota decide this one's gets. */
+  caller?: (session: SandboxSession) => SandboxSession | undefined;
+  records?: Records; deadlineMs?: number;
+}) {
   const owns = (info: ToolInfo | undefined) => !!info && info.name === REQUEST_TOOL && info.parameters === parameters &&
     info.sourceInfo.source !== 'builtin' && info.sourceInfo.path === pi.getAllTools().find(tool => tool.name === 'read')?.sourceInfo.path;
 
@@ -341,6 +345,16 @@ export function installRequest(pi: ExtensionAPI, options: { session: (ctx: Exten
       if (!owns(pi.getAllTools().find(tool => tool.name === REQUEST_TOOL))) throw new Error('Hiraishi request tool was replaced; execution refused');
       const session = options.session(ctx);
       const state = stateFor(session);
+      // A subagent asks through its caller: the caller's auditor judges, the caller's quota counts, and the caller's choice
+      // after an auditor failure holds. The grant itself is the subagent's and ends with it. Nothing here reaches a user.
+      const caller = options.caller?.(session);
+      const judge = caller ?? session;
+      const shared = stateFor(judge);
+      // Who answers when the rules and the auditor leave a choice. A subagent has no user at all; a host command child has
+      // its own user for a send and a reasoned re-ask, and for nothing else.
+      const hasUser = ctx.hasUI && !caller;
+      const canAsk = hasUser && !session.delegated;
+      const toCaller = caller ? ' Return it to the caller.' : '';
       const records = options.records;
       records?.enter(id, REQUEST_TOOL);
       try {
@@ -378,10 +392,13 @@ export function installRequest(pi: ExtensionAPI, options: { session: (ctx: Exten
           return denied(text, { reason: reasonText, stage, decider });
         };
         const grant = (stage: Stage, decider: Decider) => {
+          // A subagent stopped while its caller's auditor was answering has nothing to hold the grant: the quota is not spent
+          // and no allow is recorded for it.
+          if (caller && session.status !== 'ready') throw new Error('Hiraishi request cancelled');
           const expiresAt = Date.now() + (minutes ?? DEFAULT_MINUTES) * 60_000;
           session.grantNetwork(host, expiresAt, effect, decider === 'auditor' ? 'auditor' : 'user');
           // The quota counts the destinations the auditor admitted, once each; a user's allow is not the auditor's.
-          countAdmission(state.quota, effect, host, decider);
+          countAdmission(shared.quota, effect, host, decider);
           records?.request(effect, host, { stage, decider, result: 'allow', reason: decider, expiresAt });
           return result('granted', grantedText(effect, host, expiresAt), { effect, host, expiresAt, stage, decider });
         };
@@ -389,6 +406,8 @@ export function installRequest(pi: ExtensionAPI, options: { session: (ctx: Exten
         // A marker belongs to a get, one at a time. A send is never extended and has no quota: it is the user's decision.
         if (both || (effect === 'send' && (extendMinutes !== undefined || addHosts !== undefined)))
           return deny('The extend and quota markers belong to a get request, and one request carries at most one of them. Nothing was asked.', 'invalid-marker', 'rules', 'rules');
+        if (caller && marker)
+          return deny(`A subagent cannot ${marker === 'extend' ? 'extend a grant' : 'add destinations'}: that changes what its caller holds. Return the request to the caller. Nothing was asked.`, 'caller-only', 'rules', 'rules');
 
         const inherited = session.config.deniedHosts;
         const verdict = networkVerdict({
@@ -410,7 +429,7 @@ export function installRequest(pi: ExtensionAPI, options: { session: (ctx: Exten
 
         // The user decides an effect: allow makes the grant, and a refusal is remembered for the session.
         const userDecides = async (stage: Stage) => {
-          // A send reaches this session's own user even when a caller started it: that user is the one who answers here.
+          // A send reaches this session's own user even in a host command child: that user is the one who answers here.
           const answer = await askByDeadline(ctx, dialogTitle(effect, host, session, reason), effect === 'send' ? SEND_CHOICES : GET_CHOICES,
             deadline, signal, records, effect === 'send' ? 'network-send' : 'network-get');
           if ('cancelled' in answer) throw new Error('Hiraishi request cancelled');
@@ -429,7 +448,7 @@ export function installRequest(pi: ExtensionAPI, options: { session: (ctx: Exten
 
         // The auditor for one session: its model, its thinking level, and the failure that is not a decision.
         const askSessionAuditor = async (payload: Record<string, unknown>): Promise<Answer> => {
-          const auditorConfig = session.config.auditor || undefined;
+          const auditorConfig = judge.config.auditor || undefined;
           const model = auditorConfig?.provider !== undefined && auditorConfig.id !== undefined
             ? ctx.modelRegistry.find(auditorConfig.provider, auditorConfig.id)
             : ctx.model;
@@ -443,9 +462,9 @@ export function installRequest(pi: ExtensionAPI, options: { session: (ctx: Exten
         const auditorFailed = async (failure: Failure, attempts: number, target: string, subject: string): Promise<FailureOutcome> => {
           records?.auditor(target, failure, attempts);
           const failed = `The auditor could not judge ${subject} (${failure}).`;
-          if (!canAskUser(ctx, session)) return { denied: `${failed} This session cannot ask the user, so it is refused. Do not repeat it.` };
-          if (!state.asked) {
-            state.asked = true;
+          if (!canAsk) return { denied: `${failed} This session cannot ask the user, so it is refused. Do not repeat it.${toCaller}` };
+          if (!shared.asked) {
+            shared.asked = true;
             const asked = Date.now();
             let choice: string | undefined;
             try {
@@ -454,7 +473,7 @@ export function installRequest(pi: ExtensionAPI, options: { session: (ctx: Exten
               records?.dialog('auditor-failure', choice ?? 'none', Date.now() - asked, 'view');
             }
             if (signal?.aborted) return { cancelled: true as const };
-            state.policy = choice === '監査役で再試行する' ? 'auditor' : choice === 'このセッションでは利用者のダイアログで受け持つ' ? 'user' : 'refuse';
+            shared.policy = choice === '監査役で再試行する' ? 'auditor' : choice === 'このセッションでは利用者のダイアログで受け持つ' ? 'user' : 'refuse';
           }
           return { unavailable: `${failed} The request was not decided; ask again later.` };
         };
@@ -471,6 +490,8 @@ export function installRequest(pi: ExtensionAPI, options: { session: (ctx: Exten
           // A destination the parent's user refused is bounced once here too, so a send cannot be the way around the
           // refusal the parent's user made: the reasoned re-ask is this session's user's decision.
           if (verdict.code === 'inherited') {
+            // Only a user reopens what a user refused, and a subagent has none: no bounce, no second try.
+            if (caller) return deny(`Sending to https://${host}/ was refused by the caller's user; only that user can reopen it.${toCaller} Nothing was sent.`, 'user-required', 'user', 'rules');
             if (!state.bounced.has(host)) {
               state.bounced.add(host);
               return deny(`Sending to https://${host}/ was refused by the user in the session that started this one. If it is still needed, ask again with a reason: this session's user decides that request.`, 'inherited', 'user', 'rules');
@@ -478,8 +499,8 @@ export function installRequest(pi: ExtensionAPI, options: { session: (ctx: Exten
             if (!reason.trim())
               return deny(`Sending to https://${host}/ was refused by the parent's user. Ask again with a reason if it is still needed.`, 'inherited', 'user', 'rules');
           }
-          if (!ctx.hasUI)
-            return deny(`Sending to https://${host}/ needs the user's decision, and this session cannot ask for one. Nothing was sent.`, 'user-required', 'user', 'rules');
+          if (!hasUser)
+            return deny(`Sending to https://${host}/ needs the user's decision, and this session cannot ask for one.${toCaller} Nothing was sent.`, 'user-required', 'user', 'rules');
           return userDecides('user');
         }
 
@@ -490,14 +511,15 @@ export function installRequest(pi: ExtensionAPI, options: { session: (ctx: Exten
         // A destination the parent's user refused: the first request is bounced, a reasoned one this session's user
         // decides. The auditor is never asked for it, and a grant made here opens it from then on.
         if (!verdict.allow && verdict.code === 'inherited') {
+          if (caller) return deny(`GET https://${host}/ was refused by the caller's user; only that user can reopen it.${toCaller} Nothing was sent.`, 'user-required', 'user', 'rules');
           if (!state.bounced.has(host)) {
             state.bounced.add(host);
             return deny(`GET https://${host}/ was refused by the user in the session that started this one. If it is still needed, ask again with a reason: this session's user decides that request.${marker ? ` ${markerText(marker)}` : ''}`, 'inherited', 'user', 'rules');
           }
           if (!reason.trim())
             return deny(`GET https://${host}/ was refused by the parent's user. Ask again with a reason if it is still needed.${marker ? ` ${markerText(marker)}` : ''}`, 'inherited', 'user', 'rules');
-          if (!ctx.hasUI)
-            return deny(`GET https://${host}/ needs the user's decision, and this session cannot ask for one. Nothing was sent.`, 'user-required', 'user', 'rules');
+          if (!hasUser)
+            return deny(`GET https://${host}/ needs the user's decision, and this session cannot ask for one.${toCaller} Nothing was sent.`, 'user-required', 'user', 'rules');
           return userDecides('user');
         }
 
@@ -510,12 +532,12 @@ export function installRequest(pi: ExtensionAPI, options: { session: (ctx: Exten
 
         const decideGet = async (note = ''): Promise<Result> => {
           let outcome: Result;
-          if (state.policy === 'refuse')
+          if (shared.policy === 'refuse')
             outcome = deny(`The auditor is not asked in this session, so GET https://${host}/ is refused. Do not repeat it.`, 'auditor-failure', 'auditor', 'rules');
-          else if (state.policy === 'user')
-            outcome = canAskUser(ctx, session)
+          else if (shared.policy === 'user')
+            outcome = canAsk
               ? await userDecides('user')
-              : userRequired('user', `GET https://${host}/ needs the user's decision, and this session cannot ask for one. Nothing was sent.`);
+              : userRequired('user', `GET https://${host}/ needs the user's decision, and this session cannot ask for one.${toCaller} Nothing was sent.`);
           else {
             const payload = { request: 'get', host, workspace: basename(session.cwd), granted: [...new Set(session.activeGrants().filter(entry => entry.effect === 'get').map(entry => entry.host))] };
             const answer = await askSessionAuditor(payload);
@@ -530,9 +552,9 @@ export function installRequest(pi: ExtensionAPI, options: { session: (ctx: Exten
               }
             } else if (answer.decision === 'allow') outcome = grant('auditor', 'auditor');
             else if (answer.decision === 'deny') outcome = deny(`The auditor refused GET https://${host}/. Do not repeat the same request; choose another way or ask the user.`, 'auditor-denied', 'auditor', 'auditor');
-            else outcome = canAskUser(ctx, session)
+            else outcome = canAsk
               ? await userDecides('auditor')
-              : userRequired('auditor', `The auditor was unsure about GET https://${host}/, and this session cannot ask the user, so it is refused.`);
+              : userRequired('auditor', `The auditor was unsure about GET https://${host}/, and this session cannot ask the user, so it is refused.${toCaller}`);
           }
           return note ? withNote(outcome, note) : outcome;
         };
@@ -578,10 +600,10 @@ export function installRequest(pi: ExtensionAPI, options: { session: (ctx: Exten
             if (answer.chosen === EXTEND) return apply(stage, 'user');
             return refuse(`The user refused extending GET https://${host}/ in this session. The grant keeps its expiry; do not ask to extend it again.`, 'extend-denied', stage, 'user');
           };
-          if (state.policy === 'refuse')
+          if (shared.policy === 'refuse')
             return refuse(`The auditor is not asked in this session, so extending GET https://${host}/ is refused. The grant keeps its expiry. Do not repeat it.`, 'auditor-failure', 'auditor', 'rules');
-          if (state.policy === 'user')
-            return canAskUser(ctx, session) ? byUser('user') : refuse(`Extending GET https://${host}/ needs the user's decision, and this session cannot ask for one. The grant keeps its expiry.`, 'user-required', 'user', 'rules');
+          if (shared.policy === 'user')
+            return canAsk ? byUser('user') : refuse(`Extending GET https://${host}/ needs the user's decision, and this session cannot ask for one. The grant keeps its expiry.`, 'user-required', 'user', 'rules');
           const answer = await askSessionAuditor({
             request: 'extend', host, workspace: basename(session.cwd), minutes: extendMinutes, claim,
             use: useOf(state, host), expiresAt: row ? new Date(row.expiresAt).toISOString() : null,
@@ -597,7 +619,7 @@ export function installRequest(pi: ExtensionAPI, options: { session: (ctx: Exten
           if (answer.decision === 'allow') return apply('auditor', 'auditor');
           if (answer.decision === 'deny')
             return refuse(`The auditor refused extending GET https://${host}/: the reason did not match this session's record. The grant keeps its expiry and no new grant was made. Do not repeat the same request.`, 'extend-denied', 'auditor', 'auditor');
-          return canAskUser(ctx, session) ? byUser('auditor') : refuse(`The auditor was unsure about extending GET https://${host}/, and this session cannot ask the user, so it is refused. The grant keeps its expiry.`, 'user-required', 'auditor', 'rules');
+          return canAsk ? byUser('auditor') : refuse(`The auditor was unsure about extending GET https://${host}/, and this session cannot ask the user, so it is refused. The grant keeps its expiry.`, 'user-required', 'auditor', 'rules');
         }
 
         // A marker that raises the destinations the auditor may admit, after they are used up. The add answers this get:
@@ -606,23 +628,23 @@ export function installRequest(pi: ExtensionAPI, options: { session: (ctx: Exten
           if (verdict.allow) return admitted(verdict, ` ${markerText('quota')}`);
           const workspace = basename(session.cwd);
           const refuse = (text: string, reasonText: string, stage: Stage, decider: Decider) => {
-            records?.quota(workspace, { stage, decider, result: 'deny', reason: reasonText, requested: addHosts!, added: 0, limit: state.quota.limit });
+            records?.quota(workspace, { stage, decider, result: 'deny', reason: reasonText, requested: addHosts!, added: 0, limit: shared.quota.limit });
             return denied(text, { reason: reasonText, stage, decider });
           };
           if (verdict.code !== 'not-listed')
             return refuse(`${networkDenialActions[verdict.code]} ${markerText('quota')}`, 'quota-not-needed', 'rules', 'rules');
-          if (quotaAllows(state.quota, host))
-            return refuse(state.quota.hosts.has(host)
+          if (quotaAllows(shared.quota, host))
+            return refuse(shared.quota.hosts.has(host)
               ? 'https://' + host + '/ is already one of the destinations the auditor admitted, so the quota marker was not needed. Ask again without it.'
-              : `The auditor may still admit ${state.quota.limit - state.quota.hosts.size} more destination${state.quota.limit - state.quota.hosts.size === 1 ? '' : 's'}, so the quota marker was not needed. Ask again without it.`,
+              : `The auditor may still admit ${shared.quota.limit - shared.quota.hosts.size} more destination${shared.quota.limit - shared.quota.hosts.size === 1 ? '' : 's'}, so the quota marker was not needed. Ask again without it.`,
             'quota-not-needed', 'rules', 'rules');
           const claim = recordText(reason, CLAIM_LIMIT);
           if (!claim)
             return refuse(`Asking for more destinations needs a reason: say what they are for, which hosts are needed and how many.`, 'quota-no-claim', 'rules', 'rules');
           const apply = (stage: Stage, decider: Decider) => {
-            addQuota(state.quota, addHosts!);
-            records?.quota(workspace, { stage, decider, result: 'allow', reason: decider, requested: addHosts!, added: addHosts!, limit: state.quota.limit });
-            const note = `The auditor's quota now admits ${state.quota.limit} destinations.`;
+            addQuota(shared.quota, addHosts!);
+            records?.quota(workspace, { stage, decider, result: 'allow', reason: decider, requested: addHosts!, added: addHosts!, limit: shared.quota.limit });
+            const note = `The auditor's quota now admits ${shared.quota.limit} destinations.`;
             // The user who has just allowed more destinations has answered this request too: asking again for the same
             // destination in a second dialog adds nothing but another wait.
             if (decider === 'user') return withNote(grant(stage, 'user'), note);
@@ -630,7 +652,7 @@ export function installRequest(pi: ExtensionAPI, options: { session: (ctx: Exten
           };
           // The same answer admits this destination, so the destination is shown before the choice: the user decides
           // what the dialog is about, not only how many more destinations the session may hold.
-          const title = [`通信: 監査役の許可の枠を ${addHosts} 件増やす（今 ${state.quota.hosts.size}/${state.quota.limit}）`,
+          const title = [`通信: 監査役の許可の枠を ${addHosts} 件増やす（今 ${shared.quota.hosts.size}/${shared.quota.limit}）`,
             `宛先: GET https://${host}/`, '許可すると、この宛先にも GET を許します（監査役はこの宛先を判断していません）',
             `作業ディレクトリ: ${workspace}`, `理由: ${recordText(reason, 300)}`].join('\n');
           const byUser = async (stage: Stage) => {
@@ -638,15 +660,15 @@ export function installRequest(pi: ExtensionAPI, options: { session: (ctx: Exten
             if ('cancelled' in answer) throw new Error('Hiraishi request cancelled');
             if ('deadline' in answer) return refuse(deadlineText(deadlineMs), 'deadline', stage, 'user');
             if (answer.chosen === ADD_HOSTS) return apply(stage, 'user');
-            return refuse(`The user refused adding ${addHosts} destinations in this session. The quota stays at ${state.quota.limit}, and this destination is refused. Do not ask again.`, 'quota-denied', stage, 'user');
+            return refuse(`The user refused adding ${addHosts} destinations in this session. The quota stays at ${shared.quota.limit}, and this destination is refused. Do not ask again.`, 'quota-denied', stage, 'user');
           };
-          if (state.policy === 'refuse')
-            return refuse(`The auditor is not asked in this session, so adding destinations is refused. The quota stays at ${state.quota.limit}. Do not repeat it.`, 'auditor-failure', 'auditor', 'rules');
-          if (state.policy === 'user')
-            return canAskUser(ctx, session) ? byUser('user') : refuse(`Adding destinations needs the user's decision, and this session cannot ask for one. The destination is refused.`, 'user-required', 'user', 'rules');
+          if (shared.policy === 'refuse')
+            return refuse(`The auditor is not asked in this session, so adding destinations is refused. The quota stays at ${shared.quota.limit}. Do not repeat it.`, 'auditor-failure', 'auditor', 'rules');
+          if (shared.policy === 'user')
+            return canAsk ? byUser('user') : refuse(`Adding destinations needs the user's decision, and this session cannot ask for one. The destination is refused.`, 'user-required', 'user', 'rules');
           const answer = await askSessionAuditor({
-            request: 'quota', workspace, requested: addHosts, remaining: state.quota.limit - state.quota.hosts.size,
-            granted: [...state.quota.hosts], claim,
+            request: 'quota', workspace, requested: addHosts, remaining: shared.quota.limit - shared.quota.hosts.size,
+            granted: [...shared.quota.hosts], claim,
             refusals: state.refusals.map(entry => ({ host: entry.host, code: entry.code, at: new Date(entry.at).toISOString() })),
           });
           if ('cancelled' in answer) throw new Error('Hiraishi request cancelled');
@@ -654,19 +676,21 @@ export function installRequest(pi: ExtensionAPI, options: { session: (ctx: Exten
             const failed = await auditorFailed(answer.failure, answer.attempts, workspace, `adding ${addHosts} destinations`);
             if ('cancelled' in failed) throw new Error('Hiraishi request cancelled');
             if ('denied' in failed) return refuse(failed.denied, 'auditor-failure', 'auditor', 'rules');
-            records?.quota(workspace, { stage: 'auditor', decider: 'auditor', result: 'unavailable', reason: 'auditor-failure', requested: addHosts!, added: 0, limit: state.quota.limit });
+            records?.quota(workspace, { stage: 'auditor', decider: 'auditor', result: 'unavailable', reason: 'auditor-failure', requested: addHosts!, added: 0, limit: shared.quota.limit });
             return result('unavailable', failed.unavailable, { effect, host, reason: 'auditor-failure', stage: 'auditor', decider: 'auditor' });
           }
           if (answer.decision === 'allow') return apply('auditor', 'auditor');
           if (answer.decision === 'deny')
-            return refuse(`The auditor refused adding ${addHosts} destinations: the reason did not match this session's record. The quota stays at ${state.quota.limit}, and this destination is refused. Do not repeat the same request.`, 'quota-denied', 'auditor', 'auditor');
-          return canAskUser(ctx, session) ? byUser('auditor') : refuse(`The auditor was unsure about adding ${addHosts} destinations, and this session cannot ask the user, so the destination is refused.`, 'user-required', 'auditor', 'rules');
+            return refuse(`The auditor refused adding ${addHosts} destinations: the reason did not match this session's record. The quota stays at ${shared.quota.limit}, and this destination is refused. Do not repeat the same request.`, 'quota-denied', 'auditor', 'auditor');
+          return canAsk ? byUser('auditor') : refuse(`The auditor was unsure about adding ${addHosts} destinations, and this session cannot ask the user, so the destination is refused.`, 'user-required', 'auditor', 'rules');
         }
 
         if (verdict.allow) return admitted(verdict);
         // The auditor may admit no more destinations: this get is refused before the auditor and before the user. The
         // destinations it already admitted are not new ones, so extending or re-asking one of them is not stopped here.
-        if (!quotaAllows(state.quota, host)) return deny(quotaFullText(state.quota.limit), 'quota-full', 'rules', 'rules');
+        if (!quotaAllows(shared.quota, host)) return deny(caller
+          ? `The caller's auditor may admit ${shared.quota.limit} destinations, and all of them are used. Nothing was asked.${toCaller}`
+          : quotaFullText(shared.quota.limit), 'quota-full', 'rules', 'rules');
         // A destination outside the list needs a decision. The rows handed to the verdict are the ones in force, so a
         // grant that ran out comes back as `not-listed`: the auditor decides the new row, and the same destination is not
         // a new one for the quota.

@@ -686,7 +686,7 @@ test('the guidance names the narrow routes and the child is sent to its own requ
   assert.match(NETWORK_DENIAL_GUIDANCE, /never change permissions yourself/);
   assert.doesNotMatch(NETWORK_DENIAL_GUIDANCE, /ask the user/);
   assert.match(SUBAGENT_NETWORK_DENIAL_GUIDANCE, /hiraishi_request/);
-  assert.match(SUBAGENT_NETWORK_DENIAL_GUIDANCE, /auditor decides a get, and your user decides a send/);
+  assert.match(SUBAGENT_NETWORK_DENIAL_GUIDANCE, /the auditor decides a get, and a send is a user's decision \(a subagent returns it to the caller\)/);
   assert.doesNotMatch(SUBAGENT_NETWORK_DENIAL_GUIDANCE, /hiraishi_subagent|permissions\.networkMode/);
 });
 

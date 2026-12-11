@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtempSync, mkdirSync, rmSync } from 'node:fs';
 import type { ExtensionToolContext } from '@earendil-works/pi-coding-agent';
-import { mergeGrants, parseGrants, validateConfig, type NetworkMode } from './policy.ts';
+import { AUDITOR_HOST_LIMIT, mergeGrants, parseGrants, validateConfig, type NetworkMode } from './policy.ts';
 import { Records } from './records.ts';
 import { SandboxSession } from './session.ts';
 import { installRequest, parseEffect, parseAuditorAnswer, REQUEST_TOOL } from './request.ts';
@@ -13,7 +13,7 @@ const aborted = { role: 'assistant', content: [], stopReason: 'aborted', timesta
 
 // The tool, its registration, a stopped session in a chosen mode, and a model registry that never calls a model. The
 // session is only used for its mode, its config, its grant list and its `delegated` flag, so it does not need a runner.
-function harness(options: { mode?: NetworkMode; allow?: string[]; deny?: string[]; auditor?: false | { model?: string; thinking?: string }; hasUI?: boolean; delegated?: boolean; grants?: Record<string, unknown>; deadlineMs?: number; hold?: boolean } = {}) {
+function harness(options: { mode?: NetworkMode; allow?: string[]; deny?: string[]; auditor?: false | { model?: string; thinking?: string }; hasUI?: boolean; delegated?: boolean; grants?: Record<string, unknown>; deadlineMs?: number; hold?: boolean; caller?: { auditor?: false | { model?: string; thinking?: string } } } = {}) {
   const root = mkdtempSync('/tmp/hiraishi-request-');
   mkdirSync(`${root}/project`);
   const network = options.allow !== undefined || options.deny !== undefined ? { ...(options.allow !== undefined ? { allow: options.allow } : {}), ...(options.deny !== undefined ? { deny: options.deny } : {}) } : undefined;
@@ -21,8 +21,13 @@ function harness(options: { mode?: NetworkMode; allow?: string[]; deny?: string[
   const base = validateConfig({ networkMode: mode, ...(network ? { network } : {}), ...(options.auditor !== undefined ? { auditor: options.auditor } : {}) });
   // A caller's grants are read through the same parser the host bridge uses, so an inherited refusal is the production shape.
   const config = options.grants ? mergeGrants(base, parseGrants(JSON.stringify(options.grants))) : base;
-  const session = new SandboxSession(`${root}/project`, `${root}/config`, config, '/tmp', options.delegated ?? false);
+  // A subagent's session is a delegated one whose caller is another session in the same process.
+  const caller = options.caller ? new SandboxSession(`${root}/project`, `${root}/config`, validateConfig({ networkMode: mode, ...(options.caller.auditor !== undefined ? { auditor: options.caller.auditor } : {}) }), '/tmp', false) : undefined;
+  if (caller) caller.mode = mode;
+  const session = new SandboxSession(`${root}/project`, `${root}/config`, config, '/tmp', caller ? true : options.delegated ?? false);
   session.mode = mode;
+  // A subagent's request is decided only while the subagent is running; the test never starts a runner, so it says so.
+  if (caller) (session as unknown as { state: string }).state = 'ready';
   const tools = new Map<string, any>();
   const source = '/extension/hiraishi.ts';
   const pi = { registerTool: (tool: any) => tools.set(tool.name, { ...tool, sourceInfo: { source: 'extension', path: source } }), getAllTools: () => [...tools.values()] };
@@ -30,7 +35,7 @@ function harness(options: { mode?: NetworkMode; allow?: string[]; deny?: string[
   const entries: { type: string; data: any }[] = [];
   const records = new Records();
   records.attach((type, data) => entries.push({ type, data }));
-  const installed = installRequest(pi as any, { session: () => session, records, ...(options.deadlineMs !== undefined ? { deadlineMs: options.deadlineMs } : {}) });
+  const installed = installRequest(pi as any, { session: () => session, caller: active => active === session ? caller : undefined, records, ...(options.deadlineMs !== undefined ? { deadlineMs: options.deadlineMs } : {}) });
   const outputs: any[] = [];
   const answers: (string | undefined)[] = [];
   const selects: { title: string; choices: string[] }[] = [];
@@ -59,7 +64,7 @@ function harness(options: { mode?: NetworkMode; allow?: string[]; deny?: string[
   const definition = tools.get(REQUEST_TOOL);
   const run = (input: unknown, signal?: AbortSignal) => definition.execute('call-request', input, signal, undefined, ctx);
   const close = () => { records.detach(); rmSync(root, { recursive: true, force: true }); };
-  return { session, run, selects, requests, outputs, answers, entries, model, installed, close };
+  return { session, caller, run, selects, requests, outputs, answers, entries, model, installed, close };
 }
 
 test('the effect vocabulary is one parser and the auditor answer is one fixed shape', () => {
@@ -1140,5 +1145,90 @@ test('the screen names the auditor as absent when it is disabled', () => {
   const h = harness({ auditor: false });
   try {
     assert.equal(h.installed.screen(h.session), 'hiraishi: 通信 allowlist / 監査役なし\n付与なし');
+  } finally { h.close(); }
+});
+
+test('a subagent asks through its caller: the caller auditor decides, the caller quota counts, and the grant stays the subagent\'s', async () => {
+  // The subagent's own config names a model no registry has: only the caller's auditor can answer.
+  const h = harness({ auditor: { model: 'nobody/nothing' }, caller: { auditor: { model: 'auditor-provider/auditor-model' } } });
+  try {
+    h.outputs.push(reply('allow'));
+    const granted = await h.run({ effect: 'get docs.invalid', reason: 'read' });
+    assert.equal(granted.details.status, 'granted', JSON.stringify(granted));
+    assert.equal(h.requests.length, 1);
+    assert(h.session.activeGrants().some(grant => grant.host === 'docs.invalid'));
+    assert(!h.caller!.activeGrants().some(grant => grant.host === 'docs.invalid'), 'the caller holds no grant the subagent got');
+    assert.match(h.installed.screen(h.caller!), /監査役の許可 1\//);
+    assert.match(h.installed.screen(h.session), /監査役の許可 0\//);
+  } finally { h.close(); }
+});
+
+test('a subagent never reaches a user: an escalation, a send and a marker go back to the caller without a dialog', async () => {
+  const h = harness({ caller: {} });
+  try {
+    h.outputs.push(reply('escalate'));
+    const escalated = await h.run({ effect: 'get unsure.invalid', reason: 'read' });
+    assert.equal(escalated.details.reason, 'user-required');
+    const send = await h.run({ effect: 'send api.invalid', reason: 'post' });
+    assert.equal(send.details.reason, 'user-required');
+    assert.match(send.content[0].text, /Return it to the caller/);
+    for (const marker of [{ extendMinutes: 10 }, { addHosts: 2 }]) {
+      const refused = await h.run({ effect: 'get unsure.invalid', reason: 'more', ...marker });
+      assert.equal(refused.details.reason, 'caller-only', JSON.stringify(refused));
+    }
+    assert.equal(h.selects.length, 0);
+    assert.equal(h.requests.length, 1, 'only the escalated get reached the auditor');
+  } finally { h.close(); }
+});
+
+test('a caller without an auditor leaves a subagent no one to decide a get, so it is refused without a dialog', async () => {
+  const h = harness({ caller: { auditor: false } });
+  try {
+    const refused = await h.run({ effect: 'get docs.invalid', reason: 'read' });
+    assert.equal(refused.details.status, 'denied');
+    assert.equal(refused.details.reason, 'user-required');
+    assert.equal(h.selects.length, 0);
+    assert.equal(h.requests.length, 0);
+  } finally { h.close(); }
+});
+
+test('a subagent is stopped by its caller quota, and the auditor is not asked past it', async () => {
+  const h = harness({ caller: {} });
+  try {
+    for (let i = 0; i < AUDITOR_HOST_LIMIT; i++) {
+      h.outputs.push(reply('allow'));
+      assert.equal((await h.run({ effect: `get host${i}.invalid`, reason: 'read' })).details.status, 'granted');
+    }
+    const full = await h.run({ effect: 'get one-more.invalid', reason: 'read' });
+    assert.equal(full.details.reason, 'quota-full');
+    assert.match(full.content[0].text, /Return it to the caller/);
+    assert.doesNotMatch(full.content[0].text, /addHosts/);
+    assert.equal(h.requests.length, AUDITOR_HOST_LIMIT);
+  } finally { h.close(); }
+});
+
+test('a subagent asking for a destination its caller\'s user refused goes back to the caller at once, without a dialog', async () => {
+  const h = harness({ grants: { deniedHosts: ['parent.invalid'] }, caller: {} });
+  try {
+    for (const effect of ['get', 'send']) {
+      for (const reason of ['read', 'still needed']) {
+        const refused = await h.run({ effect: `${effect} parent.invalid`, reason });
+        assert.equal(refused.details.reason, 'user-required', JSON.stringify(refused));
+      }
+    }
+    assert.equal(h.selects.length, 0);
+    assert.equal(h.requests.length, 0);
+  } finally { h.close(); }
+});
+
+test('a subagent stopped while its caller auditor answers spends none of the caller quota', async () => {
+  const h = harness({ caller: {} });
+  try {
+    h.outputs.push(reply('allow'));
+    const stopping = h.run({ effect: 'get docs.invalid', reason: 'read' });
+    (h.session as unknown as { state: string }).state = 'stopped';
+    await assert.rejects(stopping, /cancelled/);
+    assert.match(h.installed.screen(h.caller!), /監査役の許可 0\//);
+    assert(!h.entries.some(entry => entry.data.result === 'allow'));
   } finally { h.close(); }
 });

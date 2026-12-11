@@ -8,13 +8,14 @@ import type { ExtensionToolContext } from '@earendil-works/pi-coding-agent';
 
 const defaults = { networkMode: 'off' as const, readOnly: [], readWrite: [] };
 function harness() {
-  const parent = { cwd: '/project', configPath: '/config.json', agentDir: '/agent', deniedHosts: () => [], deniedSendHosts: () => [],
+  const parent = { cwd: '/project', configPath: '/config.json', agentDir: '/agent', deniedHosts: () => [], deniedSendHosts: () => [], activeGrants: () => [],
     config: validateConfig({
     networkMode: 'http-all', readOnly: ['/reference'], readWrite: ['/cache'], denyRead: ['/project/.env'], socatPath: '/custom/socat',
   }) } as unknown as SandboxSession;
   const created: SandboxSession[] = [];
   const sandboxes = new SubagentSandboxes((source, config) => {
-    const fixture = { cwd: source.cwd, config, status: 'stopped',
+    const fixture = { cwd: source.cwd, config, status: 'stopped', granted: [] as unknown[],
+      grantNetwork(host: string, expiresAt: number, effect: string, by: string) { this.granted.push({ host, expiresAt, effect, by }); },
       async start() { this.status = 'ready'; }, async stop() { this.status = 'stopped'; },
     };
     const child = fixture as unknown as SandboxSession;
@@ -82,7 +83,7 @@ test('child denyRead is unioned and workspace is canonicalized or refused', asyn
     for (const dir of ['project', 'project/sub', 'project/other', 'outside']) mkdirSync(`${root}/${dir}`);
     symlinkSync(`${root}/outside`, `${root}/project/escape`);
     symlinkSync(`${root}/project/sub`, `${root}/project/alias`);
-    const parent = { cwd: `${root}/project`, configPath: `${root}/config.json`, agentDir: '/agent', deniedHosts: () => [], deniedSendHosts: () => [],
+    const parent = { cwd: `${root}/project`, configPath: `${root}/config.json`, agentDir: '/agent', deniedHosts: () => [], deniedSendHosts: () => [], activeGrants: () => [],
       config: validateConfig({ networkMode: 'off', denyRead: [`${root}/project/.env`] }) } as unknown as SandboxSession;
     const ctx = { executeTool: async () => ({ isError: false, result: { content: [], details: {} } }) } as unknown as ExtensionToolContext;
     const child = await children.open(parent, ctx, {
@@ -143,4 +144,31 @@ test('a subagent child keeps the session protected names and adds only its own n
   assert.deepEqual(h.created[0]!.config.protectedNames, ['.git', '.pi', '.hg']);
   assert.equal(h.created[0]!.config.networkMode, 'off');
   await child.close();
+});
+
+test('a child starts with the caller reads in force, and its caller is known', async () => {
+  const h = harness();
+  const now = Date.now();
+  h.parent.activeGrants = ((at: number) => [
+    { host: 'docs.example', expiresAt: now + 600_000, effect: 'get' },
+    { host: 'api.example', expiresAt: now + 600_000, effect: 'send' },
+    { host: 'soon.example', expiresAt: now + 500, effect: 'get' },
+    { host: 'refused.example', expiresAt: now + 600_000, effect: 'get' },
+  ].filter(grant => grant.expiresAt > at)) as SandboxSession['activeGrants'];
+  // A row for a destination the caller's user refused afterwards outlives the refusal; it must not reopen it in the child.
+  h.parent.deniedHosts = () => ['refused.example'];
+  await h.sandboxes.open(h.parent, h.ctx, defaults, new AbortController().signal);
+  const child = h.created[0]! as unknown as { granted: unknown[] };
+  // The send stays the caller's, and a row about to run out is not carried. Extending stays the caller's too.
+  assert.deepEqual(child.granted, [{ host: 'docs.example', expiresAt: now + 600_000, effect: 'get', by: 'user' }]);
+  assert.equal(h.sandboxes.callerOf(h.created[0]!), h.parent);
+  assert.equal(h.sandboxes.callerOf(h.parent), undefined);
+});
+
+test('a caller that is off carries no grant to a child, even one approved to use the network', async () => {
+  const h = harness();
+  (h.parent as { mode: string }).mode = 'off';
+  h.parent.activeGrants = (() => [{ host: 'docs.example', expiresAt: Date.now() + 600_000, effect: 'get' }]) as SandboxSession['activeGrants'];
+  await h.sandboxes.open(h.parent, h.ctx, { ...defaults, networkMode: 'allowlist' }, new AbortController().signal);
+  assert.deepEqual((h.created[0]! as unknown as { granted: unknown[] }).granted, []);
 });
