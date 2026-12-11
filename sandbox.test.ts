@@ -1245,7 +1245,7 @@ integration('host and subagent children reach the same real home grant through t
       ceiling: ceilingOf(f.session.config, f.session.cwd), sessionMode: f.session.mode,
       protectedNames: f.session.config.protectedNames,
       writable: [f.session.cwd, ...f.session.config.readWrite], denyRead: f.session.config.denyRead,
-      deniedHosts: f.session.deniedHosts(), inheritedHosts: f.session.config.deniedHosts, deniedSendHosts: f.session.deniedSendHosts(),
+      deniedHosts: f.session.deniedHosts(), inheritedHosts: f.session.config.deniedHosts, deniedSendHosts: f.session.deniedSendHosts(), refusedDefinitions: [],
       instructions: { items: [], omitted: 0 },
     }),
     // A host command starts the child pi outside the sandbox; the child reads its configuration and the grants it was
@@ -1275,4 +1275,21 @@ integration('host and subagent children reach the same real home grant through t
     await children.stop();
     await f.cleanup();
   }
+});
+
+// The dictionary is pi state: the extension keeps it under the agent directory, the screen lists it, and the user's
+// command takes an entry out.
+integration('/hiraishi lists the dictionary of host operations and revoke takes a definition out', async () => {
+  const f = await extensionFixture({});
+  try {
+    const defined = await f.nested.execute('call-define', 'hiraishi_request', { effect: 'define say-hello', reason: 'greet', definition: { description: 'Print hello.', script: 'echo hello' } });
+    assert.equal((defined.result.details as any).status, 'granted', JSON.stringify(defined.result));
+    assert(existsSync(`${f.root}/agent/hiraishi/operations.json`));
+    await f.commands.get('hiraishi').handler('', f.ctx);
+    assert.match(f.notices.at(-1)!, /\nホストの操作の定義: 1 件（取り消し: \/hiraishi revoke <名前>）\n- say-hello: Print hello\.（確認を通ったプロジェクト: なし）\n/);
+    await f.commands.get('hiraishi').handler('revoke say-hello', f.ctx);
+    assert.match(f.notices.at(-1)!, /say-hello を辞書から取り消しました/);
+    await f.commands.get('hiraishi').handler('', f.ctx);
+    assert.match(f.notices.at(-1)!, /\nホストの操作の定義なし\n/);
+  } finally { await f.cleanup(); }
 });

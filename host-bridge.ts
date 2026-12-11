@@ -3,7 +3,7 @@ import { statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { isAbsolute } from 'node:path';
 import type { ExtensionAPI, ExtensionToolContext, ToolInfo } from '@earendil-works/pi-coding-agent';
-import { canonicalPath, ceilingViolations, exceedsNetworkCeiling, inheritedRefusals, INHERITED_LIST_LIMIT, narrowerMode, networkRank, parseGrants, within, type Ceiling, type Config, type Grants, type HostCommand, type HostOperation, type NetworkMode } from './policy.ts';
+import { canonicalPath, ceilingViolations, exceedsNetworkCeiling, inheritedRefusals, INHERITED_DEFINITION_LIMIT, INHERITED_LIST_LIMIT, narrowerMode, networkRank, parseGrants, within, type Ceiling, type Config, type Grants, type HostCommand, type HostOperation, type NetworkMode } from './policy.ts';
 import type { Records } from './records.ts';
 import { INSTRUCTIONS_BUDGET, newest, type InstructionSet } from './instructions.ts';
 // Linux caps one argv element at MAX_ARG_STRLEN (128 KiB); {grants} stays a little under it.
@@ -25,6 +25,8 @@ export interface HostScope {
   inheritedHosts: string[];
   /** Destinations the user refused to send to, in this session or a parent; a child refuses sending to them too. */
   deniedSendHosts: string[];
+  /** Definitions refused in this session or carried from its parent, by sha256: a child's auditor alone cannot admit them. */
+  refusedDefinitions: string[];
   /** The user's instructions this session holds: typed here at the top level, or received from its own parent. */
   instructions: InstructionSet;
 }
@@ -327,6 +329,9 @@ export function installHostBridge(pi: ExtensionAPI, options: HostOptions) {
     const refusedSend = scope.deniedSendHosts;
     if (refused.length + refusedSend.length > INHERITED_LIST_LIMIT)
       throw new Refused(`This session refused ${refused.length + refusedSend.length} destinations, more than the ${INHERITED_LIST_LIMIT} a child can carry; start a new session to delegate.`);
+    const refusedDefinitions = scope.refusedDefinitions;
+    if (refusedDefinitions.length > INHERITED_DEFINITION_LIMIT)
+      throw new Refused(`This session refused ${refusedDefinitions.length} definitions, more than the ${INHERITED_DEFINITION_LIMIT} a child can carry; start a new session to delegate.`);
     if (requested?.hostCommands !== undefined)
       throw new Error('Invalid {grants}: hostCommands cannot be selected by the caller; only commands marked delegable in the configuration are passed to a child.');
     if (requested?.instructions !== undefined)
@@ -357,15 +362,19 @@ export function installHostBridge(pi: ExtensionAPI, options: HostOptions) {
       parent: { protectedNames: [...new Set(scope.protectedNames)] },
       ...(refused.length ? { deniedHosts: refused } : {}),
       ...(refusedSend.length ? { deniedSendHosts: refusedSend } : {}),
+      ...(refusedDefinitions.length ? { refusedDefinitions } : {}),
     };
+    const base = JSON.stringify(grants);
+    if (!scope.instructions.items.length && !scope.instructions.omitted) return base;
     // The instructions share the one argv element with the refusals, so they get what the rest leaves under the limit,
     // newest first; the child is told how many it did not receive.
-    // 32 covers the `,"instructions":` key and its separators.
-    const room = Math.min(INSTRUCTIONS_BUDGET, GRANTS_ARGUMENT_BYTES - Buffer.byteLength(JSON.stringify(grants), 'utf8') - 32);
-    const carried = newest(scope.instructions.items, room, scope.instructions.omitted);
-    const withInstructions = JSON.stringify(carried.items.length || carried.omitted ? { ...grants, instructions: carried } : grants);
-    // Too little room even for an empty list: the child starts without instructions rather than past the limit.
-    return Buffer.byteLength(withInstructions, 'utf8') <= GRANTS_ARGUMENT_BYTES ? withInstructions : JSON.stringify(grants);
+    const key = Buffer.byteLength(',"instructions":', 'utf8');
+    const room = Math.min(INSTRUCTIONS_BUDGET, GRANTS_ARGUMENT_BYTES - Buffer.byteLength(base, 'utf8') - key);
+    const withInstructions = JSON.stringify({ ...grants, instructions: newest(scope.instructions.items, room, scope.instructions.omitted) });
+    // Without even the count, the child would take the instructions to be none, so it does not start.
+    if (Buffer.byteLength(withInstructions, 'utf8') > GRANTS_ARGUMENT_BYTES)
+      throw new Refused('This session holds the user\'s instructions, and with its refusals they do not fit the one argument a child receives; start a new session to delegate.');
+    return withInstructions;
   };
 
   const substitute = async (template: string[], request: Request, operation: HostOperation, commandName: string, scope: HostScope, timeout: number, signal: AbortSignal | undefined, ctx: ExtensionToolContext, check: () => void) => {

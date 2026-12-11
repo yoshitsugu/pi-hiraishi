@@ -11,6 +11,9 @@ export type NetworkMode = 'off' | 'allowlist' | 'http-get' | 'http-all';
 export type AuditorThinking = 'minimal' | 'low' | 'medium' | 'high' | 'xhigh' | 'max';
 export const auditorThinkingLevels: readonly AuditorThinking[] = ['minimal', 'low', 'medium', 'high', 'xhigh', 'max'];
 export interface AuditorConfig { provider?: string; id?: string; thinking?: AuditorThinking }
+/** How often a refused definition may be asked for again within `minutes` before the user is told. */
+export interface DefinitionRepeats { count: number; minutes: number }
+export const DEFAULT_DEFINITION_REPEATS: DefinitionRepeats = { count: 3, minutes: 10 };
 export type HostPlaceholder = '{name}' | '{cwd}' | '{task}' | '{grants}' | '{lines}' | '{timeout}' | '{hiraishi}';
 export const hostPlaceholders: readonly HostPlaceholder[] = ['{name}', '{cwd}', '{task}', '{grants}', '{lines}', '{timeout}', '{hiraishi}'];
 export interface HostOperation { name: string; argv: string[]; timeoutSeconds?: number }
@@ -37,6 +40,13 @@ export interface Config {
   hostCommands?: HostCommand[];
   /** Who judges a get request: false means the user does. Model and thinking default to the session's. */
   auditor?: false | AuditorConfig;
+  /**
+   * Definitions (by sha256) refused in the session that started this one. Configuration cannot set them; the host
+   * bridge carries them. Here they are not refused: the auditor alone cannot admit them, and the user decides.
+   */
+  refusedDefinitions?: string[];
+  /** When the user is told that a refused definition keeps being asked for. Configuration only. */
+  definitionRepeats?: DefinitionRepeats;
   /** The working directory is mounted read-only. Configuration cannot set it; a review subagent is opened with it. */
   readOnlyWorkspace?: true;
 }
@@ -75,6 +85,8 @@ export const QUOTA_STEP_LIMIT = 20;
  * together against it; the parser holds each list to it. Longer stops the child.
  */
 export const INHERITED_LIST_LIMIT = 400;
+/** The most refused definitions a parent may carry to a child: 100 hashes take under 7 KiB of the same argument. */
+export const INHERITED_DEFINITION_LIMIT = 100;
 const isLiteralAbsolute = (path: string) => path.length <= 4096 && !/[\x00-\x1f\x7f*?[\]{}]/.test(path);
 export const isWorkspacePath = (value: unknown): value is string => typeof value === 'string' && isAbsolute(value) && isLiteralAbsolute(value);
 // The workspace is both the child cwd and its default read/write root, so it must resolve inside the parent cwd.
@@ -102,7 +114,7 @@ export function validateConfig(value: unknown): Config {
   const c = value as Record<string, unknown>;
   if ('allowCwdGitWrite' in c)
     throw new ObsoleteSettingError('The allowCwdGitWrite setting was removed: the sandbox cannot write .git or .pi, so changes to a repository go through a registered host command (hostCommands and hiraishi_host). Remove the setting from the Hiraishi configuration file.');
-  const unknown = Object.keys(c).filter(k => !['networkMode', 'maxNetworkMode', 'network', 'readOnly', 'readWrite', 'maxReadOnly', 'maxReadWrite', 'denyRead', 'protectedNames', 'socatPath', 'hostCommands', 'auditor'].includes(k));
+  const unknown = Object.keys(c).filter(k => !['networkMode', 'maxNetworkMode', 'network', 'readOnly', 'readWrite', 'maxReadOnly', 'maxReadWrite', 'denyRead', 'protectedNames', 'socatPath', 'hostCommands', 'auditor', 'definitionRepeats'].includes(k));
   if (unknown.length) throw new Error(`Invalid Hiraishi configuration: unknown setting ${unknown.join(', ')}`);
   if (c.networkMode !== undefined && !isNetworkMode(c.networkMode) || c.maxNetworkMode !== undefined && !isNetworkMode(c.maxNetworkMode))
     throw new Error('Invalid Hiraishi configuration: networkMode and maxNetworkMode take off, allowlist, http-get or http-all');
@@ -120,6 +132,7 @@ export function validateConfig(value: unknown): Config {
   }
   if (c.protectedNames !== undefined) result.protectedNames = validateProtectedNames(c.protectedNames);
   if (c.auditor !== undefined) result.auditor = validateAuditor(c.auditor);
+  if (c.definitionRepeats !== undefined) result.definitionRepeats = validateDefinitionRepeats(c.definitionRepeats);
   if (networkRank(result.networkMode) > networkRank(result.maxNetworkMode)) throw new Error('Invalid Hiraishi configuration: networkMode cannot exceed maxNetworkMode');
   for (const name of ['readOnly', 'readWrite', 'maxReadOnly', 'maxReadWrite', 'denyRead'] as const) {
     const values = c[name] ?? [];
@@ -166,6 +179,16 @@ function validateAuditor(value: unknown): false | AuditorConfig {
     config.thinking = record.thinking as AuditorThinking;
   }
   return config;
+}
+function validateDefinitionRepeats(value: unknown): DefinitionRepeats {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('Invalid definitionRepeats: expected an object with count and minutes');
+  const record = value as Record<string, unknown>;
+  const extra = Object.keys(record).filter(key => key !== 'count' && key !== 'minutes');
+  if (extra.length) throw new Error(`Invalid definitionRepeats: unknown setting ${extra.join(', ')}`);
+  const { count = DEFAULT_DEFINITION_REPEATS.count, minutes = DEFAULT_DEFINITION_REPEATS.minutes } = record;
+  if (typeof count !== 'number' || !Number.isInteger(count) || count < 1 || count > 100) throw new Error('Invalid definitionRepeats.count: use a whole number from 1 to 100');
+  if (typeof minutes !== 'number' || !Number.isFinite(minutes) || minutes <= 0 || minutes > 1440) throw new Error('Invalid definitionRepeats.minutes: use a number above 0 and at most 1440');
+  return { count, minutes };
 }
 const hostName = /^[a-z0-9][a-z0-9_-]{0,63}$/;
 const hostEnvName = /^[A-Za-z_][A-Za-z0-9_]*$/;
@@ -235,6 +258,8 @@ export type Grants = Partial<Pick<Config, 'networkMode' | 'maxNetworkMode' | 're
   deniedSendHosts?: string[];
   /** What the top-level user typed, passed down by the bridge. A child records no instructions of its own. */
   instructions?: InstructionSet;
+  /** Definitions the parent refused, by sha256; the child puts them to its own user rather than to its auditor. */
+  refusedDefinitions?: string[];
 };
 // What a session started by another session's host bridge learns about the session that started it. It travels inside
 // the {grants} JSON, which every operation that starts a child must pass and which the bridge always rewrites, so it
@@ -289,7 +314,8 @@ export function parseGrants(json: string): Grants {
   if ('maxReadOnly' in raw || 'maxReadWrite' in raw) throw new Error('Invalid --hiraishi-grants: maxReadOnly and maxReadWrite are configuration-only ceilings');
   if ('network' in raw) throw new Error('Invalid --hiraishi-grants: the network allow and deny lists are configuration-only');
   if ('auditor' in raw) throw new Error('Invalid --hiraishi-grants: the auditor is configuration-only');
-  const { replace, cwd: expectedCwd, noHostCommands, hostCommands, parent, deniedHosts, deniedSendHosts, instructions, ...rest } = raw;
+  if ('definitionRepeats' in raw) throw new Error('Invalid --hiraishi-grants: definitionRepeats is configuration-only');
+  const { replace, cwd: expectedCwd, noHostCommands, hostCommands, parent, deniedHosts, deniedSendHosts, instructions, refusedDefinitions, ...rest } = raw;
   if (expectedCwd !== undefined && (typeof expectedCwd !== 'string' || !isAbsolute(expectedCwd))) throw new Error('Invalid --hiraishi-grants: cwd must be an absolute path');
   if (noHostCommands !== undefined && typeof noHostCommands !== 'boolean') throw new Error('Invalid --hiraishi-grants: noHostCommands must be a boolean');
   if (hostCommands !== undefined && (!Array.isArray(hostCommands) || hostCommands.length > 16 || hostCommands.some(name => typeof name !== 'string' || !hostName.test(name))))
@@ -316,6 +342,11 @@ export function parseGrants(json: string): Grants {
   // Only the grant path carries these: they are the destinations the parent's user refused, not a configuration key.
   if (carriedDenials !== undefined) grants.deniedHosts = carriedDenials;
   if (carriedSendDenials !== undefined) grants.deniedSendHosts = carriedSendDenials;
+  if (refusedDefinitions !== undefined) {
+    if (!Array.isArray(refusedDefinitions) || refusedDefinitions.length > INHERITED_DEFINITION_LIMIT || refusedDefinitions.some(hash => typeof hash !== 'string' || !/^[0-9a-f]{64}$/.test(hash)))
+      throw new Error(`Invalid --hiraishi-grants: refusedDefinitions must be at most ${INHERITED_DEFINITION_LIMIT} sha256 hashes in lower-case hex`);
+    grants.refusedDefinitions = [...new Set(refusedDefinitions as string[])];
+  }
   if (instructions !== undefined) grants.instructions = parseInstructionSet(instructions);
   if (grants.networkMode && grants.maxNetworkMode && networkRank(grants.networkMode) > networkRank(grants.maxNetworkMode))
     throw new Error('Invalid --hiraishi-grants: networkMode cannot exceed maxNetworkMode');
@@ -387,6 +418,7 @@ export function mergeGrants(baseline: Config, grants: Grants): Config {
     networkDeny: baseline.networkDeny,
     deniedHosts: [...new Set([...baseline.deniedHosts, ...(grants.deniedHosts ?? [])])],
     deniedSendHosts: [...new Set([...baseline.deniedSendHosts, ...(grants.deniedSendHosts ?? [])])],
+    ...(grants.refusedDefinitions?.length ? { refusedDefinitions: grants.refusedDefinitions } : {}),
     readOnly: grants.replace?.readOnly !== undefined ? unique(grants.replace.readOnly) : unique([...baseline.readOnly, ...(grants.readOnly ?? [])]),
     readWrite: grants.replace?.readWrite !== undefined ? unique(grants.replace.readWrite) : unique([...baseline.readWrite, ...(grants.readWrite ?? [])]),
     // A host-launched child gets exactly the grants the parent passed, so its own configuration cannot widen them.
@@ -397,6 +429,7 @@ export function mergeGrants(baseline: Config, grants: Grants): Config {
     protectedNames: grants.parent ? [...new Set([...grants.parent.protectedNames, ...baseline.protectedNames])] : baseline.protectedNames,
     socatPath: baseline.socatPath,
     ...(baseline.auditor !== undefined ? { auditor: baseline.auditor } : {}),
+    ...(baseline.definitionRepeats !== undefined ? { definitionRepeats: baseline.definitionRepeats } : {}),
     ...(hostCommands ? { hostCommands } : {}),
   };
 }
@@ -410,6 +443,7 @@ export function restrictGrants(baseline: Config, grants: Grants): Config {
     ...(replace ? { replace } : {}),
     ...(grants.deniedHosts ? { deniedHosts: grants.deniedHosts } : {}),
     ...(grants.deniedSendHosts ? { deniedSendHosts: grants.deniedSendHosts } : {}),
+    ...(grants.refusedDefinitions ? { refusedDefinitions: grants.refusedDefinitions } : {}),
     ...(grants.denyRead ? { denyRead: grants.denyRead } : {}),
     ...(grants.hostCommands ? { hostCommands: grants.hostCommands } : {}),
     ...(grants.noHostCommands ? { noHostCommands: true } : {}),
