@@ -48,7 +48,6 @@
 
 ## 監査役
 
-
 ```json
 "auditor": false
 "auditor": { "model": "ollama-cloud/glm-5.3-flash", "thinking": "low" }

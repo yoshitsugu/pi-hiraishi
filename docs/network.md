@@ -48,7 +48,6 @@ The default mode is `allowlist`: only the hosts in `network.allow` are reachable
 
 ## Auditor
 
-
 ```json
 "auditor": false
 "auditor": { "model": "ollama-cloud/glm-5.3-flash", "thinking": "low" }
