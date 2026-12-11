@@ -16,7 +16,7 @@ import { SubagentSandboxes } from './subagent-sandbox.ts';
 import { installFooter } from './footer.ts';
 import type { DenialCount, NetworkDenial, NetworkUse } from './protocol.ts';
 import { Records } from './records.ts';
-import { INSTRUCTION_ENTRY, InstructionCapture, newest, onBranch, type InstructionSet } from './instructions.ts';
+import { INSTRUCTION_ENTRY, InstructionCapture, newest, onBranch, recordedInProcess, type InstructionSet } from './instructions.ts';
 
 // The session log is where the judgment record lives, so a log the sandbox could rewrite has to end the session.
 class SessionLogError extends Error {}
@@ -76,7 +76,8 @@ export default function hiraishi(pi: ExtensionAPI) {
   let hostCommands: Config['hostCommands'] = [];
   let hostBaseline: Config | undefined;
   const records = new Records();
-  const capture = new InstructionCapture();
+  const recorded = recordedInProcess();
+  const capture = new InstructionCapture(recorded);
   // The flag is read when called: pi sets the extension's flags after this factory returns.
   const callerStarted = () => startedByCaller(pi.getFlag('hiraishi-grants'));
   // What the parent's bridge passed. A session a caller started records nothing typed into it: the agent that started it
@@ -84,7 +85,7 @@ export default function hiraishi(pi: ExtensionAPI) {
   let received: InstructionSet | undefined;
   const instructions = (ctx: ExtensionContext): InstructionSet => callerStarted()
     ? received ?? { items: [], omitted: 0 }
-    : newest(onBranch(ctx.sessionManager.getBranch(), ctx.sessionManager.getEntries()));
+    : newest(onBranch(ctx.sessionManager.getBranch(), recorded));
   let instructionFailureShown = false;
   // Where pi keeps this session's log, read once per start. A session without a log (--no-session, or a host that does
   // not offer the session-log API at all) records nothing and has no log to protect.
@@ -333,16 +334,19 @@ export default function hiraishi(pi: ExtensionAPI) {
     if (token === lifecycle) display(ctx);
   };
   pi.on('input', (event, ctx) => { capture.input(event, ctx.mode, callerStarted(), ctx.sessionManager.getBranch().length); });
-  // The user message is saved before the reply starts, so the instruction is written after it and `/tree` back to before
-  // the message takes the instruction away with it. A run that ends with nothing queued settles what never became a message.
+  // The user message is saved before the reply starts, so its instruction is paired with it then. A run that ends with
+  // nothing queued settles what never became a message.
   const flushInstructions = (ctx: ExtensionContext, idle: boolean) => {
     if (!capture.waiting) return;
-    try { capture.flush(ctx.sessionManager.getBranch(), data => pi.appendEntry(INSTRUCTION_ENTRY, data), idle); }
+    // The capture records every instruction before it writes any to the log, so a failure while writing leaves them in
+    // force, and only the log lacks this one and the others of the same flush.
+    let writing = false;
+    try { capture.flush(ctx.sessionManager.getBranch(), data => { writing = true; pi.appendEntry(INSTRUCTION_ENTRY, data); writing = false; }, idle); }
     catch (error) {
-      // An instruction that could not be written is one the user gave and later decisions will not see.
       if (!instructionFailureShown) {
         instructionFailureShown = true;
-        ctx.ui.notify(`Hiraishi: your instruction could not be recorded: ${(error as Error).message}`, 'error');
+        ctx.ui.notify(writing ? `Hiraishi: your instruction counts, but could not be written to the session log: ${(error as Error).message}`
+          : `Hiraishi: your instruction could not be recorded: ${(error as Error).message}`, 'error');
       }
     }
   };
@@ -359,7 +363,7 @@ export default function hiraishi(pi: ExtensionAPI) {
       try {
         const active = current(ctx);
         const held = instructions(ctx);
-        const source = callerStarted() ? '親から受け取ったもの' : 'このセッションで打ったもの';
+        const source = callerStarted() ? '親から受け取ったもの' : 'このプロセスで打ったもの';
         ctx.ui.notify(`${request.screen(active, restoreMode(active.mode, modeBeforeOff, active.ceilingMode))}\n利用者の指示: ${held.items.length} 件(${source}${held.omitted ? `、古い ${held.omitted} 件は省略` : ''})`, 'info');
       } catch (e) { ctx.ui.notify(`Hiraishi: ${(e as Error).message}`, 'error'); }
       return;

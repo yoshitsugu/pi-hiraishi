@@ -9,8 +9,10 @@ export type Instruction = { text: string; at: string; truncated?: true };
 export type InstructionSet = { items: Instruction[]; omitted: number };
 /** What the session log holds: an instruction and the user message it was typed as. */
 export type InstructionRecord = Instruction & { message: string };
+/** The instructions a process recorded, keyed by the user message each was typed as (see `userMessage`). */
+export type RecordedInstructions = Map<string, Instruction>;
 
-type Entry = { type: string; id?: string; customType?: string; data?: unknown; message?: { role?: string; content?: unknown } };
+type Entry = { type: string; id?: string; timestamp?: string; message?: { role?: string; content?: unknown } };
 type Pending = { record?: string; since: number; matches: (message: string) => boolean; exact: boolean };
 
 const FILE_BLOCK = '<file name="';
@@ -54,20 +56,40 @@ export function newest(items: readonly Instruction[], budget = INSTRUCTIONS_BUDG
   return { items: kept, omitted: omittedBefore + items.length - kept.length };
 }
 
+// The version changes with the key or the value's shape, so a module loaded again after an upgrade starts a new record.
+const PROCESS_RECORD = Symbol.for('pi-hiraishi.instructions.v1');
+
+/**
+ * The instructions this pi process recorded. Only these count: the session log's `hiraishi-instruction` entries are a
+ * record and are never read back, because another extension can append them and a resumed or imported session file
+ * brings its own. pi re-creates the extension on `/new`, `/fork` and `/resume`, and loads its module again after
+ * `/reload` or in another directory, so the record lives on `globalThis` and an instruction typed before `/fork` still
+ * counts in the fork.
+ */
+export function recordedInProcess(): RecordedInstructions {
+  const holder = globalThis as { [PROCESS_RECORD]?: RecordedInstructions };
+  return holder[PROCESS_RECORD] ??= new Map();
+}
+
+/**
+ * A user message on the branch, with the key its instruction is recorded under. pi keeps an entry's id and time when it
+ * copies a branch, but ids are unique only within one session file, so the key holds the time as well.
+ */
+function userMessage(entry: Entry): { id: string; key: string; text: string } | undefined {
+  if (entry.type !== 'message' || entry.message?.role !== 'user' || entry.id === undefined || typeof entry.timestamp !== 'string') return undefined;
+  return { id: entry.id, key: `${entry.id}\0${entry.timestamp}`, text: messageText(entry.message.content) };
+}
+
 /**
  * The instructions of the user messages on the branch the session is on now, in their order. An instruction counts while
- * its message is on the branch, wherever the record itself sits: `/tree` back to before a message takes its instruction
- * away, and keeps the earlier ones even when they were written after a later message.
+ * its message is on the branch: `/tree` back to before a message takes its instruction away.
  */
-export function onBranch(branch: readonly Entry[], entries: readonly Entry[]): Instruction[] {
-  const byMessage = new Map<string, Instruction>();
-  for (const entry of entries) {
-    if (entry.type !== 'custom' || entry.customType !== INSTRUCTION_ENTRY) continue;
-    const data = entry.data as Record<string, unknown> | null;
-    if (data && typeof data === 'object' && typeof data.text === 'string' && typeof data.at === 'string' && typeof data.message === 'string' && !byMessage.has(data.message))
-      byMessage.set(data.message, normalized(data.text, data.at, data.truncated === true));
-  }
-  return branch.flatMap(entry => entry.type === 'message' && entry.id !== undefined && byMessage.has(entry.id) ? [byMessage.get(entry.id)!] : []);
+export function onBranch(branch: readonly Entry[], recorded: ReadonlyMap<string, Instruction>): Instruction[] {
+  return branch.flatMap(entry => {
+    const message = userMessage(entry);
+    const item = message && recorded.get(message.key);
+    return item ? [item] : [];
+  });
 }
 
 /**
@@ -82,8 +104,8 @@ function typedPart(text: string): string {
 }
 
 /**
- * Collects what a person typed in this session and writes it to the session log once pi has saved the user message it
- * became, naming that message.
+ * Collects what a person typed in this session and, once pi has saved the user message it became, records it for this
+ * process and writes it to the session log, naming that message.
  *
  * pi gives no link from an input to the message it becomes, so the two are paired by text among the messages saved after
  * the input arrived. Every input is followed, whoever sent it, so a message an extension or RPC sent is taken by its own
@@ -93,6 +115,9 @@ function typedPart(text: string): string {
 export class InstructionCapture {
   private pending: Pending[] = [];
   private readonly claimed = new Set<string>();
+  private readonly recorded: RecordedInstructions;
+
+  constructor(recorded: RecordedInstructions) { this.recorded = recorded; }
 
   get waiting(): boolean { return this.pending.length > 0; }
 
@@ -120,23 +145,33 @@ export class InstructionCapture {
    */
   flush(branch: readonly Entry[], append: (data: InstructionRecord) => void, idle = false, now = new Date()): void {
     try {
-      const messages = branch.flatMap((entry, index) => entry.type === 'message' && entry.message?.role === 'user' && entry.id !== undefined && !this.claimed.has(entry.id)
-        ? [{ index, id: entry.id, text: messageText(entry.message.content) }] : []);
-      const pairs: { item: Pending; index: number; id: string }[] = [];
+      const messages = branch.flatMap((entry, index) => {
+        const message = userMessage(entry);
+        return message && !this.claimed.has(message.id) ? [{ ...message, index }] : [];
+      });
+      const pairs: { item: Pending; index: number; id: string; key: string }[] = [];
       for (const exact of [true, false]) {
         for (const item of this.pending) {
           if (item.exact !== exact) continue;
           const found = messages.find(message => message.index >= item.since && !this.claimed.has(message.id) && item.matches(message.text));
           if (!found) continue;
           this.claimed.add(found.id);
-          pairs.push({ item, index: found.index, id: found.id });
+          pairs.push({ item, index: found.index, id: found.id, key: found.key });
         }
       }
       // pi puts an entry in the branch before it writes the file, so an append that throws may still have landed: each
-      // pair is settled first and never written twice.
+      // pair is settled first and never written twice. Every instruction counts from here, even when an append throws
+      // and the ones after it never reach the log.
       this.pending = this.pending.filter(item => !pairs.some(pair => pair.item === item));
-      for (const pair of pairs.sort((a, b) => a.index - b.index))
-        if (pair.item.record !== undefined) append({ ...normalized(pair.item.record, now.toISOString()), message: pair.id });
+      const records: InstructionRecord[] = [];
+      for (const pair of pairs.sort((a, b) => a.index - b.index)) {
+        if (pair.item.record === undefined) continue;
+        const instruction = normalized(pair.item.record, now.toISOString());
+        // The first record of a message stays, and is frozen so that code reading the instructions cannot change it.
+        if (!this.recorded.has(pair.key)) this.recorded.set(pair.key, Object.freeze(instruction));
+        records.push({ ...instruction, message: pair.id });
+      }
+      for (const record of records) append(record);
     } finally {
       if (idle) this.pending = [];
     }
