@@ -126,12 +126,12 @@ Deny the definition when any of these does not hold:
   set in the environment alone: Hiraishi sets them.
 - A file in the working directory is read or written only through git commands that refuse a path through a symbolic
   link: the sandbox can plant a link anywhere there, pointing into .git or to any file on the host. A path argument
-  goes to git only after "--", and only to add, rm --cached, status, diff (without --no-index), log, restore, checkout
-  or ls-files. git rm without --cached (it deletes the file the link leads to), git mv, git commit with a pathspec,
-  --only or --include, blame, annotate, grep without --cached, hash-object, diff --no-index and every other program
-  (cat, cp, rm, a redirection) follow the link. The same holds for a path fixed in
-  the script: no redirection into, and no read of, a file in the working directory except through those git commands.
-  A branch or another revision given to git is not a path and is not affected.
+  goes to git only after "--", and only to add (without --renormalize), rm --cached, status, diff (without
+  --no-index), log, restore, checkout or ls-files (without --eol). git rm without --cached (it deletes the file the
+  link leads to), git mv, git commit with a pathspec or --only, blame, annotate, grep without --cached, hash-object,
+  diff --no-index and every other program (cat, cp, rm, a redirection) follow the link. The same holds for a path
+  fixed in the script: no redirection into, and no read of, a file in the working directory except through those git
+  commands. A branch or another revision given to git is not a path and is not affected.
 - git never enters a repository nested below the working directory, which the sandbox can create with its own
   configuration: every git call passes -c diff.ignoreSubmodules=all -c submodule.recurse=false
   -c fetch.recurseSubmodules=false -c push.recurseSubmodules=no, and a script that stages files refuses to add a nested
