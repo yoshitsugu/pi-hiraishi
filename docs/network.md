@@ -66,7 +66,7 @@ The auditor is one model call with no tools. `model` is `provider/model`; `think
 
 ## Child sessions
 
-These rules cover children started through [host commands](host-commands.md) and [subagents](subagents.md).
+These rules cover children started through [host commands](host-commands.md); the second also covers [subagents](subagents.md). How a subagent treats a destination you refused is in [Subagents](subagents.md).
 
 - A host command child receives every destination you refused when it starts, in `{grants}`; nothing is dropped. A send to one of them is bounced once as well, so a send is not a way around your refusal. A session that has refused more than 400 destinations does not start a child (400 host names of the longest legal length are what one argument can carry), and says so instead of sending a shorter list. Its first request for one is bounced, and a re-ask with a reason goes to that child's own user, not to the auditor. The child's runner refuses such a destination in every mode until that child's user grants it, and the grant opens it in that child only. A destination you refuse after the child has started is not sent to it.
 - A destination you refused to send to (送信だけ拒否) reaches both kinds of child too, a host command child in `{grants}` and a subagent from this session. The child's runner refuses every method but GET and HEAD to it, and no grant there reopens sending. For a host command child the two lists together count toward the 400. A refusal made after the child started does not reach it.

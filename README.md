@@ -6,10 +6,10 @@ Filesystem and HTTP isolation for pi, powered by [Anthropic Sandbox Runtime](htt
 
 ## How it works
 
-- **Tools run in a sandbox.** pi's file and shell tools run inside SRT. The session working directory is readable and writable; other paths need a grant, in the configuration or for one run.
-- **The network follows a mode.** The default mode, `allowlist`, admits only GET and HEAD over HTTPS (port 443) to the hosts in `network.allow`. You switch the mode with `/hiraishi`.
+- **Tools run in a sandbox.** pi's file and shell tools run inside SRT. The session working directory is readable and writable; other paths need a grant, in the configuration or with `--hiraishi-grants` when pi starts.
+- **The network follows a mode.** The default mode, `allowlist`, admits only GET and HEAD over HTTPS (port 443) to the hosts in `network.allow` (empty by default). You switch the mode with `/hiraishi`.
 - **The agent asks for more when it needs it.** When a destination or a method is refused, the agent can ask `hiraishi_request` for a time-limited grant: `get` (GET and HEAD) or `send` (every method). The auditor, one model call, decides a `get` or passes it to you; only you decide a `send`.
-- **Delegation is checked against the ceilings.** Subagents, host commands and pi started with `--hiraishi-grants` are checked against the network ceiling (`maxNetworkMode`) and the path ceiling (your grants plus `maxReadOnly` and `maxReadWrite`). Going beyond them needs your approval or is refused.
+- **Delegation stays within the session.** A subagent or a host command child starts with the network mode the session has now, and asking for more asks you. Paths are checked against the path ceiling (your grants plus `maxReadOnly` and `maxReadWrite`), and a host command child or pi started with `--hiraishi-grants` is also checked against the network ceiling (`maxNetworkMode`). Going beyond a ceiling needs your approval or is refused.
 - **Host commands reach host programs.** A host command runs a program on the host that the sandbox cannot reach, as you declared it; the agent supplies only the values for its placeholders.
 
 ## Install
@@ -34,6 +34,8 @@ Save settings to `~/.pi/agent/hiraishi/config.json`. `HIRAISHI_CONFIG` overrides
   "network": { "allow": ["registry.npmjs.org"] }
 }
 ```
+
+Grants must name existing directories; otherwise the sandbox does not start and tools are refused.
 
 The settings most sessions need:
 
@@ -78,7 +80,7 @@ Hiraishi adds three tools for the agent:
 ## Limits
 
 - Writes change host files directly. Keep a separate copy of work you cannot lose.
-- `.git` and `.pi` are protected by default, so `git commit`, `git add`, `git init`, `git stash` and other commands that change the repository fail inside the sandbox. Run them through a host command ([Configuration](docs/configuration.md#safety-and-protected-names)).
+- `.git` and `.pi` are protected by default. `git commit`, `git add`, `git init`, `git stash` and other commands that change the repository fail inside the sandbox, and so does editing a project's `.pi`. Run them through a host command ([Configuration](docs/configuration.md#safety-and-protected-names)).
 - **GET alone can still disclose data or trigger remote changes.** Readable content may be sent to the model provider, and connections to the model provider work in every mode, including `off` ([Network](docs/network.md)).
 - Pi and installed extensions remain trusted host code. See [SECURITY.md](SECURITY.md) for the full boundary and limitations.
 

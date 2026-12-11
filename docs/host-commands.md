@@ -56,7 +56,7 @@ An operation that starts the host `pi` without `{hiraishi}` runs outside Hiraish
 The bridge rebuilds the child's permissions every time:
 - The requested paths are passed, together with every configured `readOnly` and `readWrite` grant that stays inside the session ceiling. `{grants}` does not have to request those.
 - A `{grants}` that names no `networkMode` gives the child the mode the session has now (lowered to a requested `maxNetworkMode`). The destination lists (`network.allow`, `network.deny`) are the ones in the configuration the child reads.
-- The child's network ceiling starts at the mode the session has now. A request above it asks the user, and without an interactive UI it is refused. The network mode and its ceiling are capped at the session ceiling.
+- The child may use up to the mode the session has now. A `{grants}` that asks for more asks the user, and without an interactive UI it is refused. A mode or ceiling above the session ceiling (`maxNetworkMode`) is refused without asking.
 - The session `denyRead` is added.
 - The expected working directory is pinned (the child verifies it).
 - `maxReadOnly` and `maxReadWrite` are not passed.
