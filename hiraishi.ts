@@ -201,7 +201,7 @@ export default function hiraishi(pi: ExtensionAPI) {
     const parent = current(ctx), epoch = parent.epoch;
     return () => parent === session && parent.status === 'ready' && parent.epoch === epoch;
   }, (ctx, permissions, signal, workspaceCwd) => children.open(current(ctx), ctx, permissions, signal, workspaceCwd),
-  ctx => { const parent = current(ctx); return ceilingOf(parent.config, parent.cwd, parent.mode); }, records);
+  ctx => { const parent = current(ctx); return { ...ceilingOf(parent.config, parent.cwd, parent.mode), maxNetworkMode: parent.ceilingMode }; }, records);
   const bridge = installHostBridge(pi, {
     hiraishiPath: sourcePath,
     commands: () => hostCommands ?? [],

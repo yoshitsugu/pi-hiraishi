@@ -1158,6 +1158,20 @@ integration('a subagent uses the caller reads in force and asks the caller audit
   } finally { await f.cleanup(); }
 });
 
+integration('a subagent above the configured maxNetworkMode is refused without a dialog; one at the ceiling is put to the user', async () => {
+  const f = await extensionFixture({ networkMode: 'allowlist', maxNetworkMode: 'http-get' }, {}, { hasUI: true, selectAnswer: 'Allow requested permissions' });
+  try {
+    const above = await f.nested.execute('a', 'hiraishi_subagent', { task: 'Review.', permissions: { networkMode: 'http-all', reason: 'Docs' } });
+    assert.equal(above.result.details.status, 'blocked', JSON.stringify(above.result.content));
+    assert.match(JSON.stringify(above.result.content), /exceeds the session ceiling http-get \(maxNetworkMode\)/);
+    assert.equal(f.selects.length, 0);
+    assert.equal(f.entries.map(entry => entry.data).filter(data => data.kind === 'grant' && data.grant === 'subagent').length, 0);
+    const at = await f.nested.execute('b', 'hiraishi_subagent', { task: 'Review.', permissions: { networkMode: 'http-get', reason: 'Docs' } });
+    assert.equal(at.result.details.status, 'complete', JSON.stringify(at.result.content));
+    assert.equal(f.selects.length, 1);
+  } finally { await f.cleanup(); }
+});
+
 integration('a child that would use more network than the session is refused without a UI, and the protected names travel with its grants', async () => {
   const f = await extensionFixture({
     networkMode: 'off', maxNetworkMode: 'http-all', protectedNames: ['.git', '.pi', '.hg'],
