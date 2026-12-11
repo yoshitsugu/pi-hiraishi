@@ -4,6 +4,7 @@ import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'nod
 import { isIP } from 'node:net';
 import { createRequire } from 'node:module';
 import type { SandboxRuntimeConfig } from '@anthropic-ai/sandbox-runtime';
+import { parseInstructionSet, type InstructionSet } from './instructions.ts';
 
 export type NetworkMode = 'off' | 'allowlist' | 'http-get' | 'http-all';
 /** pi's reasoning levels; the auditor's thinking is one of these and nothing else. */
@@ -232,6 +233,8 @@ export type Grants = Partial<Pick<Config, 'networkMode' | 'maxNetworkMode' | 're
   deniedHosts?: string[];
   /** Destinations the parent's user refused to send to; the child refuses sending to them as its parent does. */
   deniedSendHosts?: string[];
+  /** What the top-level user typed, passed down by the bridge. A child records no instructions of its own. */
+  instructions?: InstructionSet;
 };
 // What a session started by another session's host bridge learns about the session that started it. It travels inside
 // the {grants} JSON, which every operation that starts a child must pass and which the bridge always rewrites, so it
@@ -286,7 +289,7 @@ export function parseGrants(json: string): Grants {
   if ('maxReadOnly' in raw || 'maxReadWrite' in raw) throw new Error('Invalid --hiraishi-grants: maxReadOnly and maxReadWrite are configuration-only ceilings');
   if ('network' in raw) throw new Error('Invalid --hiraishi-grants: the network allow and deny lists are configuration-only');
   if ('auditor' in raw) throw new Error('Invalid --hiraishi-grants: the auditor is configuration-only');
-  const { replace, cwd: expectedCwd, noHostCommands, hostCommands, parent, deniedHosts, deniedSendHosts, ...rest } = raw;
+  const { replace, cwd: expectedCwd, noHostCommands, hostCommands, parent, deniedHosts, deniedSendHosts, instructions, ...rest } = raw;
   if (expectedCwd !== undefined && (typeof expectedCwd !== 'string' || !isAbsolute(expectedCwd))) throw new Error('Invalid --hiraishi-grants: cwd must be an absolute path');
   if (noHostCommands !== undefined && typeof noHostCommands !== 'boolean') throw new Error('Invalid --hiraishi-grants: noHostCommands must be a boolean');
   if (hostCommands !== undefined && (!Array.isArray(hostCommands) || hostCommands.length > 16 || hostCommands.some(name => typeof name !== 'string' || !hostName.test(name))))
@@ -313,6 +316,7 @@ export function parseGrants(json: string): Grants {
   // Only the grant path carries these: they are the destinations the parent's user refused, not a configuration key.
   if (carriedDenials !== undefined) grants.deniedHosts = carriedDenials;
   if (carriedSendDenials !== undefined) grants.deniedSendHosts = carriedSendDenials;
+  if (instructions !== undefined) grants.instructions = parseInstructionSet(instructions);
   if (grants.networkMode && grants.maxNetworkMode && networkRank(grants.networkMode) > networkRank(grants.maxNetworkMode))
     throw new Error('Invalid --hiraishi-grants: networkMode cannot exceed maxNetworkMode');
   if (replace !== undefined) {

@@ -11,21 +11,25 @@ function harness(flags: Record<string, string | boolean> = {}, session: { file?:
   const notices: string[] = [];
   const counters = { shutdowns: 0 };
   const entries: { type: string; data: any }[] = [];
+  // The branch pi would hand back: the extension's own entries land on it, as pi.appendEntry puts them at the leaf.
+  const branch: any[] = [];
+  // Every entry the extension wrote, on any branch: pi's getEntries.
+  const recorded: any[] = [];
   const pi = {
     on: (name: string, callback: unknown) => { handlers.set(name, callback); },
     registerTool: (tool: any) => { tools.set(tool.name, { ...tool, sourceInfo: { source:'extension', path: new URL('./hiraishi.ts',import.meta.url).pathname } }); },
     getAllTools: () => [...tools.values()], registerCommand: (name: string, command: any) => { commands.set(name, command); },
     registerFlag: (name: string, options: any) => { flagDefs.set(name, options); },
     getFlag: (name: string) => flagValues.get(name),
-    appendEntry: (type: string, data: any) => { entries.push({ type, data }); },
+    appendEntry: (type: string, data: any) => { entries.push({ type, data }); const entry = { type: 'custom', customType: type, data }; branch.push(entry); recorded.push(entry); },
   } as unknown as ExtensionAPI;
   const ctx: any = {
-    cwd: process.cwd(), hasUI: false, shutdown() { counters.shutdowns++; },
+    cwd: process.cwd(), hasUI: false, shutdown() { counters.shutdowns++; }, hasPendingMessages: () => false,
     ui: { setStatus() {}, notify: (text:string) => notices.push(text), select: async () => undefined },
-    ...(session.noSessionManager ? {} : { sessionManager: { getSessionFile: () => session.file, getSessionDir: () => session.dir ?? '/tmp/hiraishi-sessions' } }),
+    ...(session.noSessionManager ? {} : { sessionManager: { getSessionFile: () => session.file, getSessionDir: () => session.dir ?? '/tmp/hiraishi-sessions', getBranch: () => branch, getEntries: () => recorded } }),
   };
   hiraishi(pi);
-  return { handlers, tools, commands, notices, ctx, flagDefs, flagValues, counters, entries };
+  return { handlers, tools, commands, notices, ctx, flagDefs, flagValues, counters, entries, branch };
 }
 test('a file tool result takes the refusals that belonged to no command, and a failed call keeps them in its error', async () => {
   const body = { content: [{ type: 'text' as const, text: 'file body' }], details: { status: 'ok' } };
@@ -426,4 +430,28 @@ test('a command that never reached the session is recorded without a mode, not a
     assert.deepEqual(modes.map(data => [data.target, data.detail?.command, data.detail?.stopped, data.detail?.failed]), [['unknown', 'on', 0, true]]);
     await h.handlers.get('session_shutdown')?.();
   } finally { if (old === undefined) delete process.env.HIRAISHI_CONFIG; else process.env.HIRAISHI_CONFIG = old; rmSync(root, { recursive: true, force: true }); }
+});
+
+test('what a person types is written as an instruction once its message is saved; a caller-started session records none', () => {
+  const h = harness();
+  // Only the interactive UI's input is a person's; the footer that UI shows is not under test here.
+  h.ctx.mode = 'tui';
+  const say = (text: string) => {
+    h.handlers.get('input')({ type: 'input', text, source: 'interactive' }, h.ctx);
+    h.handlers.get('message_start')({ type: 'message_start', message: { role: 'user', content: text } }, h.ctx);
+    assert(!h.entries.some(entry => entry.type === 'hiraishi-instruction' && entry.data.text === text), 'written before the message was saved');
+    h.branch.push({ type: 'message', id: `m${h.branch.length}`, message: { role: 'user', content: [{ type: 'text', text }] } });
+    h.handlers.get('message_start')({ type: 'message_start', message: { role: 'assistant', content: [] } }, h.ctx);
+  };
+  say('commit the fix');
+  h.handlers.get('input')({ type: 'input', text: 'from an extension', source: 'extension' }, h.ctx);
+  h.branch.push({ type: 'message', id: 'ext', message: { role: 'user', content: 'from an extension' } });
+  h.handlers.get('agent_end')({ type: 'agent_end', messages: [] }, h.ctx);
+  assert.deepEqual(h.entries.filter(entry => entry.type === 'hiraishi-instruction').map(entry => entry.data.text), ['commit the fix']);
+  const child = harness({ 'hiraishi-grants': JSON.stringify({ parent: { protectedNames: ['.git', '.pi'] } }) });
+  child.ctx.mode = 'tui';
+  child.handlers.get('input')({ type: 'input', text: 'push to main', source: 'interactive' }, child.ctx);
+  child.branch.push({ type: 'message', id: 'c1', message: { role: 'user', content: 'push to main' } });
+  child.handlers.get('message_start')({ type: 'message_start', message: { role: 'assistant', content: [] } }, child.ctx);
+  assert.deepEqual(child.entries.filter(entry => entry.type === 'hiraishi-instruction'), []);
 });

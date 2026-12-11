@@ -5,6 +5,9 @@ import { isAbsolute } from 'node:path';
 import type { ExtensionAPI, ExtensionToolContext, ToolInfo } from '@earendil-works/pi-coding-agent';
 import { canonicalPath, ceilingViolations, exceedsNetworkCeiling, inheritedRefusals, INHERITED_LIST_LIMIT, narrowerMode, networkRank, parseGrants, within, type Ceiling, type Config, type Grants, type HostCommand, type HostOperation, type NetworkMode } from './policy.ts';
 import type { Records } from './records.ts';
+import { INSTRUCTIONS_BUDGET, newest, type InstructionSet } from './instructions.ts';
+// Linux caps one argv element at MAX_ARG_STRLEN (128 KiB); {grants} stays a little under it.
+const GRANTS_ARGUMENT_BYTES = 120 * 1024;
 
 export const HOST_TOOL = 'hiraishi_host';
 
@@ -22,6 +25,8 @@ export interface HostScope {
   inheritedHosts: string[];
   /** Destinations the user refused to send to, in this session or a parent; a child refuses sending to them too. */
   deniedSendHosts: string[];
+  /** The user's instructions this session holds: typed here at the top level, or received from its own parent. */
+  instructions: InstructionSet;
 }
 export interface HostExec { (bin: string, args: string[], options: { timeout: number; cwd: string; env?: string[]; signal?: AbortSignal }): Promise<{ output: string; failed: boolean; aborted?: boolean }> }
 export interface HostOptions {
@@ -297,6 +302,12 @@ const defaultExec: HostExec = (bin, args, options) => new Promise(resolve => {
     }));
 });
 
+// The dialog shows what the child may do; the user's own instructions would only push those lines off the screen.
+const shownGrants = (preview: string): ApprovalGrants => {
+  const { instructions, ...granted } = JSON.parse(preview) as ApprovalGrants & { instructions?: InstructionSet };
+  return instructions ? { ...granted, instructions: `${instructions.items.length} 件` } as ApprovalGrants : granted;
+};
+
 export function installHostBridge(pi: ExtensionAPI, options: HostOptions) {
   const exec = options.exec ?? defaultExec;
   const records = options.records;
@@ -318,6 +329,8 @@ export function installHostBridge(pi: ExtensionAPI, options: HostOptions) {
       throw new Refused(`This session refused ${refused.length + refusedSend.length} destinations, more than the ${INHERITED_LIST_LIMIT} a child can carry; start a new session to delegate.`);
     if (requested?.hostCommands !== undefined)
       throw new Error('Invalid {grants}: hostCommands cannot be selected by the caller; only commands marked delegable in the configuration are passed to a child.');
+    if (requested?.instructions !== undefined)
+      throw new Error('Invalid {grants}: instructions cannot be given by the caller; the bridge passes the user\'s own instructions to the child.');
     const baseline = options.baseline();
     const delegable = delegableCommands(options.commands());
     const delegate = (name: 'readOnly' | 'readWrite') => {
@@ -333,7 +346,7 @@ export function installHostBridge(pi: ExtensionAPI, options: HostOptions) {
     // A child the caller says nothing about works as this session does now, so delegating a task does not take the
     // network away from it. Raising only the ceiling leaves the child at that mode until it is raised there.
     const networkMode = narrowerMode(requested?.networkMode ?? scope.sessionMode, networkCeiling);
-    return JSON.stringify({
+    const grants = {
       networkMode,
       maxNetworkMode: networkCeiling,
       replace: { readOnly: delegate('readOnly'), readWrite: delegate('readWrite') },
@@ -344,7 +357,15 @@ export function installHostBridge(pi: ExtensionAPI, options: HostOptions) {
       parent: { protectedNames: [...new Set(scope.protectedNames)] },
       ...(refused.length ? { deniedHosts: refused } : {}),
       ...(refusedSend.length ? { deniedSendHosts: refusedSend } : {}),
-    });
+    };
+    // The instructions share the one argv element with the refusals, so they get what the rest leaves under the limit,
+    // newest first; the child is told how many it did not receive.
+    // 32 covers the `,"instructions":` key and its separators.
+    const room = Math.min(INSTRUCTIONS_BUDGET, GRANTS_ARGUMENT_BYTES - Buffer.byteLength(JSON.stringify(grants), 'utf8') - 32);
+    const carried = newest(scope.instructions.items, room, scope.instructions.omitted);
+    const withInstructions = JSON.stringify(carried.items.length || carried.omitted ? { ...grants, instructions: carried } : grants);
+    // Too little room even for an empty list: the child starts without instructions rather than past the limit.
+    return Buffer.byteLength(withInstructions, 'utf8') <= GRANTS_ARGUMENT_BYTES ? withInstructions : JSON.stringify(grants);
   };
 
   const substitute = async (template: string[], request: Request, operation: HostOperation, commandName: string, scope: HostScope, timeout: number, signal: AbortSignal | undefined, ctx: ExtensionToolContext, check: () => void) => {
@@ -418,7 +439,7 @@ export function installHostBridge(pi: ExtensionAPI, options: HostOptions) {
         ...(request.task !== undefined ? { task: request.task } : {}),
         ...(request.lines !== undefined ? { lines: request.lines } : {}),
         timeout,
-        ...(preview ? { granted: JSON.parse(preview) as ApprovalGrants } : {}),
+        ...(preview ? { granted: shownGrants(preview) } : {}),
           scope, home: canonicalPath(homedir()), sessionCommands: delegableCommands(options.commands()),
         }, signal);
       } catch (error) { failure = error; } finally {
