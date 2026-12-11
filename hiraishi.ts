@@ -11,6 +11,7 @@ import { attachRefusalNotes, createOperations } from './tools.ts';
 import { installSubagent } from './subagent.ts';
 import { installHostBridge, HOST_TOOL } from './host-bridge.ts';
 import { installRequest, REQUEST_TOOL } from './request.ts';
+import { OperationStore } from './operations.ts';
 import { SubagentSandboxes } from './subagent-sandbox.ts';
 import { installFooter } from './footer.ts';
 import type { DenialCount, NetworkDenial, NetworkUse } from './protocol.ts';
@@ -213,7 +214,7 @@ export default function hiraishi(pi: ExtensionAPI) {
     },
     records,
   });
-  const request = installRequest(pi, { session: ctx => current(ctx), caller: active => children.callerOf(active), records });
+  const request = installRequest(pi, { session: ctx => current(ctx), caller: active => children.callerOf(active), records, operations: new OperationStore(join(getAgentDir(), 'hiraishi', 'operations.json')) });
   pi.on('tool_call', (event, ctx) => {
     // The call never reaches a tool body, so its attribution comes from this event alone.
     const command = event.toolName === 'bash' ? commandOf(event.input) : undefined;
@@ -362,8 +363,13 @@ export default function hiraishi(pi: ExtensionAPI) {
       } catch (e) { ctx.ui.notify(`Hiraishi: ${(e as Error).message}`, 'error'); }
       return;
     }
+    const revoking = /^revoke(?:\s+(\S*))?$/.exec(arg);
+    if (revoking) {
+      try { ctx.ui.notify(await request.revoke(revoking[1] ?? ''), 'info'); } catch (e) { ctx.ui.notify(`Hiraishi: ${(e as Error).message}`, 'error'); }
+      return;
+    }
     const command = arg === 'off' || arg === 'on' ? arg : undefined;
-    if (!command && !isNetworkMode(arg)) { ctx.ui.notify('Choose off, on, allowlist, http-get, or http-all.', 'error'); return; }
+    if (!command && !isNetworkMode(arg)) { ctx.ui.notify('Choose off, on, allowlist, http-get, http-all, or revoke <name>.', 'error'); return; }
     let previous: NetworkMode | undefined;
     let target: NetworkMode | undefined;
     let stopped = 0;
@@ -399,7 +405,7 @@ export default function hiraishi(pi: ExtensionAPI) {
     }
   };
   pi.registerCommand('hiraishi', {
-    description: 'Show this session network mode, its grants and the auditor quota, and stop or restore all network access: /hiraishi off and /hiraishi on. Mode names are accepted too. Human command only.',
+    description: 'Show this session network mode, its grants, the auditor quota and the dictionary of host operations; stop or restore all network access with /hiraishi off and /hiraishi on; remove a host operation from the dictionary with /hiraishi revoke <name>. Mode names are accepted too. Human command only.',
     handler: networkCommand,
   });
   pi.registerCommand('hiraishi-network', {
