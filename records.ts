@@ -199,6 +199,15 @@ export class Records {
     });
   }
 
+  /** A definition judged for the dictionary of host operations, or revoked by the user. Never the script itself. */
+  definition(name: string, decision: { stage: string; decider: string; result: string; reason?: string; sha256?: string }) {
+    this.write('definition', {
+      target: recordText(name, 64), stage: decision.stage, decider: decision.decider, result: decision.result,
+      ...(decision.reason ? { reason: recordText(decision.reason, 64) } : {}),
+      ...(decision.sha256 ? { sha256: recordText(decision.sha256, 64) } : {}),
+    });
+  }
+
   /** `dialogKind` tells the two kinds apart: one the user reads a destination or an argument for, one a script. */
   dialog(dialog: string, decision: string, waitMs: number, dialogKind: 'view' | 'read' = 'view') {
     this.write('dialog', { dialog, decision: recordText(decision, 80), waitMs: Math.max(0, Math.round(waitMs)), dialogKind });
