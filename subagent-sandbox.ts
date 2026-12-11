@@ -48,7 +48,7 @@ export class SubagentSandboxes {
       networkAllow: [...parent.config.networkAllow], networkDeny: [...parent.config.networkDeny],
       // The parent's user refusals reach this child as inherited ones: no grant means no connection here either. This
       // child is built in process, so the transport limit that bounds {grants} does not apply: nothing is dropped.
-      deniedHosts: inheritedRefusals(parent.config.deniedHosts, parent.deniedHosts()),
+      deniedHosts: inheritedRefusals(parent.config.deniedHosts ?? [], parent.deniedHosts()),
       deniedSendHosts: parent.deniedSendHosts(),
       ...(readOnlyWorkspace ? { readOnlyWorkspace: true as const } : {}),
     };
