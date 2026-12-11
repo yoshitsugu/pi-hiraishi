@@ -18,17 +18,14 @@ export type HostPlaceholder = '{name}' | '{cwd}' | '{task}' | '{grants}' | '{lin
 export const hostPlaceholders: readonly HostPlaceholder[] = ['{name}', '{cwd}', '{task}', '{grants}', '{lines}', '{timeout}', '{hiraishi}'];
 export interface HostOperation { name: string; argv: string[]; timeoutSeconds?: number }
 export interface HostCommand { name: string; path: string; starts?: string; env?: string[]; delegable?: boolean; operations: HostOperation[] }
-export interface Config {
+/** The settings a configuration can express: what the configuration file sets, or what a caller builds with validateConfig. */
+export interface FileConfig {
   networkMode: NetworkMode;
   maxNetworkMode: NetworkMode;
   /** Hosts the allowlist mode admits for GET and HEAD over HTTPS; empty by default. */
   networkAllow: string[];
   /** Hosts no mode admits; empty by default. */
   networkDeny: string[];
-  /** Destinations the user refused in this session. Configuration cannot set them; a caller may carry a parent's. */
-  deniedHosts: string[];
-  /** Destinations the user refused to send to, carried from a parent the same way; only GET and HEAD stay open. */
-  deniedSendHosts: string[];
   readOnly: string[];
   readWrite: string[];
   maxReadOnly: string[];
@@ -36,23 +33,35 @@ export interface Config {
   denyRead: string[];
   /** Names the sandbox may never write below a writable root; .git and .pi by default. */
   protectedNames: string[];
-  /** What the sandboxes of the sessions that started this one can write. Configuration cannot set them; a caller passes them. */
-  parentWriteRoots?: string[];
-  parentCwd?: string;
   socatPath?: string;
   hostCommands?: HostCommand[];
   /** Who judges a get request: false means the user does. Model and thinking default to the session's. */
   auditor?: false | AuditorConfig;
+  /** When the user is told that a refused definition keeps being asked for. */
+  definitionRepeats?: DefinitionRepeats;
+}
+/**
+ * What a session learns from the session that started it. The configuration file cannot set any of it: it arrives
+ * through the grants a caller passes, or from the opener of an in-process child. A top-level session has none.
+ */
+export interface Inheritance {
+  /** Destinations the parent's user refused. They yield to a grant and can be asked for again with a reason. */
+  deniedHosts?: string[];
+  /** Destinations the parent's user refused to send to; only GET and HEAD stay open. */
+  deniedSendHosts?: string[];
+  /** What the sandboxes of the sessions that started this one can write. */
+  parentWriteRoots?: string[];
+  parentCwd?: string;
   /**
-   * Definitions (by sha256) refused in the session that started this one. Configuration cannot set them; the host
-   * bridge carries them. Here they are not refused: the auditor alone cannot admit them, and the user decides.
+   * Definitions (by sha256) refused in the session that started this one. Here they are not refused: the auditor
+   * alone cannot admit them, and the user decides.
    */
   refusedDefinitions?: string[];
-  /** When the user is told that a refused definition keeps being asked for. Configuration only. */
-  definitionRepeats?: DefinitionRepeats;
-  /** The working directory is mounted read-only. Configuration cannot set it; a review subagent is opened with it. */
+  /** The working directory is mounted read-only; a review subagent is opened with it. */
   readOnlyWorkspace?: true;
 }
+/** The settings a session runs with: its configuration file, and what the session that started it passed down. */
+export type Config = FileConfig & Inheritance;
 
 // Names the host's own tools read as control state: repository metadata for git, and pi's project directory.
 export const defaultProtectedNames: readonly string[] = ['.git', '.pi'];
@@ -112,7 +121,7 @@ export function parseJsonc(text: string): unknown {
 // so a configuration that lowers `maxNetworkMode` alone is not refused for contradicting a default it did not set.
 const defaultNetworkMode = (ceiling: NetworkMode): NetworkMode =>
   networkRank('allowlist') <= networkRank(ceiling) ? 'allowlist' : ceiling;
-export function validateConfig(value: unknown): Config {
+export function validateConfig(value: unknown): FileConfig {
   if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('Invalid Hiraishi configuration');
   const c = value as Record<string, unknown>;
   if ('allowCwdGitWrite' in c)
@@ -122,7 +131,7 @@ export function validateConfig(value: unknown): Config {
   if (c.networkMode !== undefined && !isNetworkMode(c.networkMode) || c.maxNetworkMode !== undefined && !isNetworkMode(c.maxNetworkMode))
     throw new Error('Invalid Hiraishi configuration: networkMode and maxNetworkMode take off, allowlist, http-get or http-all');
   const maxNetworkMode = (c.maxNetworkMode as NetworkMode) ?? 'http-all';
-  const result: Config = { networkMode: defaultNetworkMode(maxNetworkMode), maxNetworkMode, networkAllow: [], networkDeny: [], deniedHosts: [], deniedSendHosts: [], readOnly: [], readWrite: [], maxReadOnly: [], maxReadWrite: [], denyRead: [], protectedNames: [...defaultProtectedNames] };
+  const result: FileConfig = { networkMode: defaultNetworkMode(maxNetworkMode), maxNetworkMode, networkAllow: [], networkDeny: [], readOnly: [], readWrite: [], maxReadOnly: [], maxReadWrite: [], denyRead: [], protectedNames: [...defaultProtectedNames] };
   if (c.networkMode !== undefined) result.networkMode = c.networkMode as NetworkMode;
   if (c.network !== undefined) {
     const network = c.network;
@@ -241,14 +250,14 @@ function validateHostCommands(value: unknown): HostCommand[] {
     return { name: command.name, path: command.path, ...(command.starts !== undefined ? { starts: command.starts as string } : {}), ...(command.env !== undefined ? { env: [...new Set(command.env as string[])] } : {}), ...(command.delegable === true ? { delegable: true } : {}), operations };
   });
 }
-export function loadConfig(path: string): Config {
+export function loadConfig(path: string): FileConfig {
   try { return validateConfig(parseJsonc(readFileSync(path, 'utf8'))); }
   catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return validateConfig({}); throw error; }
 }
 
-export type Grants = Partial<Pick<Config, 'networkMode' | 'maxNetworkMode' | 'readOnly' | 'readWrite' | 'denyRead'>> & {
+export type Grants = Partial<Pick<FileConfig, 'networkMode' | 'maxNetworkMode' | 'readOnly' | 'readWrite' | 'denyRead'>> & {
   hostCommands?: string[];
-  replace?: Partial<Pick<Config, 'readOnly' | 'readWrite'>>;
+  replace?: Partial<Pick<FileConfig, 'readOnly' | 'readWrite'>>;
   /** Canonical workspace the child must start in; the child verifies it itself. */
   expectedCwd?: string;
   /** Drop host commands for this session so a delegated child cannot delegate again. */
@@ -284,7 +293,7 @@ export const exceedsNetworkCeiling = (requested: NetworkMode | undefined, limit:
   requested !== undefined && networkRank(requested) > networkRank(limit);
 // The ceiling a session may use. A child session passes the mode its parent has at that moment, so a parent running
 // with the network off cannot hand a child more than it has itself.
-export const ceilingOf = (config: Config, cwd?: string, mode: NetworkMode = config.maxNetworkMode): Ceiling => ({
+export const ceilingOf = (config: FileConfig, cwd?: string, mode: NetworkMode = config.maxNetworkMode): Ceiling => ({
   networkMode: mode,
   readOnly: [...config.readOnly, ...config.maxReadOnly, ...config.maxReadWrite, ...(cwd ? [cwd] : [])],
   readWrite: [...config.readWrite, ...config.maxReadWrite, ...(cwd ? [cwd] : [])],
@@ -408,7 +417,7 @@ export function ceilingViolations(grants: Grants, ceiling: Ceiling): string[] {
 }
 
 // A host command keep-list may only name configured commands, and never one that starts another child.
-function selectHostCommands(baseline: Config, grants: Grants): HostCommand[] | undefined {
+function selectHostCommands(baseline: FileConfig, grants: Grants): HostCommand[] | undefined {
   const requested = grants.hostCommands;
   if (requested !== undefined) {
     const configured = new Map((baseline.hostCommands ?? []).map(command => [command.name, command]));
@@ -426,8 +435,9 @@ function selectHostCommands(baseline: Config, grants: Grants): HostCommand[] | u
 // Unspecified fields inherit the baseline. Directory grants are additive unless replace names them explicitly;
 // denyRead only ever grows. An explicit grant ceiling (maxNetworkMode, else networkMode) caps the session; a value
 // above the configured maximum is only reached after the user approves it. Paths are canonicalized here so a later
-// symlink swap is detectable at startup.
-export function mergeGrants(baseline: Config, grants: Grants): Config {
+// symlink swap is detectable at startup. The baseline is a configuration, not a session: everything a session inherits
+// comes from the grants, and an inherited field on the baseline is ignored.
+export function mergeGrants(baseline: FileConfig, grants: Grants): Config {
   const unique = (paths: string[]) => [...new Set(paths.map(canonicalPath))];
   const ceiling = grants.maxNetworkMode ?? grants.networkMode ?? baseline.maxNetworkMode;
   const start = grants.networkMode ?? baseline.networkMode;
@@ -438,8 +448,8 @@ export function mergeGrants(baseline: Config, grants: Grants): Config {
     // The destination lists carry over from the configuration alone: no grant may add a host.
     networkAllow: baseline.networkAllow,
     networkDeny: baseline.networkDeny,
-    deniedHosts: [...new Set([...baseline.deniedHosts, ...(grants.deniedHosts ?? [])])],
-    deniedSendHosts: [...new Set([...baseline.deniedSendHosts, ...(grants.deniedSendHosts ?? [])])],
+    deniedHosts: grants.deniedHosts ?? [],
+    deniedSendHosts: grants.deniedSendHosts ?? [],
     ...(grants.refusedDefinitions?.length ? { refusedDefinitions: grants.refusedDefinitions } : {}),
     readOnly: grants.replace?.readOnly !== undefined ? unique(grants.replace.readOnly) : unique([...baseline.readOnly, ...(grants.readOnly ?? [])]),
     readWrite: grants.replace?.readWrite !== undefined ? unique(grants.replace.readWrite) : unique([...baseline.readWrite, ...(grants.readWrite ?? [])]),
@@ -458,7 +468,7 @@ export function mergeGrants(baseline: Config, grants: Grants): Config {
   };
 }
 // "Start with baseline" keeps every restriction the request asked for while dropping its additions.
-export function restrictGrants(baseline: Config, grants: Grants): Config {
+export function restrictGrants(baseline: FileConfig, grants: Grants): Config {
   const ceiling = ceilingOf(baseline);
   const requested = grants.maxNetworkMode ?? grants.networkMode;
   const lowered = requested && networkRank(requested) < networkRank(baseline.maxNetworkMode) ? requested : baseline.maxNetworkMode;

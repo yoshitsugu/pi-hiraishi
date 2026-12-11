@@ -39,7 +39,7 @@ test('a read-only workspace is read and never written, takes no write grants, an
 
 test('configuration rejects unknown settings and malformed grants', () => {
   for (const value of [null, [], { endpoint: 'https://classifier' }, { networkMode: 'all' }, { readOnly: ['relative'] }, { readWrite: ['/'] , unknown: true }, { denyRead: ['/tmp/*'] }, { socatPath: 'socat' }]) assert.throws(() => validateConfig(value));
-  assert.deepEqual(validateConfig({}), { networkMode: 'allowlist', maxNetworkMode: 'http-all', networkAllow: [], networkDeny: [], deniedHosts: [], deniedSendHosts: [], readOnly: [], readWrite: [], maxReadOnly: [], maxReadWrite: [], denyRead: [], protectedNames: ['.git', '.pi'] });
+  assert.deepEqual(validateConfig({}), { networkMode: 'allowlist', maxNetworkMode: 'http-all', networkAllow: [], networkDeny: [], readOnly: [], readWrite: [], maxReadOnly: [], maxReadWrite: [], denyRead: [], protectedNames: ['.git', '.pi'] });
   assert.deepEqual(parseJsonc('{/*comment*/ "url":"http://example.com", // comment\n"value":1}'), { url: 'http://example.com', value: 1 });
 });
 test('open HTTP sessions refuse literal IPs and localhost before the SRT DNS exemption', () => {
@@ -856,13 +856,12 @@ test('the request hook reads the grants on every request and reports only what t
 
 test('a caller carries the parent refusals and the configuration cannot set them', () => {
   assert.throws(() => validateConfig({ deniedHosts: ['refused.invalid'] }), /unknown setting/);
-  assert.deepEqual(validateConfig({}).deniedHosts, []);
   const base = validateConfig({});
   // The spelling is normalized and duplicates collapse, exactly like a destination list.
   const carried = mergeGrants(base, parseGrants(JSON.stringify({ deniedHosts: ['Refused.invalid.', 'refused.invalid'] })));
   assert.deepEqual(carried.deniedHosts, ['refused.invalid']);
   // Choosing the baseline keeps the restriction the request carried.
-  assert.deepEqual(restrictGrants(carried, parseGrants(JSON.stringify({ deniedHosts: ['other.invalid'] }))).deniedHosts, ['refused.invalid', 'other.invalid']);
+  assert.deepEqual(restrictGrants(base, parseGrants(JSON.stringify({ deniedHosts: ['Refused.invalid.', 'other.invalid'] }))).deniedHosts, ['refused.invalid', 'other.invalid']);
   for (const bad of [['127.0.0.1'], ['localhost'], ['single'], 'x', [1], ['ok.invalid', 'a b']])
     assert.throws(() => parseGrants(JSON.stringify({ deniedHosts: bad })), /deniedHosts/, JSON.stringify(bad));
   // The carried list has its own limit: the 64 of a configuration list is for a list an operator writes.
@@ -871,9 +870,11 @@ test('a caller carries the parent refusals and the configuration cannot set them
   assert.throws(() => parseGrants(JSON.stringify({ deniedHosts: many })), /deniedHosts/);
   // A refusal to send travels the same way, and only through the grants JSON.
   assert.throws(() => validateConfig({ deniedSendHosts: ['refused.invalid'] }), /unknown setting/);
+  // Nothing else a session inherits can come from a configuration either.
+  for (const value of [{ parentWriteRoots: ['/w'] }, { parentCwd: '/w' }]) assert.throws(() => validateConfig(value), /unknown setting/);
   const sendCarried = mergeGrants(base, parseGrants(JSON.stringify({ deniedSendHosts: ['Send.invalid.', 'send.invalid'] })));
   assert.deepEqual(sendCarried.deniedSendHosts, ['send.invalid']);
-  assert.deepEqual(restrictGrants(sendCarried, parseGrants(JSON.stringify({ deniedSendHosts: ['other.invalid'] }))).deniedSendHosts, ['send.invalid', 'other.invalid']);
+  assert.deepEqual(restrictGrants(base, parseGrants(JSON.stringify({ deniedSendHosts: ['Send.invalid.', 'other.invalid'] }))).deniedSendHosts, ['send.invalid', 'other.invalid']);
   assert.throws(() => parseGrants(JSON.stringify({ deniedSendHosts: ['127.0.0.1'] })), /deniedSendHosts/);
   assert.throws(() => parseGrants(JSON.stringify({ deniedSendHosts: many })), /deniedSendHosts/);
   // A configuration list keeps its own, smaller limit.

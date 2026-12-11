@@ -5,7 +5,7 @@ import {
   createReadToolDefinition, createWriteToolDefinition, createEditToolDefinition, createBashToolDefinition, getAgentDir,
   type ExtensionAPI, type ExtensionContext, type ToolDefinition,
 } from '@earendil-works/pi-coding-agent';
-import { canonicalPath, ceilingOf, ceilingViolations, isNetworkMode, loadConfig, mergeGrants, NETWORK_DENIAL_GUIDANCE, networkRank, ObsoleteSettingError, parseGrants, restrictGrants, startedByCaller, within, type Config, type NetworkMode } from './policy.ts';
+import { canonicalPath, ceilingOf, ceilingViolations, isNetworkMode, loadConfig, mergeGrants, NETWORK_DENIAL_GUIDANCE, networkRank, ObsoleteSettingError, parseGrants, restrictGrants, startedByCaller, within, type Config, type FileConfig, type NetworkMode } from './policy.ts';
 import { SandboxSession } from './session.ts';
 import { attachRefusalNotes, createOperations } from './tools.ts';
 import { installSubagent } from './subagent.ts';
@@ -79,7 +79,7 @@ export default function hiraishi(pi: ExtensionAPI) {
   let stops = 0;
   let retirement = Promise.resolve();
   let hostCommands: Config['hostCommands'] = [];
-  let hostBaseline: Config | undefined;
+  let hostBaseline: FileConfig | undefined;
   const records = new Records();
   const recorded = recordedInProcess();
   const capture = new InstructionCapture(recorded);
@@ -117,7 +117,7 @@ export default function hiraishi(pi: ExtensionAPI) {
   });
   const clean = (text: string) => text.replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, ch => `\\u{${ch.codePointAt(0)!.toString(16)}}`);
   let refused = false;
-  const resolveGrants = async (ctx: ExtensionContext, baseline: Config): Promise<Config> => {
+  const resolveGrants = async (ctx: ExtensionContext, baseline: FileConfig): Promise<Config> => {
     const raw = pi.getFlag('hiraishi-grants');
     if (typeof raw !== 'string' || !raw.trim()) return baseline;
     let grants;
@@ -214,7 +214,7 @@ export default function hiraishi(pi: ExtensionAPI) {
         writable: [parent.cwd, ...parent.config.readWrite], denyRead: parent.config.denyRead,
         inheritedWriteRoots: parent.config.parentWriteRoots ?? [],
         deniedHosts: parent.deniedHosts(),
-        inheritedHosts: parent.config.deniedHosts,
+        inheritedHosts: parent.config.deniedHosts ?? [],
         deniedSendHosts: parent.deniedSendHosts(),
         refusedDefinitions: request.refusedDefinitions(parent),
         instructions: instructions(ctx),

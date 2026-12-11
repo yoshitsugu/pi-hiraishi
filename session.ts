@@ -104,7 +104,7 @@ export class SandboxSession {
     this.ceilingMode = ceilingMode;
     // A refusal to send that came from the parent is this session's own from the start: it reaches the runner, the
     // request tool and the next child the same way.
-    for (const host of config.deniedSendHosts) this.deniedSend.add(host);
+    for (const host of config.deniedSendHosts ?? []) this.deniedSend.add(host);
   }
   get status() { return this.state; }
   get failureReason() { return this.failure; }
