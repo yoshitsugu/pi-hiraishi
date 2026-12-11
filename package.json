@@ -37,6 +37,7 @@
     "subagent-sandbox.ts",
     "host-bridge.ts",
     "instructions.ts",
+    "operations.ts",
     "config.sample.json",
     "README.md",
     "SECURITY.md",

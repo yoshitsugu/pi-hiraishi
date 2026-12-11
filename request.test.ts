@@ -77,8 +77,8 @@ test('the effect vocabulary is one parser and the auditor answer is one fixed sh
   assert.equal(parseEffect('send 127.0.0.1'), undefined);
   assert.equal(parseEffect('get localhost'), undefined);
   assert.equal(parseEffect(undefined), undefined);
-  assert.equal(parseAuditorAnswer('{"decision":"allow","findings":[]}'), 'allow');
-  assert.equal(parseAuditorAnswer('```json\n{"decision":"escalate","findings":["relay"]}\n```'), 'escalate');
+  assert.deepEqual(parseAuditorAnswer('{"decision":"allow","findings":[]}'), { decision: 'allow', findings: [] });
+  assert.deepEqual(parseAuditorAnswer('```json\n{"decision":"escalate","findings":["relay"]}\n```'), { decision: 'escalate', findings: ['relay'] });
   for (const text of ['', 'allow', '{"decision":"allow"}', '{"decision":"maybe","findings":[]}', '{"decision":"deny","findings":"no"}', '{"decision":"deny","findings":[1]}', '```json\n{"decision":"allow","findings":[]}\n```\ntrailing'])
     assert.equal(parseAuditorAnswer(text), undefined, text);
 });

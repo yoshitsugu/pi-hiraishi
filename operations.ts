@@ -103,7 +103,8 @@ const missing = (error: unknown) => (error as NodeJS.ErrnoException).code === 'E
  * dictionary unreadable rather than quietly smaller, and nothing is written over it until the user repairs it.
  */
 export class OperationStore {
-  constructor(readonly file: string) {}
+  readonly file: string;
+  constructor(file: string) { this.file = file; }
 
   /** For the tool description, which is built once when the extension loads. */
   readNow(): Dictionary {

@@ -671,6 +671,10 @@ async function extensionFixture(config: Record<string, unknown>, flags: Record<s
   const configPath = `${root}/config`;
   writeFileSync(configPath, JSON.stringify({ ...(socatPath ? { socatPath } : {}), ...config }));
   const previous = process.env.HIRAISHI_CONFIG;process.env.HIRAISHI_CONFIG = configPath;
+  // The dictionary of host operations lives under pi's agent directory: a fixture's own keeps the developer's out of the screen.
+  // The session's agentDir follows it. The policy still protects ~/.pi/agent, but not an agent directory that the person
+  // running the tests set in PI_CODING_AGENT_DIR themselves.
+  const previousAgentDir = process.env.PI_CODING_AGENT_DIR;process.env.PI_CODING_AGENT_DIR = `${root}/agent`;
   const { default: extension } = await import('./hiraishi.ts');
   const { wrapToolDefinition } = await import('./node_modules/@earendil-works/pi-coding-agent/dist/core/tools/tool-definition-wrapper.js');
   const { NestedToolCallRunner } = await import('./node_modules/@earendil-works/pi-coding-agent/dist/core/nested-tool-calls.js');
@@ -719,6 +723,7 @@ async function extensionFixture(config: Record<string, unknown>, flags: Record<s
   return { root, configPath, handlers, entries, branch, commands, notices, ctx, responses, completions, auditorAnswers, selects, assistant, nested, cleanup: async () => {
     await handlers.get('session_shutdown')?.();
     if (previous === undefined) delete process.env.HIRAISHI_CONFIG; else process.env.HIRAISHI_CONFIG = previous;
+    if (previousAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR; else process.env.PI_CODING_AGENT_DIR = previousAgentDir;
     rmSync(root, { recursive: true, force: true });
   } };
 }
@@ -837,20 +842,20 @@ integration('/hiraishi shows the session, off stops everything, and on restores 
   try {
     // The screen, and the older name, which runs the same command: the mode, the auditor's quota and no grant yet.
     await f.commands.get('hiraishi').handler('', f.ctx);
-    assert.equal(f.notices.at(-1), 'hiraishi: 通信 allowlist / 監査役の許可 0/20\n付与なし\n利用者の指示: 0 件(このセッションで打ったもの)');
+    assert.equal(f.notices.at(-1), 'hiraishi: 通信 allowlist / 監査役の許可 0/20\n付与なし\nホストの操作の定義なし\n利用者の指示: 0 件(このセッションで打ったもの)');
     await f.commands.get('hiraishi-network').handler('', f.ctx);
-    assert.equal(f.notices.at(-1), 'hiraishi: 通信 allowlist / 監査役の許可 0/20\n付与なし\n利用者の指示: 0 件(このセッションで打ったもの)');
+    assert.equal(f.notices.at(-1), 'hiraishi: 通信 allowlist / 監査役の許可 0/20\n付与なし\nホストの操作の定義なし\n利用者の指示: 0 件(このセッションで打ったもの)');
     // A grant the auditor admits is what the screen lists, with its effect, destination and remaining time.
     const granted = await f.nested.execute('call-screen-grant', 'hiraishi_request', { effect: 'get screen.invalid', reason: 'read the docs' });
     assert.equal((granted.result.details as any).status, 'granted', JSON.stringify(granted.result));
     await f.commands.get('hiraishi-network').handler('', f.ctx);
-    assert.match(f.notices.at(-1)!, /^hiraishi: 通信 allowlist \/ 監査役の許可 1\/20\n付与:\n- get https:\/\/screen\.invalid\/（残り \d+分）\n利用者の指示: 0 件\(このセッションで打ったもの\)$/);
+    assert.match(f.notices.at(-1)!, /^hiraishi: 通信 allowlist \/ 監査役の許可 1\/20\n付与:\n- get https:\/\/screen\.invalid\/（残り \d+分）\nホストの操作の定義なし\n利用者の指示: 0 件\(このセッションで打ったもの\)$/);
     // off from http-get. The screen the no-argument command opens says that nothing passes, which mode on returns to,
     // and still lists the grant in force; nothing gets out while off.
     await f.commands.get('hiraishi').handler('http-get', f.ctx);
     await f.commands.get('hiraishi').handler('off', f.ctx);
     await f.commands.get('hiraishi').handler('', f.ctx);
-    assert.match(f.notices.at(-1)!, /^hiraishi: 通信 off \/ 監査役の許可 1\/20\noff: 何も通さない（一覧も期限内の付与も止まる。ホストコマンドで起動済みの作業者には届かない）\n戻す: \/hiraishi on（http-get に戻る）\n付与:\n- get https:\/\/screen\.invalid\/（残り \d+分）\n利用者の指示: 0 件\(このセッションで打ったもの\)$/);
+    assert.match(f.notices.at(-1)!, /^hiraishi: 通信 off \/ 監査役の許可 1\/20\noff: 何も通さない（一覧も期限内の付与も止まる。ホストコマンドで起動済みの作業者には届かない）\n戻す: \/hiraishi on（http-get に戻る）\n付与:\n- get https:\/\/screen\.invalid\/（残り \d+分）\nホストの操作の定義なし\n利用者の指示: 0 件\(このセッションで打ったもの\)$/);
     refusedBecause(await nestedFetch(f.nested, 'call-off', 'screen.invalid'), 'off stops a grant that is still in force');
     // Choosing off again does not overwrite what the first off remembered, and the older name turns it back on.
     await f.commands.get('hiraishi').handler('off', f.ctx);
@@ -875,7 +880,7 @@ integration('on says the session ceiling leaves nothing to restore, instead of a
   const f = await extensionFixture({ maxNetworkMode: 'off' });
   try {
     await f.commands.get('hiraishi').handler('', f.ctx);
-    assert.equal(f.notices.at(-1), 'hiraishi: 通信 off / 監査役の許可 0/20\noff: 何も通さない（一覧も期限内の付与も止まる。ホストコマンドで起動済みの作業者には届かない）\n戻す先なし（上限 off）\n付与なし\n利用者の指示: 0 件(このセッションで打ったもの)');
+    assert.equal(f.notices.at(-1), 'hiraishi: 通信 off / 監査役の許可 0/20\noff: 何も通さない（一覧も期限内の付与も止まる。ホストコマンドで起動済みの作業者には届かない）\n戻す先なし（上限 off）\n付与なし\nホストの操作の定義なし\n利用者の指示: 0 件(このセッションで打ったもの)');
     await f.commands.get('hiraishi').handler('on', f.ctx);
     assert(f.notices.some(text => /^Hiraishi: this session's ceiling is off, so there is no mode to restore$/m.test(text)), f.notices.join('\n'));
     const modes = f.entries.map(entry => entry.data).filter(data => data.kind === 'grant' && data.grant === 'network-mode');
