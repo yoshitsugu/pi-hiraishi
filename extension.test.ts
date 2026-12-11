@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from 'node:fs';
 import hiraishi, { commandSteps, executed, noteRefusal, restoreMode } from './hiraishi.ts';
 import { Records } from './records.ts';
+import { onBranch, recordedInProcess } from './instructions.ts';
 import type { ExtensionAPI } from '@earendil-works/pi-coding-agent';
 
 function harness(flags: Record<string, string | boolean> = {}, session: { file?: string; dir?: string; noSessionManager?: boolean } = {}) {
@@ -15,13 +16,15 @@ function harness(flags: Record<string, string | boolean> = {}, session: { file?:
   const branch: any[] = [];
   // Every entry the extension wrote, on any branch: pi's getEntries.
   const recorded: any[] = [];
+  // Entry types whose write throws, as pi's does when the session file cannot be written.
+  const failing = new Set<string>();
   const pi = {
     on: (name: string, callback: unknown) => { handlers.set(name, callback); },
     registerTool: (tool: any) => { tools.set(tool.name, { ...tool, sourceInfo: { source:'extension', path: new URL('./hiraishi.ts',import.meta.url).pathname } }); },
     getAllTools: () => [...tools.values()], registerCommand: (name: string, command: any) => { commands.set(name, command); },
     registerFlag: (name: string, options: any) => { flagDefs.set(name, options); },
     getFlag: (name: string) => flagValues.get(name),
-    appendEntry: (type: string, data: any) => { entries.push({ type, data }); const entry = { type: 'custom', customType: type, data }; branch.push(entry); recorded.push(entry); },
+    appendEntry: (type: string, data: any) => { if (failing.has(type)) throw new Error('disk full'); entries.push({ type, data }); const entry = { type: 'custom', customType: type, data }; branch.push(entry); recorded.push(entry); },
   } as unknown as ExtensionAPI;
   const ctx: any = {
     cwd: process.cwd(), hasUI: false, shutdown() { counters.shutdowns++; }, hasPendingMessages: () => false,
@@ -29,7 +32,7 @@ function harness(flags: Record<string, string | boolean> = {}, session: { file?:
     ...(session.noSessionManager ? {} : { sessionManager: { getSessionFile: () => session.file, getSessionDir: () => session.dir ?? '/tmp/hiraishi-sessions', getBranch: () => branch, getEntries: () => recorded } }),
   };
   hiraishi(pi);
-  return { handlers, tools, commands, notices, ctx, flagDefs, flagValues, counters, entries, branch };
+  return { handlers, tools, commands, notices, ctx, flagDefs, flagValues, counters, entries, branch, failing };
 }
 test('a file tool result takes the refusals that belonged to no command, and a failed call keeps them in its error', async () => {
   const body = { content: [{ type: 'text' as const, text: 'file body' }], details: { status: 'ok' } };
@@ -440,18 +443,31 @@ test('what a person types is written as an instruction once its message is saved
     h.handlers.get('input')({ type: 'input', text, source: 'interactive' }, h.ctx);
     h.handlers.get('message_start')({ type: 'message_start', message: { role: 'user', content: text } }, h.ctx);
     assert(!h.entries.some(entry => entry.type === 'hiraishi-instruction' && entry.data.text === text), 'written before the message was saved');
-    h.branch.push({ type: 'message', id: `m${h.branch.length}`, message: { role: 'user', content: [{ type: 'text', text }] } });
+    h.branch.push({ type: 'message', id: `m${h.branch.length}`, timestamp: new Date(h.branch.length).toISOString(), message: { role: 'user', content: [{ type: 'text', text }] } });
     h.handlers.get('message_start')({ type: 'message_start', message: { role: 'assistant', content: [] } }, h.ctx);
   };
   say('commit the fix');
   h.handlers.get('input')({ type: 'input', text: 'from an extension', source: 'extension' }, h.ctx);
-  h.branch.push({ type: 'message', id: 'ext', message: { role: 'user', content: 'from an extension' } });
+  h.branch.push({ type: 'message', id: 'ext', timestamp: new Date(0).toISOString(), message: { role: 'user', content: 'from an extension' } });
   h.handlers.get('agent_end')({ type: 'agent_end', messages: [] }, h.ctx);
   assert.deepEqual(h.entries.filter(entry => entry.type === 'hiraishi-instruction').map(entry => entry.data.text), ['commit the fix']);
   const child = harness({ 'hiraishi-grants': JSON.stringify({ parent: { protectedNames: ['.git', '.pi'] } }) });
   child.ctx.mode = 'tui';
   child.handlers.get('input')({ type: 'input', text: 'push to main', source: 'interactive' }, child.ctx);
-  child.branch.push({ type: 'message', id: 'c1', message: { role: 'user', content: 'push to main' } });
+  child.branch.push({ type: 'message', id: 'c1', timestamp: new Date(0).toISOString(), message: { role: 'user', content: 'push to main' } });
   child.handlers.get('message_start')({ type: 'message_start', message: { role: 'assistant', content: [] } }, child.ctx);
   assert.deepEqual(child.entries.filter(entry => entry.type === 'hiraishi-instruction'), []);
+  recordedInProcess().clear();
+});
+
+test('an instruction the session log could not take still counts, and the notice says so', () => {
+  const h = harness();
+  h.ctx.mode = 'tui';
+  h.failing.add('hiraishi-instruction');
+  h.handlers.get('input')({ type: 'input', text: 'commit the fix', source: 'interactive' }, h.ctx);
+  h.branch.push({ type: 'message', id: 'm0', timestamp: new Date(0).toISOString(), message: { role: 'user', content: 'commit the fix' } });
+  h.handlers.get('message_start')({ type: 'message_start', message: { role: 'assistant', content: [] } }, h.ctx);
+  assert.deepEqual(onBranch(h.branch, recordedInProcess()).map(item => item.text), ['commit the fix']);
+  assert.deepEqual(h.notices, ['Hiraishi: your instruction counts, but could not be written to the session log: disk full']);
+  recordedInProcess().clear();
 });
