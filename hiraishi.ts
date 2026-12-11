@@ -209,6 +209,7 @@ export default function hiraishi(pi: ExtensionAPI) {
         deniedHosts: parent.deniedHosts(),
         inheritedHosts: parent.config.deniedHosts,
         deniedSendHosts: parent.deniedSendHosts(),
+        refusedDefinitions: request.refusedDefinitions(parent),
         instructions: instructions(ctx),
       };
     },

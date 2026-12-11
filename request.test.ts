@@ -1612,3 +1612,45 @@ test('the summary says when the script holds characters other than ASCII', async
     assert.doesNotMatch(h.selects[1]!.title, /ASCII 以外/);
   } finally { h.close(); }
 });
+
+test('a definition the parent session refused goes to the child\'s own user, never to its auditor alone', async () => {
+  const refused = digest({ ...hello, args: {}, env: [], timeoutSeconds: 120 });
+  const grants = { refusedDefinitions: [refused] };
+  const h = defineHarness({ delegated: true, grants });
+  try {
+    h.outputs.push(reply('allow'));
+    h.answers.push('辞書に入れる');
+    const admitted = await h.run(define('say-hello'));
+    assert.equal(status(admitted), 'granted');
+    assert.equal(h.requests.length, 0, 'the auditor is not asked');
+    assert.match(h.selects[0]!.title, /^この定義は、このセッションを始めたセッションで拒否されました/m);
+    // A definition the parent did not refuse is the auditor's, as before.
+    assert.equal(status(await h.run(define('say-bye', { description: 'Print bye.', script: 'echo bye' }))), 'granted');
+    assert.equal(h.requests.length, 1);
+  } finally { h.close(); }
+
+  const quiet = defineHarness({ delegated: true, hasUI: false, grants });
+  try {
+    quiet.outputs.push(reply('allow'));
+    const outcome = await quiet.run(define('say-hello'));
+    assert.equal(outcome.details.reason, 'user-required');
+    assert.match(outcome.content[0].text, /The session that started this one refused this definition/);
+    assert.equal(quiet.requests.length, 0);
+    assert.equal((await quiet.store.read()).size, 0);
+  } finally { quiet.close(); }
+
+  // What a session hands its children: its own refusals and what it inherited, not what the auditor left to the user.
+  const parent = defineHarness({ delegated: true, grants });
+  try {
+    parent.outputs.push(reply('deny'), reply('escalate'));
+    await parent.run(define('say-bye', { description: 'Print bye.', script: 'echo bye' }));
+    parent.answers.push(undefined);
+    await parent.run(define('say-hi', { description: 'Print hi.', script: 'echo hi' }));
+    parent.outputs.push(reply('escalate'));
+    parent.answers.push('拒否');
+    await parent.run(define('say-yo', { description: 'Print yo.', script: 'echo yo' }));
+    const bye = digest({ description: 'Print bye.', script: 'echo bye', args: {}, env: [], timeoutSeconds: 120 });
+    const yo = digest({ description: 'Print yo.', script: 'echo yo', args: {}, env: [], timeoutSeconds: 120 });
+    assert.deepEqual(parent.installed.refusedDefinitions(parent.session).sort(), [refused, bye, yo].sort());
+  } finally { parent.close(); }
+});

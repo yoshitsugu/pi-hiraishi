@@ -609,14 +609,22 @@ export function installRequest(pi: ExtensionAPI, options: {
           if (shared.policy === 'refuse')
             return done('denied', `The auditor is not asked in this session, so the definition ${name} is refused. Do not repeat it.`, 'auditor-failure', 'auditor', 'rules');
           const scriptRefused = state.refusedScripts.has(scriptDigest(definition.script));
-          const notes = scriptRefused ? ['このスクリプトは、このセッションで一度拒否した定義と同じです'] : [];
+          // A parent may refuse for itself what a child should still get, so here its refusal only takes the auditor out.
+          const parentRefused = !!session.config.refusedDefinitions?.includes(sha256);
+          const notes = [
+            ...(scriptRefused ? ['このスクリプトは、このセッションで一度拒否した定義と同じです'] : []),
+            ...(parentRefused ? ['この定義は、このセッションを始めたセッションで拒否されました（監査役だけでは辞書に入れません）'] : []),
+          ];
           if (shared.policy === 'user') return hasUser ? byUser('user', [], notes) : done('denied', cannotAsk, 'user-required', 'user', 'rules');
-          // The auditor is not asked again about what it already left to the user, nor about a script the user refused:
-          // either goes to the user, and is refused where there is none.
-          if (judged?.verdict === 'unsure' || scriptRefused) {
+          // The auditor is not asked again about what it already left to the user, nor about a script the user refused or
+          // a definition the parent session refused: each goes to the user, and is refused where there is none.
+          if (judged?.verdict === 'unsure' || scriptRefused || parentRefused) {
             if (hasUser) return byUser('auditor', judged?.findings ?? [], notes);
             const told = repeated();
-            return done('denied', `${scriptRefused ? `The user refused a definition with this script in this session, so` : `The auditor was unsure about this definition earlier in this session, so it is not asked again and`} the definition ${name} needs the user's decision, which this session cannot ask for.${toCaller}${told} Nothing was defined.`,
+            const why = scriptRefused ? 'The user refused a definition with this script in this session, so'
+              : parentRefused ? 'The session that started this one refused this definition, so the auditor alone cannot admit it here, and'
+              : 'The auditor was unsure about this definition earlier in this session, so it is not asked again and';
+            return done('denied', `${why} the definition ${name} needs the user's decision, which this session cannot ask for.${toCaller}${told} Nothing was defined.`,
               told ? 'repeated-refused' : 'user-required', 'rules', 'rules');
           }
           const answer = await askSessionAuditor(DEFINITION_INSTRUCTIONS, {
@@ -948,5 +956,10 @@ export function installRequest(pi: ExtensionAPI, options: {
     options.records?.definition(name, { stage: 'user', decider: 'user', result: 'revoke', sha256: removed.sha256 });
     return `ホストの操作 ${name} を辞書から取り消しました。全プロジェクトで使えなくなります。`;
   };
-  return { owns, noteUses, noteDenials, revoke, screen: (session: SandboxSession, restore?: NetworkMode) => screenFor(session, stateFor(session), restore, options.operations) };
+  /** What a host command child receives: the definitions this session refused and those it inherited itself. */
+  const refusedDefinitions = (session: SandboxSession) => [...new Set([
+    ...(session.config.refusedDefinitions ?? []),
+    ...[...stateFor(session).judged].filter(([, entry]) => entry.verdict !== 'unsure').map(([sha256]) => sha256),
+  ])];
+  return { owns, noteUses, noteDenials, revoke, refusedDefinitions, screen: (session: SandboxSession, restore?: NetworkMode) => screenFor(session, stateFor(session), restore, options.operations) };
 }

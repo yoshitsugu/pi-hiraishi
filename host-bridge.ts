@@ -3,7 +3,7 @@ import { statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { isAbsolute } from 'node:path';
 import type { ExtensionAPI, ExtensionToolContext, ToolInfo } from '@earendil-works/pi-coding-agent';
-import { canonicalPath, ceilingViolations, exceedsNetworkCeiling, inheritedRefusals, INHERITED_LIST_LIMIT, narrowerMode, networkRank, parseGrants, within, type Ceiling, type Config, type Grants, type HostCommand, type HostOperation, type NetworkMode } from './policy.ts';
+import { canonicalPath, ceilingViolations, exceedsNetworkCeiling, inheritedRefusals, INHERITED_DEFINITION_LIMIT, INHERITED_LIST_LIMIT, narrowerMode, networkRank, parseGrants, within, type Ceiling, type Config, type Grants, type HostCommand, type HostOperation, type NetworkMode } from './policy.ts';
 import type { Records } from './records.ts';
 import { INSTRUCTIONS_BUDGET, newest, type InstructionSet } from './instructions.ts';
 // Linux caps one argv element at MAX_ARG_STRLEN (128 KiB); {grants} stays a little under it.
@@ -25,6 +25,8 @@ export interface HostScope {
   inheritedHosts: string[];
   /** Destinations the user refused to send to, in this session or a parent; a child refuses sending to them too. */
   deniedSendHosts: string[];
+  /** Definitions refused in this session or carried from its parent, by sha256: a child's auditor alone cannot admit them. */
+  refusedDefinitions: string[];
   /** The user's instructions this session holds: typed here at the top level, or received from its own parent. */
   instructions: InstructionSet;
 }
@@ -327,6 +329,9 @@ export function installHostBridge(pi: ExtensionAPI, options: HostOptions) {
     const refusedSend = scope.deniedSendHosts;
     if (refused.length + refusedSend.length > INHERITED_LIST_LIMIT)
       throw new Refused(`This session refused ${refused.length + refusedSend.length} destinations, more than the ${INHERITED_LIST_LIMIT} a child can carry; start a new session to delegate.`);
+    const refusedDefinitions = scope.refusedDefinitions;
+    if (refusedDefinitions.length > INHERITED_DEFINITION_LIMIT)
+      throw new Refused(`This session refused ${refusedDefinitions.length} definitions, more than the ${INHERITED_DEFINITION_LIMIT} a child can carry; start a new session to delegate.`);
     if (requested?.hostCommands !== undefined)
       throw new Error('Invalid {grants}: hostCommands cannot be selected by the caller; only commands marked delegable in the configuration are passed to a child.');
     if (requested?.instructions !== undefined)
@@ -357,6 +362,7 @@ export function installHostBridge(pi: ExtensionAPI, options: HostOptions) {
       parent: { protectedNames: [...new Set(scope.protectedNames)] },
       ...(refused.length ? { deniedHosts: refused } : {}),
       ...(refusedSend.length ? { deniedSendHosts: refusedSend } : {}),
+      ...(refusedDefinitions.length ? { refusedDefinitions } : {}),
     };
     // The instructions share the one argv element with the refusals, so they get what the rest leaves under the limit,
     // newest first; the child is told how many it did not receive.

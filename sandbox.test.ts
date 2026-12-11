@@ -1245,7 +1245,7 @@ integration('host and subagent children reach the same real home grant through t
       ceiling: ceilingOf(f.session.config, f.session.cwd), sessionMode: f.session.mode,
       protectedNames: f.session.config.protectedNames,
       writable: [f.session.cwd, ...f.session.config.readWrite], denyRead: f.session.config.denyRead,
-      deniedHosts: f.session.deniedHosts(), inheritedHosts: f.session.config.deniedHosts, deniedSendHosts: f.session.deniedSendHosts(),
+      deniedHosts: f.session.deniedHosts(), inheritedHosts: f.session.config.deniedHosts, deniedSendHosts: f.session.deniedSendHosts(), refusedDefinitions: [],
       instructions: { items: [], omitted: 0 },
     }),
     // A host command starts the child pi outside the sandbox; the child reads its configuration and the grants it was

@@ -933,3 +933,17 @@ test('when a refused definition is reported is configuration, with defaults for 
     assert.throws(() => validateConfig({ definitionRepeats: bad }), /definitionRepeats/, JSON.stringify(bad));
   assert.deepEqual(mergeGrants(validateConfig({ definitionRepeats: { count: 4 } }), { readOnly: ['/tmp'] }).definitionRepeats, { count: 4, minutes: 10 });
 });
+
+test('the definitions a parent refused travel only in {grants}, as sha256 hashes', () => {
+  const hash = 'a'.repeat(64);
+  const grants = parseGrants(JSON.stringify({ refusedDefinitions: [hash, hash] }));
+  assert.deepEqual(grants.refusedDefinitions, [hash]);
+  assert.deepEqual(mergeGrants(validateConfig({}), grants).refusedDefinitions, [hash]);
+  assert.equal(mergeGrants(validateConfig({}), {}).refusedDefinitions, undefined);
+  assert.deepEqual(restrictGrants(validateConfig({}), grants).refusedDefinitions, [hash]);
+  const most = Array.from({ length: 100 }, (_, i) => i.toString(16).padStart(64, '0'));
+  assert.equal(parseGrants(JSON.stringify({ refusedDefinitions: most })).refusedDefinitions?.length, 100);
+  for (const bad of ['x', ['A'.repeat(64)], ['a'.repeat(63)], Array.from({ length: 101 }, (_, i) => i.toString(16).padStart(64, '0'))])
+    assert.throws(() => parseGrants(JSON.stringify({ refusedDefinitions: bad })), /refusedDefinitions/, JSON.stringify(bad).slice(0, 40));
+  assert.throws(() => validateConfig({ refusedDefinitions: [hash] }), /unknown setting/);
+});

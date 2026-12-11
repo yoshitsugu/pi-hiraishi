@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtempSync, mkdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { installHostBridge, HOST_TOOL, renderApproval, renderApprovalDetail, approvalChoices, displayWidth, type ApprovalInput, type HostExec } from './host-bridge.ts';
-import { canonicalPath, INHERITED_LIST_LIMIT, mergeGrants, parseGrants, validateConfig, type Config, type HostCommand, type NetworkMode } from './policy.ts';
+import { canonicalPath, INHERITED_DEFINITION_LIMIT, INHERITED_LIST_LIMIT, mergeGrants, parseGrants, validateConfig, type Config, type HostCommand, type NetworkMode } from './policy.ts';
 import { Records } from './records.ts';
 import type { ExtensionAPI, ExtensionToolContext } from '@earendil-works/pi-coding-agent';
 import { newest, type InstructionSet } from './instructions.ts';
@@ -29,7 +29,7 @@ interface Harness {
   run(input: Record<string, unknown>, signal?: AbortSignal): Promise<{ details: { status: string }; content: { text: string }[] }>;
 }
 
-function harness(configured: HostCommand[], roots: string[], options: { baseline?: Config; denyRead?: string[]; ceiling?: { networkMode: NetworkMode; readOnly: string[]; readWrite: string[] }; sessionMode?: NetworkMode; protectedNames?: string[]; ctx?: ExtensionToolContext; real?: boolean; records?: Records; deniedHosts?: string[]; inheritedHosts?: string[]; deniedSendHosts?: string[]; instructions?: InstructionSet } = {}): Harness {
+function harness(configured: HostCommand[], roots: string[], options: { baseline?: Config; denyRead?: string[]; ceiling?: { networkMode: NetworkMode; readOnly: string[]; readWrite: string[] }; sessionMode?: NetworkMode; protectedNames?: string[]; ctx?: ExtensionToolContext; real?: boolean; records?: Records; deniedHosts?: string[]; inheritedHosts?: string[]; deniedSendHosts?: string[]; refusedDefinitions?: string[]; instructions?: InstructionSet } = {}): Harness {
   const tools = new Map<string, any>();
   const calls: { bin: string; args: string[]; timeout: number; env?: string[] }[] = [];
   let failed = false;
@@ -58,7 +58,7 @@ function harness(configured: HostCommand[], roots: string[], options: { baseline
     hiraishiPath: '/opt/hiraishi/hiraishi.ts',
     commands: () => configured,
     baseline: () => baseline,
-    scope: () => ({ ceiling, sessionMode, protectedNames: options.protectedNames ?? ['.git', '.pi'], writable: roots, denyRead: options.denyRead ?? [], deniedHosts, inheritedHosts, deniedSendHosts, instructions: options.instructions ?? { items: [], omitted: 0 } }),
+    scope: () => ({ ceiling, sessionMode, protectedNames: options.protectedNames ?? ['.git', '.pi'], writable: roots, denyRead: options.denyRead ?? [], deniedHosts, inheritedHosts, deniedSendHosts, refusedDefinitions: options.refusedDefinitions ?? [], instructions: options.instructions ?? { items: [], omitted: 0 } }),
     ...(options.records ? { records: options.records } : {}),
     ...(options.real ? {} : { exec }),
   });
@@ -461,14 +461,14 @@ const approvalInput = (overrides: Partial<ApprovalInput> = {}): ApprovalInput =>
   command: 'hc', operation: 'run', cwd: '/work/outside', timeout: 120,
   scope: {
     ceiling: { networkMode: 'http-get', readOnly: ['/work/docs'], readWrite: ['/work/cache'] },
-    sessionMode: 'http-get', protectedNames: ['.git', '.pi'], writable: ['/work/ws', '/work/cache'], denyRead: ['/work/.env'], deniedHosts: [], inheritedHosts: [], deniedSendHosts: [], instructions: { items: [], omitted: 0 },
+    sessionMode: 'http-get', protectedNames: ['.git', '.pi'], writable: ['/work/ws', '/work/cache'], denyRead: ['/work/.env'], deniedHosts: [], inheritedHosts: [], deniedSendHosts: [], refusedDefinitions: [], instructions: { items: [], omitted: 0 },
   },
   home: '/home/u', sessionCommands: ['hc'],
   ...overrides,
 });
 const quietScope: ApprovalInput['scope'] = {
   ceiling: { networkMode: 'off', readOnly: ['/work/docs'], readWrite: ['/work/cache'] },
-  sessionMode: 'off', protectedNames: ['.git', '.pi'], writable: ['/work/ws', '/work/cache'], denyRead: ['/work/.env'], deniedHosts: [], inheritedHosts: [], deniedSendHosts: [], instructions: { items: [], omitted: 0 },
+  sessionMode: 'off', protectedNames: ['.git', '.pi'], writable: ['/work/ws', '/work/cache'], denyRead: ['/work/.env'], deniedHosts: [], inheritedHosts: [], deniedSendHosts: [], refusedDefinitions: [], instructions: { items: [], omitted: 0 },
 };
 const dangerLine = (lines: string[]) => lines.find(line => line.startsWith('! 危険度: '))!;
 const noGrantsCommand: HostCommand[] = [{ name: 'nc', path: '/usr/bin/nc', operations: [{ name: 'run', argv: ['run', '{cwd}', '{task}'] }] }];
@@ -772,6 +772,29 @@ test('the destinations the user refused to send to travel in {grants}, and count
     const refused = await full.run({ command: 'hc', operation: 'run', name: 'fix', cwd: `${root}/workspace`, task: 't' });
     assert.equal(refused.details.status, 'blocked');
     assert.match(refused.content[0]!.text, new RegExp(`refused ${INHERITED_LIST_LIMIT + 1} destinations`));
+    assert.equal(full.calls.length, 0);
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test('the definitions this session refused travel in {grants}, up to the limit a child can carry', async () => {
+  const { root, roots, baseline } = setup();
+  try {
+    const hash = 'b'.repeat(64);
+    const h = harness(commands, roots, { baseline, refusedDefinitions: [hash] });
+    assert.equal((await h.run({ command: 'hc', operation: 'run', name: 'fix', cwd: `${root}/workspace`, task: 't' })).details.status, 'complete');
+    assert.deepEqual(JSON.parse(h.calls[0]!.args[10]!).refusedDefinitions, [hash]);
+    // The caller cannot empty the list: only the session's own refusals travel.
+    assert.equal((await h.run({ command: 'hc', operation: 'run', name: 'fix-2', cwd: `${root}/workspace`, task: 't', grants: JSON.stringify({ refusedDefinitions: [] }) })).details.status, 'complete');
+    assert.deepEqual(JSON.parse(h.calls[1]!.args[10]!).refusedDefinitions, [hash]);
+    const most = harness(commands, roots, { baseline, refusedDefinitions: Array.from({ length: INHERITED_DEFINITION_LIMIT }, (_, i) => i.toString(16).padStart(64, '0')) });
+    assert.equal((await most.run({ command: 'hc', operation: 'run', name: 'fix', cwd: `${root}/workspace`, task: 't' })).details.status, 'complete');
+    const plain = harness(commands, roots, { baseline });
+    await plain.run({ command: 'hc', operation: 'run', name: 'fix', cwd: `${root}/workspace`, task: 't' });
+    assert.equal(JSON.parse(plain.calls[0]!.args[10]!).refusedDefinitions, undefined);
+    const full = harness(commands, roots, { baseline, refusedDefinitions: Array.from({ length: INHERITED_DEFINITION_LIMIT + 1 }, (_, i) => i.toString(16).padStart(64, '0')) });
+    const refused = await full.run({ command: 'hc', operation: 'run', name: 'fix', cwd: `${root}/workspace`, task: 't' });
+    assert.equal(refused.details.status, 'blocked');
+    assert.match(refused.content[0]!.text, new RegExp(`refused ${INHERITED_DEFINITION_LIMIT + 1} definitions`));
     assert.equal(full.calls.length, 0);
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
