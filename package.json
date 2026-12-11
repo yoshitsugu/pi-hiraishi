@@ -32,6 +32,7 @@
     "session.ts",
     "tools.ts",
     "records.ts",
+    "decision.ts",
     "subagent.ts",
     "request.ts",
     "subagent-sandbox.ts",

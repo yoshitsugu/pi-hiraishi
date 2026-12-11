@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import type { AuditorFailure, Decider, RecordedResult, ReasonCode, RunOutcome, Stage } from './decision.ts';
 import type { NetworkMode } from './policy.ts';
 
 /** The custom entry type hiraishi writes into the session log. It is never sent to the model. */
@@ -29,6 +30,9 @@ export const settingsDigest = (text: string) => createHash('sha256').update(text
  * session log) is on the host side, out of the sandbox's reach.
  */
 const denialTargetLimit = 8;
+
+/** One decision as the session log writes it, whatever was asked for. */
+type RecordedDecision = { stage: Stage; decider: Decider; result: Exclude<RecordedResult, 'revoke'>; reason?: ReasonCode };
 
 export class Records {
   private sink?: RecordsSink;
@@ -160,7 +164,7 @@ export class Records {
    * who settled it: a request refused by the session policy after an auditor failure is stage `auditor`, decider
    * `rules`. The reason is a short classification, never the agent's own text or the auditor's findings.
    */
-  request(effect: string, target: string, decision: { stage: string; decider: string; result: string; reason?: string; expiresAt?: number }) {
+  request(effect: 'get' | 'send' | 'invalid', target: string, decision: RecordedDecision & { expiresAt?: number }) {
     this.write('request', {
       effect: recordText(effect, 32), target: recordText(target), stage: decision.stage, decider: decision.decider, result: decision.result,
       ...(decision.reason ? { reason: recordText(decision.reason, 64) } : {}),
@@ -169,7 +173,7 @@ export class Records {
   }
 
   /** One failed attempt to obtain a judgment: an error, the timeout, or output that was not the fixed shape. */
-  auditor(target: string, failure: string, attempts: number) {
+  auditor(target: string, failure: AuditorFailure, attempts: number) {
     this.write('auditor', { target: recordText(target), failure: recordText(failure, 32), attempts: Math.max(1, Math.round(attempts)) });
   }
 
@@ -177,7 +181,7 @@ export class Records {
    * One decision about extending the grant of a get. `minutes` is what the agent asked for and `expiresAt` is where the
    * grant ends after it (unchanged when the extension was refused); `extensions` is how often it has been extended.
    */
-  extend(target: string, decision: { stage: string; decider: string; result: string; reason?: string; minutes: number; expiresAt: number; extensions: number }) {
+  extend(target: string, decision: RecordedDecision & { minutes: number; expiresAt: number; extensions: number }) {
     this.write('extend', {
       target: recordText(target), stage: decision.stage, decider: decision.decider, result: decision.result,
       ...(decision.reason ? { reason: recordText(decision.reason, 64) } : {}),
@@ -191,7 +195,7 @@ export class Records {
    * One decision about the destinations the auditor may admit: what the agent asked for, how many were added, and the
    * limit afterwards. The target is the name of the session's working directory, as the auditor is told it.
    */
-  quota(target: string, decision: { stage: string; decider: string; result: string; reason?: string; requested: number; added: number; limit: number }) {
+  quota(target: string, decision: RecordedDecision & { requested: number; added: number; limit: number }) {
     this.write('quota', {
       target: recordText(target), stage: decision.stage, decider: decision.decider, result: decision.result,
       ...(decision.reason ? { reason: recordText(decision.reason, 64) } : {}),
@@ -200,7 +204,7 @@ export class Records {
   }
 
   /** A definition judged for the dictionary of host operations, or revoked by the user. Never the script itself. */
-  definition(name: string, decision: { stage: string; decider: string; result: string; reason?: string; sha256?: string }) {
+  definition(name: string, decision: Omit<RecordedDecision, 'result'> & { result: RecordedResult; sha256?: string }) {
     this.write('definition', {
       target: recordText(name, 64), stage: decision.stage, decider: decision.decider, result: decision.result,
       ...(decision.reason ? { reason: recordText(decision.reason, 64) } : {}),
@@ -212,7 +216,7 @@ export class Records {
    * One request to run a host operation from the dictionary: who decided it and, when it ran, how it ended. The quote is
    * the user's own instruction the auditor relied on, cut short; the arguments' values are never written.
    */
-  run(name: string, decision: { stage: string; decider: string; result: string; reason?: string; sha256?: string; instruction?: string; outcome?: string; exitCode?: number | null; signal?: string }) {
+  run(name: string, decision: RecordedDecision & { sha256?: string; instruction?: string; outcome?: RunOutcome; exitCode?: number | null; signal?: string }) {
     this.write('run', {
       target: recordText(name, 64), stage: decision.stage, decider: decision.decider, result: decision.result,
       ...(decision.reason ? { reason: recordText(decision.reason, 64) } : {}),

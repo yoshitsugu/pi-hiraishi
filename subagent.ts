@@ -1,5 +1,6 @@
 import type { ExtensionAPI, ExtensionToolContext, ToolInfo } from '@earendil-works/pi-coding-agent';
 import { canonicalPath, ceilingViolations, exceedsNetworkCeiling, isWorkspacePath, narrowerMode, type Ceiling, type NetworkMode, validateConfig, validateWorkspace } from './policy.ts';
+import type { DenialReason } from './decision.ts';
 import type { Records } from './records.ts';
 import { REQUEST_TOOL } from './request.ts';
 import type { OpenSubagentSandbox, SubagentPermissions } from './subagent-sandbox.ts';
@@ -12,7 +13,7 @@ type Request = {
 };
 type ModelContext = Parameters<ExtensionToolContext['modelRegistry']['complete']>[1];
 // The reasons a subagent's request is refused for that only its caller (or the caller's user) can resolve.
-const CALLER_REASONS = new Set(['user-required', 'caller-only', 'quota-full', 'auditor-failure', 'mode-off']);
+const CALLER_REASONS: ReadonlySet<string> = new Set<DenialReason>(['user-required', 'caller-only', 'quota-full', 'auditor-failure', 'mode-off']);
 // networkMode is the mode the parent has now, which a child may start with; maxNetworkMode is the session ceiling, which
 // no dialog goes past.
 export type SubagentCeiling = Ceiling & { maxNetworkMode: NetworkMode };
