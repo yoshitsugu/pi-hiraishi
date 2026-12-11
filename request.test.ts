@@ -6,6 +6,7 @@ import { AUDITOR_HOST_LIMIT, mergeGrants, parseGrants, validateConfig, type Netw
 import { Records } from './records.ts';
 import { SandboxSession } from './session.ts';
 import { installRequest, parseEffect, parseAuditorAnswer, REQUEST_TOOL } from './request.ts';
+import { OperationStore, type Dictionary } from './operations.ts';
 
 const reply = (decision: string, findings: string[] = []) =>
   ({ role: 'assistant', content: [{ type: 'text', text: JSON.stringify({ decision, findings }) }], stopReason: 'stop', timestamp: 0 }) as any;
@@ -13,7 +14,7 @@ const aborted = { role: 'assistant', content: [], stopReason: 'aborted', timesta
 
 // The tool, its registration, a stopped session in a chosen mode, and a model registry that never calls a model. The
 // session is only used for its mode, its config, its grant list and its `delegated` flag, so it does not need a runner.
-function harness(options: { mode?: NetworkMode; allow?: string[]; deny?: string[]; auditor?: false | { model?: string; thinking?: string }; hasUI?: boolean; delegated?: boolean; grants?: Record<string, unknown>; deadlineMs?: number; hold?: boolean; caller?: { auditor?: false | { model?: string; thinking?: string } } } = {}) {
+function harness(options: { mode?: NetworkMode; allow?: string[]; deny?: string[]; auditor?: false | { model?: string; thinking?: string }; hasUI?: boolean; delegated?: boolean; grants?: Record<string, unknown>; deadlineMs?: number; hold?: boolean; caller?: { auditor?: false | { model?: string; thinking?: string } }; operations?: OperationStore } = {}) {
   const root = mkdtempSync('/tmp/hiraishi-request-');
   mkdirSync(`${root}/project`);
   const network = options.allow !== undefined || options.deny !== undefined ? { ...(options.allow !== undefined ? { allow: options.allow } : {}), ...(options.deny !== undefined ? { deny: options.deny } : {}) } : undefined;
@@ -35,7 +36,7 @@ function harness(options: { mode?: NetworkMode; allow?: string[]; deny?: string[
   const entries: { type: string; data: any }[] = [];
   const records = new Records();
   records.attach((type, data) => entries.push({ type, data }));
-  const installed = installRequest(pi as any, { session: () => session, caller: active => active === session ? caller : undefined, records, ...(options.deadlineMs !== undefined ? { deadlineMs: options.deadlineMs } : {}) });
+  const installed = installRequest(pi as any, { session: () => session, caller: active => active === session ? caller : undefined, records, ...(options.deadlineMs !== undefined ? { deadlineMs: options.deadlineMs } : {}), ...(options.operations ? { operations: options.operations } : {}) });
   const outputs: any[] = [];
   const answers: (string | undefined)[] = [];
   const selects: { title: string; choices: string[] }[] = [];
@@ -571,6 +572,24 @@ test('a cancelled request is not an auditor failure', async () => {
     assert.equal(during.selects.length, 0);
     assert.equal(during.entries.filter(entry => entry.data.kind === 'auditor').length, 0);
   } finally { during.close(); }
+});
+
+test('a definition the auditor admitted is not written once the request is cancelled', async () => {
+  const dir = mkdtempSync('/tmp/hiraishi-operations-');
+  const controller = new AbortController();
+  // The request is cancelled after the judgment, while the write waits for the dictionary's lock.
+  const store = new class extends OperationStore {
+    override update<T>(change: (dictionary: Dictionary) => { result: T; write: boolean }) {
+      controller.abort();
+      return super.update(change);
+    }
+  }(`${dir}/operations.json`);
+  const h = harness({ operations: store });
+  try {
+    h.outputs.push(reply('allow'));
+    await assert.rejects(h.run({ effect: 'define say-hello', reason: 'greet', definition: { description: 'Print hello.', script: 'echo hello' } }, controller.signal), /Hiraishi request cancelled/);
+    assert.equal((await store.read()).size, 0);
+  } finally { h.close(); rmSync(dir, { recursive: true, force: true }); }
 });
 
 test('minutes bounds the grant, and an out of range value is refused', async () => {

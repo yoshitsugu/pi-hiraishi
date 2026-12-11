@@ -496,9 +496,11 @@ export function installRequest(pi: ExtensionAPI, options: {
           // The entry is written under the dictionary's lock after the judgment, which can take minutes: another session
           // may have defined the same name meanwhile, and the check is made again against what is in the file then.
           const admit = async (stage: Stage, decider: Decider): Promise<Result> => {
-            let outcome: 'added' | 'same' | 'conflict';
+            let outcome: 'added' | 'same' | 'conflict' | 'cancelled';
             try {
               outcome = await store.update(current => {
+                // The wait for the lock can outlast the request: a cancelled one writes nothing.
+                if (signal?.aborted) return { result: 'cancelled' as const, write: false };
                 const existing = current.get(name);
                 if (existing) return { result: sameDefinition(existing, definition) ? 'same' as const : 'conflict' as const, write: false };
                 current.set(name, { ...definition, sha256, definedAt: new Date().toISOString(), projects: [] });
@@ -507,6 +509,7 @@ export function installRequest(pi: ExtensionAPI, options: {
             } catch (error) {
               return done('unavailable', `The definition was admitted, but the dictionary could not be written (${(error as Error).message}). Nothing was defined.`, 'dictionary-write', stage, decider);
             }
+            if (outcome === 'cancelled') throw new Error('Hiraishi request cancelled');
             if (outcome === 'conflict') return done('denied', `${conflictText}${await listing()}`, 'define-conflict', 'rules', 'rules');
             if (outcome === 'added' && ctx.hasUI) ctx.ui.notify(`Hiraishi: ホストの操作 ${name} を辞書に入れました(${decider === 'auditor' ? '監査役が審査' : '利用者が許可'})。/hiraishi で一覧と取り消し`, 'info');
             return done('granted', `${name} is in the dictionary now${decider === 'user' ? ', admitted by the user' : ''}. Running it is not available yet.${await listing()}`, decider, stage, decider, sha256);
