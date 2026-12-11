@@ -641,6 +641,7 @@ test('a definition the auditor admits is written and listed; one it refuses or c
     const refused = await h.run(define('leak', { description: 'Print a token.', script: 'echo "$TOKEN"', env: ['TOKEN'] }));
     assert.equal(status(refused), 'denied');
     assert.match(refused.content[0].text, /The auditor refused the definition leak\. Its findings: it prints a credential/);
+    assert.deepEqual([definitions(h).at(-1)!.result, definitions(h).at(-1)!.reason], ['deny', 'define-denied']);
 
     h.outputs.push(new Error('network down'), new Error('network down'));
     const failed = await h.run(define('broken', { description: 'Print hi.', script: 'echo hi' }));
@@ -858,6 +859,7 @@ test('a dictionary that cannot be read or is missing defines nothing', async () 
     const outcome = await h.run(define('say-hello'));
     assert.equal(status(outcome), 'unavailable');
     assert.match(outcome.content[0].text, /cannot be read .* so nothing was defined\. Only the user can repair or remove/);
+    assert.deepEqual([definitions(h).at(-1)!.result, definitions(h).at(-1)!.reason], ['unavailable', 'dictionary-unreadable']);
     assert.equal(h.requests.length, 0);
     assert.equal(readFileSync(h.store.file, 'utf8'), 'not json');
   } finally { h.close(); }
