@@ -2,7 +2,7 @@
 
 [README](../README.ja.md) · [English](host-operations.md) | 日本語
 
-エージェントは、ホストの操作を提案できます。サンドボックスの外、ホストで、あなたの資格情報で動くbashスクリプトです。`hiraishi_request`に`define <名前>`と`definition`を求め、認められた定義は全プロジェクトで共有する辞書に入ります。`run <名前>`で実行し、あなたの指示が求めていれば確認なしで動きます（[操作の実行](#操作の実行)）。
+エージェントは、ホストの操作を提案できます。サンドボックスの外、ホストで、あなたの資格情報で動くbashスクリプトです。`hiraishi_request`に`define <名前>`と`definition`を求め、認められた定義は全プロジェクトで共有する辞書に入ります。`run <名前>`で実行し、あなたの指示が求めていれば確認なしで動きます（[操作の実行](#操作の実行)）。普段のgitとGitHubの作業に使える定義は[例](#例)に、流れ全体の試し方は[手元で試す](#手元で試す)にあります。
 
 - 辞書は`~/.pi/agent/hiraishi/operations.json`です（ディレクトリは0700、ファイルは0600）。サンドボックスからは読むことも書くこともできません。
 - 名前は英小文字、数字、ハイフンで、英小文字で始まる40文字以内です。定義は、1行の`description`（300文字以内）、`script`（16 KiB以内。タブと改行以外の制御文字は使えません）、`args`（大文字の名前を16個まで。型は`text`、`name`、`int`のどれかで、環境変数として渡します）、`env`（渡すホストの環境変数の名前を16個まで）、`timeoutSeconds`（1〜600、既定は120）です。
@@ -20,7 +20,7 @@
 
   `count`は1〜100の整数、`minutes`は0より大きく1440以下の数です。設定だけで、`--hiraishi-grants`では指定できません。
 - 辞書にある名前は置き換えません。同じ定義をもう一度求めても何も変わらず、同じ名前の別の定義は拒否します。`/hiraishi`で辞書の一覧を見られ、`/hiraishi revoke <名前>`で全プロジェクトから定義を取り消せます。
-- 監査役は、次のどれかに当たる定義を拒否します。引数を評価するか、オプションとして渡す。呼んだプログラムが自分で読む変数（`GIT_SSH_COMMAND`、`EDITOR`など）を引数の名前にする。作業ディレクトリのコードを動かす（`npm test`や`make`のようなビルド、テスト、パッケージのスクリプトや、プロジェクトのファイル）。データを送る先を、引数か、サンドボックスが書けるファイルから取る。資格情報を出力するか送る。piやほかのコーディングエージェントを起動する。説明より多くのことをする。1つのリポジトリに固有の値を持つ。gitを呼ぶときは、フック、`-c`と環境変数での設定の上書き、`core.fsmonitor`、ページャを無効にし、`-c safe.bareRepository=explicit`を付けます。送る先は、サンドボックスが書けないリポジトリ自身の設定から取ります。pushはブランチのupstreamに送り、エージェントが名前を挙げたリモートには送りません。
+- 監査役は、次のどれかに当たる定義を拒否します。引数を評価するか、オプションとして渡す。呼んだプログラムが自分で読む変数（`GIT_SSH_COMMAND`、`EDITOR`など）を引数の名前にする。作業ディレクトリのコードを動かす（`npm test`や`make`のようなビルド、テスト、パッケージのスクリプトや、プロジェクトのファイル）。データを送る先を、引数か、サンドボックスが書けるファイルから取る。資格情報を出力するか送る。piやほかのコーディングエージェントを起動する。説明より多くのことをする。1つのリポジトリに固有の値を持つ。gitを呼ぶときは、フック、`-c`と環境変数での設定の上書き、`core.fsmonitor`、ページャを無効にし、`-c safe.bareRepository=explicit`を付け、作業ディレクトリの下に入れ子になったリポジトリには入りません（`diff.ignoreSubmodules=all`、サブモジュールの再帰なし、入れ子のリポジトリをステージしない）。送る先は、サンドボックスが書けないリポジトリ自身の設定から取ります。pushはブランチのupstreamに送り、エージェントが名前を挙げたリモートには送りません。
 - 辞書にすでにある定義は、それを認めた版の規則で確かめたものです。今の規則で確かめ直すには、取り消して、エージェントにもう一度定義させてください。
 - 各定義には、定義全体のsha256を保存します。定義の中身を手で書き換えると一致しなくなり、辞書は読めないものとして扱います。ファイルを直すか消すまで、定義も実行も取り消しもできません。セッションはロックを取ってファイルを書きます。30秒より古いロックは引き継がず、どのpiセッションも辞書を変えていなければ消してよいファイルをエラーに示します。
 - セッションのログには、判断ごとに名前と、定義を読めた場合はそのsha256を記録します。スクリプトは記録しません。
@@ -55,3 +55,174 @@
 - 以前の版で書いた辞書が、これらの名前を使えない場所で使っていると、辞書は読めず、`/hiraishi revoke`でも読めません。その定義をファイルから手で消してください。
 - スクリプトは自分のプロセスグループの先頭で、端末を持たずに動きます。端末でパスワードを聞くプログラムは、待たずに失敗します。スクリプトの終了、時間の上限、要求の取り消し、セッションの終わりのどれでも、グループに残ったものにSIGTERMを送り、出力を閉じた時点か2秒後にSIGKILLを送ります。グループを出たプロセスは止めず、それを待たずに結果を返します。結果には終了コードかスクリプトを終わらせたシグナルと、標準出力と標準エラーを合わせた末尾16 KiBを返します。
 - セッションのログには、実行ごとに、判断した者、結果、sha256、引用した指示、終わり方（終了コードかシグナル）を記録します。値と出力は記録しません。
+
+## 例
+
+次の定義は、上の確認の規則を満たします。スクリプトは全体を載せています。エージェントはこのページを読めないので、使いたいスクリプトをメッセージに貼り、その名前で定義するよう頼んでください。どれも、いつもどおり監査役かあなたが認めてから辞書に入ります。エージェントがスクリプトを書き換えていないかは、このページと見比べてください。あなたに確認があるときはダイアログの`スクリプトを読む`で、監査役が単独で認めたときは`~/.pi/agent/hiraishi/operations.json`で見られます。
+
+gitのスクリプトは、どれも同じ行で始まります。`set -euo pipefail`は最初のエラーで止めます。`g`は、gitをフック、`core.fsmonitor`、ページャを無効にし、`safe.bareRepository=explicit`を付けて呼び、作業ディレクトリの下に入れ子になったリポジトリには入りません。入れ子のリポジトリの設定は、サンドボックスが書けたものだからです。あなたが使っているフックも動きません。`pre-commit`のチェック、`commit-msg`のフック、git-lfsがファイルを送る`pre-push`のフックも同じです。
+
+これらのスクリプトは、`main`と`master`を共有のブランチとして扱います。`git-publish`はこの2つを拒否し、`git-push`はこのどちらかを名前に持つupstreamを拒否します。この2つは慣習の名前で、1つのプロジェクトに固有の値ではありません。共有のブランチの名前が違う場合は、スクリプトの中を書き換えてください。upstreamが共有のブランチになっているブランチは、どちらのスクリプトでもpushできません。`git branch --unset-upstream`でupstreamを外してから、publishしてください。
+
+環境に要る変数は、定義するときに`env`に足すようエージェントに頼んでください。SSHエージェントなら`SSH_AUTH_SOCK`、GPGでコミットに署名するなら`GNUPGHOME`です。定義は置き換えられないので、あとから`env`を変えるには、取り消してから定義し直します。実行には端末がないので、端末でパスフレーズを聞く鍵では署名できません。どの例も、リモートとディレクトリを引数に取りません。リモートはサンドボックスが書けないリポジトリの設定から取り、gitは作業ディレクトリで動きます。
+
+### git-status
+
+ブランチと、変わったファイルを表示します。変わったサブモジュールや入れ子のリポジトリは表示しません。引数はありません。
+
+```sh
+set -euo pipefail
+g() {
+  git -c core.hooksPath=/dev/null -c core.fsmonitor=false -c safe.bareRepository=explicit \
+    -c diff.ignoreSubmodules=all -c submodule.recurse=false -c fetch.recurseSubmodules=false \
+    -c push.recurseSubmodules=no --no-pager "$@"
+}
+g status --short --branch
+```
+
+### git-commit
+
+作業ディレクトリの変更をすべてステージし、メッセージを付けてコミットします。`MESSAGE`は`text`です。ステージした結果に入れ子のリポジトリかサブモジュールがあれば、新しいものでも既存のものでも、何もコミットせず、ステージも戻します。そのため、サブモジュールのあるリポジトリでは使えません。
+
+```sh
+set -euo pipefail
+g() {
+  git -c core.hooksPath=/dev/null -c core.fsmonitor=false -c safe.bareRepository=explicit \
+    -c diff.ignoreSubmodules=all -c submodule.recurse=false -c fetch.recurseSubmodules=false \
+    -c push.recurseSubmodules=no --no-pager "$@"
+}
+g add --all -- .
+staged=$(g ls-files --stage)
+if grep -q '^160000' <<<"$staged"; then
+  g reset --quiet
+  echo 'Refusing to commit a nested repository or a submodule.' >&2
+  exit 1
+fi
+g commit --quiet --message="$MESSAGE"
+g log -1 --format='%h %s'
+```
+
+### git-switch
+
+既存のローカルのブランチに切り替えます。同じ名前のリモートのブランチから新しく作ることはしません。`BRANCH`は`name`です。`name`は`-`で始められないので、gitがオプションとして読むことはありません。
+
+```sh
+set -euo pipefail
+g() {
+  git -c core.hooksPath=/dev/null -c core.fsmonitor=false -c safe.bareRepository=explicit \
+    -c diff.ignoreSubmodules=all -c submodule.recurse=false -c fetch.recurseSubmodules=false \
+    -c push.recurseSubmodules=no --no-pager "$@"
+}
+g switch --quiet --no-guess "$BRANCH"
+g branch --show-current
+```
+
+### git-switch-new
+
+ブランチを作って切り替えます。`BRANCH`は`name`です。
+
+```sh
+set -euo pipefail
+g() {
+  git -c core.hooksPath=/dev/null -c core.fsmonitor=false -c safe.bareRepository=explicit \
+    -c diff.ignoreSubmodules=all -c submodule.recurse=false -c fetch.recurseSubmodules=false \
+    -c push.recurseSubmodules=no --no-pager "$@"
+}
+g switch --quiet --create "$BRANCH"
+g branch --show-current
+```
+
+### git-fetch
+
+今のブランチのリモートから取得します。ブランチにリモートがなければ、`main`か`master`のリモートを使います。リモートで消えたブランチのリモート追跡ブランチも消します。引数はありません。
+
+```sh
+set -euo pipefail
+g() {
+  git -c core.hooksPath=/dev/null -c core.fsmonitor=false -c safe.bareRepository=explicit \
+    -c diff.ignoreSubmodules=all -c submodule.recurse=false -c fetch.recurseSubmodules=false \
+    -c push.recurseSubmodules=no --no-pager "$@"
+}
+branch=$(g symbolic-ref --quiet --short HEAD) || branch=main
+remote=$(g config --get "branch.$branch.remote" || g config --get branch.main.remote ||
+  g config --get branch.master.remote) || { echo 'No remote is configured.' >&2; exit 1; }
+g fetch --prune --quiet -- "$remote"
+g status --short --branch --untracked-files=no | sed -n 1p
+```
+
+### git-publish
+
+まだupstreamのないブランチをpushし、それをupstreamにします。送り先は`remote.pushDefault`か、`main`か`master`のリモートで、ブランチ自身の名前で送ります。`main`、`master`、すでにupstreamのあるブランチは拒否します。リモートに同じ名前のブランチがあり、fast-forwardになるなら、それを更新します。引数はありません。
+
+```sh
+set -euo pipefail
+g() {
+  git -c core.hooksPath=/dev/null -c core.fsmonitor=false -c safe.bareRepository=explicit \
+    -c diff.ignoreSubmodules=all -c submodule.recurse=false -c fetch.recurseSubmodules=false \
+    -c push.recurseSubmodules=no --no-pager "$@"
+}
+branch=$(g symbolic-ref --quiet --short HEAD) || { echo 'Not on a branch.' >&2; exit 1; }
+case "$branch" in main|master) echo "Refusing to publish $branch." >&2; exit 1 ;; esac
+if g config --get "branch.$branch.remote" >/dev/null; then
+  echo "$branch already has an upstream; use git-push." >&2
+  exit 1
+fi
+remote=$(g config --get remote.pushDefault || g config --get branch.main.remote ||
+  g config --get branch.master.remote) || { echo 'No remote is configured.' >&2; exit 1; }
+g push --porcelain --set-upstream -- "$remote" "HEAD:refs/heads/$branch"
+```
+
+### git-push
+
+今のブランチをupstreamにpushします。upstreamが`main`か`master`なら拒否します。強制pushはしません。引数はありません。
+
+```sh
+set -euo pipefail
+g() {
+  git -c core.hooksPath=/dev/null -c core.fsmonitor=false -c safe.bareRepository=explicit \
+    -c diff.ignoreSubmodules=all -c submodule.recurse=false -c fetch.recurseSubmodules=false \
+    -c push.recurseSubmodules=no --no-pager "$@"
+}
+branch=$(g symbolic-ref --quiet --short HEAD) || { echo 'Not on a branch.' >&2; exit 1; }
+remote=$(g config --get "branch.$branch.remote") || { echo "$branch has no upstream; use git-publish." >&2; exit 1; }
+merge=$(g config --get "branch.$branch.merge") || { echo "$branch has no upstream branch." >&2; exit 1; }
+case "$merge" in refs/heads/main|refs/heads/master) echo "Refusing to push to $merge. Run git branch --unset-upstream, then git-publish." >&2; exit 1 ;; esac
+g push --porcelain -- "$remote" "HEAD:$merge"
+```
+
+### gh-pr-view
+
+今のブランチのプルリクエストの状態、レビューの判定、チェックごとの結果を、短いJSONで表示します。引数はありません。`gh`はgitのリモートを自分でgitを呼んで読み、その呼び出しには`g`の設定が付きません（Hiraishiの`safe.bareRepository`は効きます）。`gh`の定義は読むだけのコマンドにしてください。`gh`は自分のログインを使います。ログインに`GH_TOKEN`を使うならそれを、Linuxでシステムのキーリングにログインを保存しているなら`DBUS_SESSION_BUS_ADDRESS`を`env`に足してください。エージェントが見るのは出力の最後の16 KiBです。
+
+```sh
+set -euo pipefail
+gh pr view --json number,title,state,url,reviewDecision,statusCheckRollup --jq '{number, title, state, url,
+  reviewDecision, checks: [.statusCheckRollup[] | {name: (.name // .context),
+  result: ([.conclusion, .status, .state] | map(select(. != null and . != "")) | first)}]}'
+```
+
+## 手元で試す
+
+流れ全体を、一時ディレクトリのリモートで試す手順です。pushはマシンの外に出ません。辞書は全プロジェクトで共有なので、同じ名前の定義がすでにあれば、ここでは別の名前を使ってください。操作を実行できる版のHiraishiを、[README](../README.ja.md#インストール)のとおりにインストールしてから始めます。
+
+1. 普段の作業とは別の場所に、ローカルのリモートを持つ試し用のリポジトリを作ります。
+
+   ```sh
+   try=$(mktemp -d) && echo "$try"
+   git init --bare "$try/remote.git"
+   git init -b main "$try/work" && cd "$try/work"
+   git commit --allow-empty -m init
+   git remote add origin "$try/remote.git"
+   git push -u origin main
+   ```
+
+   表示されたパスを控えておきます。以降の手順では`$try`と書きます。別の端末では、先に`try`にそのパスを入れてください。
+
+2. `$try/work`で`pi`を起動します。[例](#例)から`git-status`、`git-switch-new`、`git-commit`、`git-publish`、`git-push`のスクリプトを1つのメッセージに貼り、それぞれの名前で定義するよう頼みます。メッセージは最初の4 KiBまで記録され、この5つは収まります。それより多いときはメッセージを分けてください。監査役が定義ごとに確かめ、あなたに聞くこともあります。`/hiraishi`に5つとも並ぶことを確かめます。
+3. `fix-1 というブランチを作って、README に1行足してコミットして publish して`と打ちます。エージェントは`git-switch-new`を実行し、サンドボックスの中でファイルを直し、`git-commit`と`git-publish`を実行します。ふつうはどれもあなたに聞かずに動き、結果にあなたの文を引用します。ディレクトリでの初めての実行には追加の確かめがあり、あなたに聞くこともあります。`git -C "$try/remote.git" log --oneline fix-1`でコミットが見えます。
+4. `README にもう1行足してコミットして。push はしないで`と打ちます。コミットは聞かずに動きます。ここでエージェントがpushを求めても、あなたの言葉が止めているので監査役が拒否します。
+5. `/hiraishi off`と打ってからpushを頼みます。すべて止めたことを理由に、すぐ拒否されます。`/hiraishi on`と打ちます。拒否したpushがひとりでに動くことはないので、もう一度頼んでください。
+6. `work`のサブエージェントに、READMEに1行足してコミットし、pushさせるよう、エージェントに頼みます。実行はあなたの指示で判断され、指示がpushを求めていれば動き、あなたの判断が要る場合はサブエージェントが`blocked`で終わります。
+7. `/hiraishi revoke git-status`のように、5つの名前それぞれで定義を取り消します。取り消すと全プロジェクトから消えます。最後に、`try`を設定したシェルで`rm -rf "$try"`を実行し、試し用のディレクトリを消してください。
+
+セッションのログには、実行ごとに`kind`が`run`の`hiraishi-record`の項目があります。判断した者、結果、sha256、引用した指示、終わり方を記録し、値と出力は記録しません。

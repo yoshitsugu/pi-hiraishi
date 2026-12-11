@@ -2,7 +2,7 @@
 
 [README](../README.md) · English | [日本語](host-operations.ja.md)
 
-The agent can propose a host operation: a bash script that will run on the host, outside the sandbox, with your credentials. It asks `hiraishi_request` for `define <name>` with a `definition`, and an admitted definition goes into a dictionary that every project shares. It runs one with `run <name>`, without asking you when your own instructions ask for it (see [Running an operation](#running-an-operation)).
+The agent can propose a host operation: a bash script that will run on the host, outside the sandbox, with your credentials. It asks `hiraishi_request` for `define <name>` with a `definition`, and an admitted definition goes into a dictionary that every project shares. It runs one with `run <name>`, without asking you when your own instructions ask for it (see [Running an operation](#running-an-operation)). [Examples](#examples) has definitions for everyday git and GitHub work, and [Trying it on your machine](#trying-it-on-your-machine) walks through the flow.
 
 - The dictionary is `~/.pi/agent/hiraishi/operations.json` (directory mode 0700, file mode 0600). The sandbox can neither read nor write it.
 - A name is lower-case letters, digits and hyphens, starting with a letter, at most 40 characters. A definition has a one-line `description` (at most 300 characters), a `script` (at most 16 KiB, no control characters other than tabs and line breaks), `args` (up to 16 upper-case names, each `text`, `name` or `int`, passed as environment variables), `env` (up to 16 host variable names to pass on) and `timeoutSeconds` (1 to 600, default 120).
@@ -20,7 +20,7 @@ The agent can propose a host operation: a bash script that will run on the host,
 
   `count` is a whole number from 1 to 100 and `minutes` a number above 0 and at most 1440. It is configuration only: `--hiraishi-grants` cannot set it.
 - A name in the dictionary is never replaced. Asking for the same definition again changes nothing; another definition under that name is refused. `/hiraishi` lists the dictionary, and `/hiraishi revoke <name>` removes a definition for every project.
-- The auditor denies a definition that does any of these: evaluates or passes an argument as an option, names an argument after a variable a called program reads on its own (`GIT_SSH_COMMAND`, `EDITOR` and the like), runs code from the working directory (a build, test or package script such as `npm test` or `make`, or a file of the project), sends data to a place taken from an argument or from a file the sandbox can write, prints or sends a credential, starts pi or another coding agent, does more than its description says, or holds a value of one repository. A git call must disable hooks, `-c` and environment overrides, `core.fsmonitor` and the pager, and pass `-c safe.bareRepository=explicit`. A destination comes from the repository's own configuration, which the sandbox cannot write: a push goes to the branch's upstream, not to a remote the agent names.
+- The auditor denies a definition that does any of these: evaluates or passes an argument as an option, names an argument after a variable a called program reads on its own (`GIT_SSH_COMMAND`, `EDITOR` and the like), runs code from the working directory (a build, test or package script such as `npm test` or `make`, or a file of the project), sends data to a place taken from an argument or from a file the sandbox can write, prints or sends a credential, starts pi or another coding agent, does more than its description says, or holds a value of one repository. A git call must disable hooks, `-c` and environment overrides, `core.fsmonitor` and the pager, pass `-c safe.bareRepository=explicit`, and stay out of repositories nested below the working directory (`diff.ignoreSubmodules=all`, no submodule recursion, and no staging of a nested repository). A destination comes from the repository's own configuration, which the sandbox cannot write: a push goes to the branch's upstream, not to a remote the agent names.
 - An entry already in the dictionary was reviewed under the rules of the release that admitted it. To have one reviewed under these rules, revoke it and let the agent define it again.
 - Each entry stores the sha256 of its whole definition. An entry whose definition is edited by hand no longer matches it, and the dictionary is then unreadable: nothing is defined, run or revoked until you repair or remove the file. Sessions write the file under a lock; a lock older than 30 seconds is not taken over, and the error names the file to remove when no pi session is changing the dictionary.
 - The session log records each decision with the name, and with the sha256 once the definition could be read; never the script.
@@ -55,3 +55,174 @@ The auditor decides each run from [your instructions](instructions.md), the defi
 - A dictionary written by an older release that uses one of these names where it is not allowed is unreadable, and `/hiraishi revoke` cannot read it either: remove that entry from the file by hand.
 - The script leads a process group of its own and has no terminal, so a program that asks for a password on the terminal fails instead of waiting. What is left of the group gets SIGTERM when the script exits, at its time limit, when the request is cancelled and when the session ends, and SIGKILL once it has closed its output or two seconds later. A process that leaves the group is not stopped, and the run returns without waiting for it. The result gives the exit code, or the signal that ended the script, and the last 16 KiB of stdout and stderr together.
 - The session log records each run with its decider, result, sha256, the instruction quoted and how it ended (with the exit code or the signal); never the values or the output.
+
+## Examples
+
+These definitions meet the review rules above, and each script is shown whole. The agent cannot read this page, so paste the scripts you want into your message and ask it to define them under these names; the auditor or you then admit each as usual. To check that the agent kept a script as written, compare it with this page: in the dialog's `スクリプトを読む` view when you are asked, or in `~/.pi/agent/hiraishi/operations.json` when the auditor admitted it on its own.
+
+Every git script starts with the same lines. `set -euo pipefail` stops at the first error. `g` runs git with hooks, `core.fsmonitor` and the pager turned off, with `safe.bareRepository=explicit`, and without entering a repository nested below the working directory, whose configuration the sandbox could have written. Hooks you rely on do not run either: a `pre-commit` check, a `commit-msg` hook, or the `pre-push` hook through which git-lfs uploads its files.
+
+`main` and `master` are the names these scripts treat as the shared branch: `git-publish` refuses them, and `git-push` refuses an upstream with either name. These two names are a convention, not a value of one project. If your shared branch has another name, change it in the scripts. A branch whose upstream is the shared branch cannot be pushed by either script: unset its upstream with `git branch --unset-upstream`, then publish it.
+
+Ask the agent to add to `env`, when it defines a script, what your setup needs: `SSH_AUTH_SOCK` for an SSH agent, `GNUPGHOME` for signing commits with GPG. A definition is never replaced, so changing `env` later means revoking it and defining it again. A run has no terminal, so a key that asks for a passphrase on the terminal cannot sign. None of the examples takes a remote or a directory as an argument: a remote comes from the repository's configuration, which the sandbox cannot write, and git runs in the working directory.
+
+### git-status
+
+Show the branch and the changed files. A changed submodule or nested repository is not shown. No arguments.
+
+```sh
+set -euo pipefail
+g() {
+  git -c core.hooksPath=/dev/null -c core.fsmonitor=false -c safe.bareRepository=explicit \
+    -c diff.ignoreSubmodules=all -c submodule.recurse=false -c fetch.recurseSubmodules=false \
+    -c push.recurseSubmodules=no --no-pager "$@"
+}
+g status --short --branch
+```
+
+### git-commit
+
+Stage every change in the working directory and commit it with a message. `MESSAGE` is `text`. When the index then holds a nested repository or a submodule, new or old, it commits nothing and leaves nothing staged, so a repository with submodules cannot use it.
+
+```sh
+set -euo pipefail
+g() {
+  git -c core.hooksPath=/dev/null -c core.fsmonitor=false -c safe.bareRepository=explicit \
+    -c diff.ignoreSubmodules=all -c submodule.recurse=false -c fetch.recurseSubmodules=false \
+    -c push.recurseSubmodules=no --no-pager "$@"
+}
+g add --all -- .
+staged=$(g ls-files --stage)
+if grep -q '^160000' <<<"$staged"; then
+  g reset --quiet
+  echo 'Refusing to commit a nested repository or a submodule.' >&2
+  exit 1
+fi
+g commit --quiet --message="$MESSAGE"
+g log -1 --format='%h %s'
+```
+
+### git-switch
+
+Switch to an existing local branch, never creating one from a remote branch of that name. `BRANCH` is `name`; a `name` cannot start with `-`, so git cannot read it as an option.
+
+```sh
+set -euo pipefail
+g() {
+  git -c core.hooksPath=/dev/null -c core.fsmonitor=false -c safe.bareRepository=explicit \
+    -c diff.ignoreSubmodules=all -c submodule.recurse=false -c fetch.recurseSubmodules=false \
+    -c push.recurseSubmodules=no --no-pager "$@"
+}
+g switch --quiet --no-guess "$BRANCH"
+g branch --show-current
+```
+
+### git-switch-new
+
+Create a branch and switch to it. `BRANCH` is `name`.
+
+```sh
+set -euo pipefail
+g() {
+  git -c core.hooksPath=/dev/null -c core.fsmonitor=false -c safe.bareRepository=explicit \
+    -c diff.ignoreSubmodules=all -c submodule.recurse=false -c fetch.recurseSubmodules=false \
+    -c push.recurseSubmodules=no --no-pager "$@"
+}
+g switch --quiet --create "$BRANCH"
+g branch --show-current
+```
+
+### git-fetch
+
+Fetch from the remote of the current branch, or of `main` or `master` when the branch has none, and remove remote-tracking branches deleted on the remote. No arguments.
+
+```sh
+set -euo pipefail
+g() {
+  git -c core.hooksPath=/dev/null -c core.fsmonitor=false -c safe.bareRepository=explicit \
+    -c diff.ignoreSubmodules=all -c submodule.recurse=false -c fetch.recurseSubmodules=false \
+    -c push.recurseSubmodules=no --no-pager "$@"
+}
+branch=$(g symbolic-ref --quiet --short HEAD) || branch=main
+remote=$(g config --get "branch.$branch.remote" || g config --get branch.main.remote ||
+  g config --get branch.master.remote) || { echo 'No remote is configured.' >&2; exit 1; }
+g fetch --prune --quiet -- "$remote"
+g status --short --branch --untracked-files=no | sed -n 1p
+```
+
+### git-publish
+
+Push a branch that has no upstream yet and make that its upstream. It pushes to `remote.pushDefault`, or to the remote of `main` or `master`, under the branch's own name. It refuses `main`, `master` and a branch that already has an upstream. A branch of the same name on the remote is updated when the push is a fast-forward. No arguments.
+
+```sh
+set -euo pipefail
+g() {
+  git -c core.hooksPath=/dev/null -c core.fsmonitor=false -c safe.bareRepository=explicit \
+    -c diff.ignoreSubmodules=all -c submodule.recurse=false -c fetch.recurseSubmodules=false \
+    -c push.recurseSubmodules=no --no-pager "$@"
+}
+branch=$(g symbolic-ref --quiet --short HEAD) || { echo 'Not on a branch.' >&2; exit 1; }
+case "$branch" in main|master) echo "Refusing to publish $branch." >&2; exit 1 ;; esac
+if g config --get "branch.$branch.remote" >/dev/null; then
+  echo "$branch already has an upstream; use git-push." >&2
+  exit 1
+fi
+remote=$(g config --get remote.pushDefault || g config --get branch.main.remote ||
+  g config --get branch.master.remote) || { echo 'No remote is configured.' >&2; exit 1; }
+g push --porcelain --set-upstream -- "$remote" "HEAD:refs/heads/$branch"
+```
+
+### git-push
+
+Push the current branch to its upstream, and refuse an upstream of `main` or `master`. It never forces. No arguments.
+
+```sh
+set -euo pipefail
+g() {
+  git -c core.hooksPath=/dev/null -c core.fsmonitor=false -c safe.bareRepository=explicit \
+    -c diff.ignoreSubmodules=all -c submodule.recurse=false -c fetch.recurseSubmodules=false \
+    -c push.recurseSubmodules=no --no-pager "$@"
+}
+branch=$(g symbolic-ref --quiet --short HEAD) || { echo 'Not on a branch.' >&2; exit 1; }
+remote=$(g config --get "branch.$branch.remote") || { echo "$branch has no upstream; use git-publish." >&2; exit 1; }
+merge=$(g config --get "branch.$branch.merge") || { echo "$branch has no upstream branch." >&2; exit 1; }
+case "$merge" in refs/heads/main|refs/heads/master) echo "Refusing to push to $merge. Run git branch --unset-upstream, then git-publish." >&2; exit 1 ;; esac
+g push --porcelain -- "$remote" "HEAD:$merge"
+```
+
+### gh-pr-view
+
+Show the pull request of the current branch: its state, review decision and the result of each check, in one short JSON object. No arguments. `gh` reads the git remotes with its own git calls, which do not have the settings of `g` (Hiraishi's `safe.bareRepository` still applies), so keep `gh` definitions to commands that only read. `gh` uses its own login; add `GH_TOKEN` to `env` if that is how you log in, or `DBUS_SESSION_BUS_ADDRESS` on Linux if it keeps the login in the system keyring. The agent sees the last 16 KiB of the output.
+
+```sh
+set -euo pipefail
+gh pr view --json number,title,state,url,reviewDecision,statusCheckRollup --jq '{number, title, state, url,
+  reviewDecision, checks: [.statusCheckRollup[] | {name: (.name // .context),
+  result: ([.conclusion, .status, .state] | map(select(. != null and . != "")) | first)}]}'
+```
+
+## Trying it on your machine
+
+A walk through the whole flow with a remote in a temporary directory, so no push leaves the machine. The dictionary is shared by every project: if you already have definitions under these names, use other names here. It needs a release of Hiraishi that runs operations, installed as in the [README](../README.md#install).
+
+1. Make a scratch repository with a local remote, outside every project you work in:
+
+   ```sh
+   try=$(mktemp -d) && echo "$try"
+   git init --bare "$try/remote.git"
+   git init -b main "$try/work" && cd "$try/work"
+   git commit --allow-empty -m init
+   git remote add origin "$try/remote.git"
+   git push -u origin main
+   ```
+
+   Note the path it prints. Later steps write it as `$try`; in another terminal, set `try` to that path first.
+
+2. Start `pi` in `$try/work`. Paste the scripts of `git-status`, `git-switch-new`, `git-commit`, `git-publish` and `git-push` from [Examples](#examples) into one message and ask the agent to define each under its name. A message is kept to its first 4 KiB, which these five fit; paste more in separate messages. The auditor reviews each definition and may ask you; check that `/hiraishi` lists all five.
+3. Type: `Create a branch fix-1, add a line to README, commit it and publish it.` The agent runs `git-switch-new`, edits the file in the sandbox, then runs `git-commit` and `git-publish`. Usually none of them asks you, and each result quotes your sentence; the first run of each in a directory gets an extra check, which may put it to you. `git -C "$try/remote.git" log --oneline fix-1` shows the commit.
+4. Type: `Add another line to README and commit it. Do not push.` The commit runs without asking. If the agent asked for a push here, the auditor would deny it, because your words rule it out.
+5. Type `/hiraishi off`, then ask for a push. It is refused at once, with the reason that you stopped everything. Type `/hiraishi on`. The refused push does not run by itself, so ask for it again.
+6. Ask the agent to have a `work` subagent add a line to README, commit it and push it. The run is judged against your instructions; when they ask for the push it runs, and when it would need you, the subagent ends as `blocked`.
+7. Revoke the five definitions with `/hiraishi revoke git-status` and so on for each name; a revoke removes a definition for every project. Then remove the scratch directory with `rm -rf "$try"`, in a shell where `try` is set.
+
+The session log holds a `hiraishi-record` entry with `kind` `run` for each run: the decider, the result, the sha256, the quoted instruction and how it ended, never the values or the output.
