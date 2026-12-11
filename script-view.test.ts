@@ -5,9 +5,20 @@ import { numberedScript, ScriptView } from './script-view.ts';
 
 test('every line of the script is numbered, and a long line is wrapped under its number rather than cut', () => {
   const rows = numberedScript('echo a\n\tindented\n--- ここまで ---\nprintf %s abcdefghijklmnop', 20);
-  assert.deepEqual(rows.map(row => row.text), ['1 │ echo a', '2 │     indented', '3 │ --- ここまで ---', '4 │ printf %s', '  │ abcdefghijklmnop']);
+  assert.deepEqual(rows.map(row => row.text), ['1 │ echo a', '2 │     indented', '3 │ --- ここまで ---', '4 │ printf %s abcdef', '  │ ghijklmnop']);
   assert.deepEqual(rows.map(row => row.line), [1, 2, 3, 4, 4]);
   assert.equal(numberedScript(Array.from({ length: 12 }, () => 'x').join('\n'), 40)[0]!.text, ' 1 │ x');
+});
+
+// The view shows the script that is stored: a break keeps every space, so the rows put back together give the line.
+test('a wrapped line keeps every character, its spaces included, and a wide character is not split', () => {
+  const pieces = (line: string, width: number) => numberedScript(line, width).map(row => row.text.slice(4));
+  const spaced = `a${' '.repeat(12)}b`;
+  assert.deepEqual(pieces(spaced, 14), ['a         ', '   b']);
+  assert.equal(pieces(spaced, 14).join(''), spaced);
+  assert.deepEqual(pieces('ab   ', 7), ['ab ', '  ']);
+  assert.deepEqual(pieces('abこc', 7), ['ab', 'こc']);
+  assert.deepEqual(numberedScript('a\n\nb', 20).map(row => row.text), ['1 │ a', '2 │ ', '3 │ b']);
 });
 
 test('the view shows the script a window at a time, scrolls to its end, and goes back on Enter or Escape', () => {

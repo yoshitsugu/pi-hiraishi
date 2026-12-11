@@ -15,9 +15,26 @@ export function numberedScript(script: string, width: number): { text: string; l
   const digits = String(lines.length).length;
   const room = Math.max(1, width - digits - 3);
   return lines.flatMap((line, index) => {
-    const pieces = wrapTextWithAnsi(line.replaceAll('\t', TAB), room);
-    return (pieces.length ? pieces : ['']).map((piece, part) => ({ text: `${part ? ' '.repeat(digits) : String(index + 1).padStart(digits)} │ ${piece}`, line: index + 1 }));
+    const pieces = byWidth(line.replaceAll('\t', TAB), room);
+    return pieces.map((piece, part) => ({ text: `${part ? ' '.repeat(digits) : String(index + 1).padStart(digits)} │ ${piece}`, line: index + 1 }));
   });
+}
+
+const graphemes = new Intl.Segmenter();
+
+// Prose wrapping drops the spaces at a break, so the view would show a script other than the one stored. A script holds
+// no escape sequences (control characters are refused), so every character is cut by its width alone.
+function byWidth(line: string, room: number): string[] {
+  const pieces = [''];
+  let used = 0;
+  for (const { segment } of graphemes.segment(line)) {
+    const size = visibleWidth(segment);
+    // A character wider than the room still takes a row of its own rather than none.
+    if (used && used + size > room) { pieces.push(''); used = 0; }
+    pieces[pieces.length - 1] += segment;
+    used += size;
+  }
+  return pieces;
 }
 
 /** The script of a definition, read a window at a time. Enter or Escape goes back to the dialog that opened it. */

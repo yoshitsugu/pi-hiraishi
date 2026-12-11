@@ -830,6 +830,34 @@ test('the user\'s instructions travel in {grants} from the bridge alone, within 
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
 
+// The child takes a missing instructions key to mean the user gave none, so a session that holds instructions starts no
+// child it cannot tell at least how many there are.
+test('a child gets at least the count of the user\'s instructions, or does not start', async () => {
+  const { root, roots, baseline } = setup();
+  try {
+    const at = new Date(0).toISOString();
+    const instructions = { items: [{ text: 'fix the test', at }], omitted: 1 };
+    const run = (h: Harness) => h.run({ command: 'hc', operation: 'run', name: 'fix', cwd: `${root}/workspace`, task: 't' });
+    // Pads the hidden paths so that the rest of {grants} leaves exactly `left` bytes under the limit.
+    const leaving = async (left: number) => {
+      const probe = harness(commands, roots, { baseline, denyRead: ['/pad/'] });
+      await run(probe);
+      const size = Buffer.byteLength(probe.calls[0]!.args[10]!, 'utf8');
+      return harness(commands, roots, { baseline, denyRead: [`/pad/${'x'.repeat(120 * 1024 - left - size)}`], instructions });
+    };
+    // `,"instructions":` and `{"items":[],"omitted":2}` take 16 and 25 bytes.
+    const fits = await leaving(41);
+    assert.equal((await run(fits)).details.status, 'complete');
+    assert.equal(Buffer.byteLength(fits.calls[0]!.args[10]!, 'utf8'), 120 * 1024);
+    assert.deepEqual(JSON.parse(fits.calls[0]!.args[10]!).instructions, { items: [], omitted: 2 });
+    const tight = await leaving(40);
+    const refused = await run(tight);
+    assert.equal(refused.details.status, 'blocked');
+    assert.match(refused.content[0]!.text, /holds the user's instructions, and with its refusals they do not fit the one argument a child receives/);
+    assert.equal(tight.calls.length, 0);
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
 // A destination refused two sessions up reaches the grandchild: this session's own refusals and the ones it inherited
 // travel together, because a child inherits what its parent refuses on its own behalf.
 test('the destinations this session refused and the ones it inherited both travel to a child', async () => {

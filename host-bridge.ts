@@ -364,14 +364,17 @@ export function installHostBridge(pi: ExtensionAPI, options: HostOptions) {
       ...(refusedSend.length ? { deniedSendHosts: refusedSend } : {}),
       ...(refusedDefinitions.length ? { refusedDefinitions } : {}),
     };
+    const base = JSON.stringify(grants);
+    if (!scope.instructions.items.length && !scope.instructions.omitted) return base;
     // The instructions share the one argv element with the refusals, so they get what the rest leaves under the limit,
     // newest first; the child is told how many it did not receive.
-    // 32 covers the `,"instructions":` key and its separators.
-    const room = Math.min(INSTRUCTIONS_BUDGET, GRANTS_ARGUMENT_BYTES - Buffer.byteLength(JSON.stringify(grants), 'utf8') - 32);
-    const carried = newest(scope.instructions.items, room, scope.instructions.omitted);
-    const withInstructions = JSON.stringify(carried.items.length || carried.omitted ? { ...grants, instructions: carried } : grants);
-    // Too little room even for an empty list: the child starts without instructions rather than past the limit.
-    return Buffer.byteLength(withInstructions, 'utf8') <= GRANTS_ARGUMENT_BYTES ? withInstructions : JSON.stringify(grants);
+    const key = Buffer.byteLength(',"instructions":', 'utf8');
+    const room = Math.min(INSTRUCTIONS_BUDGET, GRANTS_ARGUMENT_BYTES - Buffer.byteLength(base, 'utf8') - key);
+    const withInstructions = JSON.stringify({ ...grants, instructions: newest(scope.instructions.items, room, scope.instructions.omitted) });
+    // Without even the count, the child would take the instructions to be none, so it does not start.
+    if (Buffer.byteLength(withInstructions, 'utf8') > GRANTS_ARGUMENT_BYTES)
+      throw new Refused('This session holds the user\'s instructions, and with its refusals they do not fit the one argument a child receives; start a new session to delegate.');
+    return withInstructions;
   };
 
   const substitute = async (template: string[], request: Request, operation: HostOperation, commandName: string, scope: HostScope, timeout: number, signal: AbortSignal | undefined, ctx: ExtensionToolContext, check: () => void) => {

@@ -1639,6 +1639,18 @@ test('a definition the parent session refused goes to the child\'s own user, nev
     assert.equal((await quiet.store.read()).size, 0);
   } finally { quiet.close(); }
 
+  // Asked again and again without a user, it is reported like any definition the rules refuse again, and it stays
+  // unjudged here, so a later user can still admit it.
+  const repeating = defineHarness({ delegated: true, hasUI: false, grants, repeats: { count: 2, minutes: 10 } });
+  try {
+    const reasons = [];
+    for (let i = 0; i < 3; i++) reasons.push((await repeating.run(define('say-hello'))).details.reason);
+    assert.deepEqual(reasons, ['user-required', 'repeated-refused', 'user-required']);
+    assert.equal(repeating.requests.length, 0);
+    assert.equal((await repeating.store.read()).size, 0);
+    assert.deepEqual(repeating.installed.refusedDefinitions(repeating.session), [refused]);
+  } finally { repeating.close(); }
+
   // What a session hands its children: its own refusals and what it inherited, not what the auditor left to the user.
   const parent = defineHarness({ delegated: true, grants });
   try {

@@ -152,9 +152,14 @@ interface RequestState {
   /**
    * Definitions judged in this session, by sha256, under whatever name. One the user or the auditor refused is refused
    * again without asking anyone; one the auditor was unsure of is never put to the auditor again, so asking until it
-   * allows gets nowhere. `repeats` are the times it was asked for again; the user is told once when they come too often.
+   * allows gets nowhere.
    */
-  judged: Map<string, { verdict: 'user' | 'auditor' | 'unsure'; findings: string[]; repeats: number[]; reported: boolean }>;
+  judged: Map<string, { verdict: 'user' | 'auditor' | 'unsure'; findings: string[] }>;
+  /**
+   * The times each definition, by sha256, was refused again by the rules, whether this session judged it or the parent
+   * session refused it; the user is told once when they come too often.
+   */
+  repeats: Map<string, { times: number[]; reported: boolean }>;
   /** Scripts the user refused, by their own hash: the same script with other fields changed goes to the user again. */
   refusedScripts: Set<string>;
 }
@@ -165,7 +170,7 @@ const stateFor = (session: SandboxSession): RequestState => {
   if (!state) {
     state = {
       policy: session.config.auditor === false ? 'user' : 'auditor', asked: false, bounced: new Set(),
-      quota: { hosts: new Set(), limit: AUDITOR_HOST_LIMIT }, extensions: new Map(), usage: new Map(), refusals: [], judged: new Map(), refusedScripts: new Set(),
+      quota: { hosts: new Set(), limit: AUDITOR_HOST_LIMIT }, extensions: new Map(), usage: new Map(), refusals: [], judged: new Map(), repeats: new Map(), refusedScripts: new Set(),
     };
     states.set(session, state);
   }
@@ -516,17 +521,18 @@ export function installRequest(pi: ExtensionAPI, options: {
           const sha256 = digest(definition);
           hash = sha256;
           const judged = state.judged.get(sha256);
-          // One more request for a definition already judged. The user is told once when they come too often: on the
+          // One more request for a definition the rules refuse again. The user is told once when they come too often: on the
           // screen where the user can be asked, and otherwise in the session log and the result.
           const repeated = () => {
-            if (!judged) return '';
             const at = Date.now();
             const { count, minutes } = session.config.definitionRepeats ?? DEFAULT_DEFINITION_REPEATS;
-            judged.repeats = [...judged.repeats.filter(time => at - time < minutes * 60_000), at];
-            if (judged.reported || judged.repeats.length < count) return '';
-            judged.reported = true;
-            if (canAsk) ctx.ui.notify(`Hiraishi: 判断済みのホストの操作の定義が、${name} としてまた求められました(${minutes} 分間に ${judged.repeats.length} 回)。`, 'warning');
-            return ` It has been asked for again ${judged.repeats.length} times within ${minutes} minutes, and ${canAsk ? 'the user has been told' : 'this is recorded in the session log'}.`;
+            const seen = state.repeats.get(sha256) ?? { times: [], reported: false };
+            seen.times = [...seen.times.filter(time => at - time < minutes * 60_000), at];
+            state.repeats.set(sha256, seen);
+            if (seen.reported || seen.times.length < count) return '';
+            seen.reported = true;
+            if (canAsk) ctx.ui.notify(`Hiraishi: 判断済みのホストの操作の定義が、${name} としてまた求められました(${minutes} 分間に ${seen.times.length} 回)。`, 'warning');
+            return ` It has been asked for again ${seen.times.length} times within ${minutes} minutes, and ${canAsk ? 'the user has been told' : 'this is recorded in the session log'}.`;
           };
           if (judged && judged.verdict !== 'unsure') {
             const told = repeated();
@@ -536,7 +542,7 @@ export function installRequest(pi: ExtensionAPI, options: {
           const remember = (verdict: 'user' | 'auditor' | 'unsure', findings: readonly string[] = []) => {
             const known = state.judged.get(sha256);
             if (known) known.verdict = verdict;
-            else state.judged.set(sha256, { verdict, findings: [...findings], repeats: [], reported: false });
+            else state.judged.set(sha256, { verdict, findings: [...findings] });
           };
           if (!store) return done('unavailable', 'This session has no dictionary of host operations. Nothing was defined.', 'no-dictionary', 'rules', 'rules');
           const unreadable = (error: unknown) => `The dictionary of host operations cannot be read (${(error as Error).message}), so nothing was defined. Only the user can repair or remove ${store.file}.`;
