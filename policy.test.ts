@@ -24,6 +24,19 @@ test('sandbox paths refuse a missing input with a typed error instead of resolvi
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
 
+test('a read-only workspace is read and never written, takes no write grants, and no configuration can set it', () => {
+  const root = mkdtempSync('/tmp/hiraishi-readonly-workspace-');
+  for (const d of ['project/cache', 'session/temp', 'session/home']) mkdirSync(`${root}/${d}`, { recursive: true });
+  try {
+    const input = { cwd: `${root}/project`, temp: `${root}/session/temp`, home: `${root}/session/home`, srtRoot: '/usr/lib/srt', runtimeRoot: '/opt/hiraishi', configPath: `${root}/config`, config: { ...validateConfig({}), readOnlyWorkspace: true as const } };
+    const paths = sandboxPaths(input);
+    assert.deepEqual(paths.binds.write, [input.temp, input.home]);
+    assert(paths.binds.read.includes(input.cwd));
+    assert.throws(() => sandboxPaths({ ...input, config: { ...input.config, readWrite: [`${root}/project/cache`] } }), /takes no write grants/);
+    assert.throws(() => validateConfig({ readOnlyWorkspace: true }), /unknown setting readOnlyWorkspace/);
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
 test('configuration rejects unknown settings and malformed grants', () => {
   for (const value of [null, [], { endpoint: 'https://classifier' }, { networkMode: 'all' }, { readOnly: ['relative'] }, { readWrite: ['/'] , unknown: true }, { denyRead: ['/tmp/*'] }, { socatPath: 'socat' }]) assert.throws(() => validateConfig(value));
   assert.deepEqual(validateConfig({}), { networkMode: 'allowlist', maxNetworkMode: 'http-all', networkAllow: [], networkDeny: [], deniedHosts: [], deniedSendHosts: [], readOnly: [], readWrite: [], maxReadOnly: [], maxReadWrite: [], denyRead: [], protectedNames: ['.git', '.pi'] });

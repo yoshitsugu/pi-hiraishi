@@ -685,6 +685,7 @@ async function extensionFixture(config: Record<string, unknown>, flags: Record<s
     appendEntry: (type: string, data: unknown) => entries.push({ type, data }),
   };
   const responses: any[] = [];
+  const completions: any[] = [];
   const auditorAnswers: any[] = [];
   const selects: { title: string; choices: string[] }[] = [];
   const model = { id: 'fixture', provider: 'fixture', api: 'fixture', input: ['text'] };
@@ -697,7 +698,7 @@ async function extensionFixture(config: Record<string, unknown>, flags: Record<s
     model,
     modelRegistry: {
       find: () => model,
-      complete: async () => responses.shift() ?? assistant([{ type: 'text', text: 'done' }]),
+      complete: async (_model: unknown, context: unknown) => { completions.push(structuredClone(context)); return responses.shift() ?? assistant([{ type: 'text', text: 'done' }]); },
       // The auditor answers from a fixed shape; the integration test never calls a real model.
       streamSimple: () => ({ result: async () => auditorAnswers.shift() ?? ({ role: 'assistant', content: [{ type: 'text', text: JSON.stringify({ decision: 'allow', findings: [] }) }], stopReason: 'stop', timestamp: 0 }) }),
     },
@@ -714,7 +715,7 @@ async function extensionFixture(config: Record<string, unknown>, flags: Record<s
     }),
   });
   await handlers.get('session_start')({}, ctx);
-  return { root, configPath, handlers, entries, commands, notices, ctx, responses, auditorAnswers, selects, assistant, nested, cleanup: async () => {
+  return { root, configPath, handlers, entries, commands, notices, ctx, responses, completions, auditorAnswers, selects, assistant, nested, cleanup: async () => {
     await handlers.get('session_shutdown')?.();
     if (previous === undefined) delete process.env.HIRAISHI_CONFIG; else process.env.HIRAISHI_CONFIG = previous;
     rmSync(root, { recursive: true, force: true });
@@ -1031,6 +1032,34 @@ integration('a refusal made inside a subagent sandbox is recorded against the ne
     assert.notEqual(bash[0]!.call, 'call-9/1', 'the id is the nested call, not the call that started the child');
     // The child did not stop, so there is no subagent refusal next to the command's own.
     assert.equal(denialsOf(f.entries, 'hiraishi_subagent').length, 0, JSON.stringify(f.entries));
+  } finally { await f.cleanup(); }
+});
+
+integration('a review child runs git diff on the workspace, and nothing it writes reaches the host files', async () => {
+  const f = await extensionFixture({ networkMode: 'off' });
+  try {
+    const project = `${f.root}/project`;
+    const git = (...args: string[]) => execFileSync('git', ['-c', 'user.name=fixture', '-c', 'user.email=fixture@example.invalid', '-c', 'commit.gpgsign=false', '-C', project, ...args],
+      { env: { ...process.env, GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_NOSYSTEM: '1' } });
+    git('init', '-q');
+    writeFileSync(`${project}/tracked.txt`, 'one\n');
+    git('add', 'tracked.txt');
+    git('commit', '-q', '-m', 'fixture');
+    writeFileSync(`${project}/tracked.txt`, 'two\n');
+    f.responses.push(
+      f.assistant([{ type: 'toolCall', id: 'r1', name: 'bash', arguments: { command: 'git diff && git status --short' } }]),
+      f.assistant([{ type: 'toolCall', id: 'r2', name: 'bash', arguments: { command: 'echo changed > tracked.txt; touch new.txt' } }]),
+      f.assistant([{ type: 'text', text: 'Reviewed.' }]),
+    );
+    const outcome = await f.nested.execute('call-review', 'hiraishi_subagent', { task: 'Review the change.' });
+    assert.equal(outcome.result.details.status, 'complete', JSON.stringify(outcome));
+    const results = f.completions.at(-1).messages.filter((message: any) => message.role === 'toolResult').map((message: any) => JSON.stringify(message.content));
+    assert.match(results[0], /-one/);
+    assert.match(results[0], /\+two/);
+    assert.match(results[0], / M tracked.txt/);
+    assert.match(results[1], /Read-only file system/);
+    assert.equal(readFileSync(`${project}/tracked.txt`, 'utf8'), 'two\n');
+    assert(!existsSync(`${project}/new.txt`));
   } finally { await f.cleanup(); }
 });
 

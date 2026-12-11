@@ -41,6 +41,14 @@ test('a child that starts in allowlist mode uses the session destination lists',
   assert.deepEqual(h.created[0]!.config.networkDeny, ['tracker.example']);
 });
 
+test('a review child is opened with its workspace read-only; any other child is not', async () => {
+  const h = harness();
+  await h.sandboxes.open(h.parent, h.ctx, { networkMode: 'off', readOnly: [], readWrite: [], readOnlyWorkspace: true }, new AbortController().signal);
+  await h.sandboxes.open(h.parent, h.ctx, { networkMode: 'off', readOnly: [], readWrite: [] }, new AbortController().signal);
+  assert.equal(h.created[0]!.config.readOnlyWorkspace, true);
+  assert.equal('readOnlyWorkspace' in h.created[1]!.config, false);
+});
+
 test('a child inherits the parent destinations and the destinations the parent refused', async () => {
   const h = harness();
   const inherited = Array.from({ length: 40 }, (_, index) => `inherited-${index}.example`);

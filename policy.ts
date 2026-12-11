@@ -36,6 +36,8 @@ export interface Config {
   hostCommands?: HostCommand[];
   /** Who judges a get request: false means the user does. Model and thinking default to the session's. */
   auditor?: false | AuditorConfig;
+  /** The working directory is mounted read-only. Configuration cannot set it; a review subagent is opened with it. */
+  readOnlyWorkspace?: true;
 }
 
 // Names the host's own tools read as control state: repository metadata for git, and pi's project directory.
@@ -744,8 +746,9 @@ export function sandboxPaths(input: SandboxPathInput): SandboxPathSets {
   const hostHome = canonicalPath(homedir());
   const agentDirs = [...new Set([input.agentDir ?? join(homedir(), '.pi/agent'), join(homedir(), '.pi/agent')].map(canonicalPath))];
   const sessionRoot = canonicalPath(dirname(temp));
-  const userWrites = [cwd, ...config.readWrite.map(strictPath)];
-  const userReads = config.readOnly.map(strictPath);
+  if (config.readOnlyWorkspace && config.readWrite.length) throw new Error('A read-only workspace takes no write grants');
+  const userWrites = [...(config.readOnlyWorkspace ? [] : [cwd]), ...config.readWrite.map(strictPath)];
+  const userReads = [...(config.readOnlyWorkspace ? [cwd] : []), ...config.readOnly.map(strictPath)];
   for (const path of [...userWrites, ...userReads]) {
     if (overlaps(path, sessionRoot)) throw new Error(`Grant overlaps private SRT session state: ${path}`);
   }

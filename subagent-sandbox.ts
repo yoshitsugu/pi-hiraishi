@@ -7,6 +7,8 @@ import { SandboxSession } from './session.ts';
 export type SubagentPermissions = Pick<Config, 'networkMode' | 'readOnly' | 'readWrite'> & {
   denyRead?: string[];
   workspace?: string;
+  /** Mount the working directory read-only: a review child reads and runs commands, and writes only its temporary space. */
+  readOnlyWorkspace?: boolean;
 };
 export type OpenSubagentSandbox = (ctx: ExtensionToolContext, permissions: SubagentPermissions, signal: AbortSignal, workspaceCwd?: string) => Promise<{
   executeTool: ExtensionToolContext['executeTool'];
@@ -36,7 +38,7 @@ export class SubagentSandboxes {
   callerOf(session: SandboxSession): SandboxSession | undefined { return this.callers.get(session); }
 
   async open(parent: SandboxSession, ctx: ExtensionToolContext, permissions: SubagentPermissions, signal: AbortSignal, workspaceCwd?: string) {
-    const { workspace, denyRead, ...grants } = permissions;
+    const { workspace, denyRead, readOnlyWorkspace, ...grants } = permissions;
     if (denyRead !== undefined && !Array.isArray(denyRead)) throw new Error('Invalid denyRead: expected an array');
     const cwd = workspaceCwd ?? (workspace === undefined ? parent.cwd : validateWorkspace(workspace, parent.cwd));
     // The protected names are the session's, not the default: a child is protected exactly as its parent is.
@@ -48,6 +50,7 @@ export class SubagentSandboxes {
       // child is built in process, so the transport limit that bounds {grants} does not apply: nothing is dropped.
       deniedHosts: inheritedRefusals(parent.config.deniedHosts, parent.deniedHosts()),
       deniedSendHosts: parent.deniedSendHosts(),
+      ...(readOnlyWorkspace ? { readOnlyWorkspace: true as const } : {}),
     };
     const child = this.create(parent, config, cwd);
     child.onDenial = denial => this.onDenial?.(child, denial);
