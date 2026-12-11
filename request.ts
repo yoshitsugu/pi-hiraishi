@@ -124,6 +124,11 @@ Deny the definition when any of these does not hold:
   because the sandbox can plant a repository with its own configuration in any directory below. A path argument may
   name a file for git to act on, never a directory for it to run in. Leave the GIT_CONFIG_ variables that are already
   set in the environment alone: Hiraishi sets them.
+- The file a path argument names is reached only through git pathspecs: the script passes a path argument to git after
+  "--", where git does not follow a symbolic link. The sandbox can plant a link anywhere in the working directory,
+  pointing into .git or to any file on the host, so the script never reads, writes, copies or sends that file any other
+  way: not with cat, cp, a redirection or another program, and not with git commands that take a plain file path, such
+  as git hash-object or git diff --no-index.
 - git never enters a repository nested below the working directory, which the sandbox can create with its own
   configuration: every git call passes -c diff.ignoreSubmodules=all -c submodule.recurse=false
   -c fetch.recurseSubmodules=false -c push.recurseSubmodules=no, and a script that stages files refuses to add a nested
