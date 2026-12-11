@@ -104,6 +104,10 @@ async function runSubagentBody(input: unknown, ctx: ExtensionToolContext, curren
   try {
     if (combined.aborted || !current()) return result('cancelled', 'Subagent cancelled or parent authorization changed.');
     const limit = ceiling();
+    // Nothing raises a session past its ceiling: /hiraishi refuses above it and a host command child is refused above
+    // it, so a child is refused too instead of being put to the user.
+    if (exceedsNetworkCeiling(p.permissions?.networkMode, limit.maxNetworkMode))
+      return refusal(JSON.stringify({ reason: `Requested network mode ${p.permissions?.networkMode} exceeds the session ceiling ${limit.maxNetworkMode} (maxNetworkMode).`, nextStep: `Request ${limit.maxNetworkMode} or less, or ask the user to raise maxNetworkMode in the configuration.` }), 'network');
     // A review child writes nothing: a write grant would turn its bash into a writer.
     if (mode === 'review' && p.permissions?.readWrite?.length)
       return refusal(JSON.stringify({ reason: 'A review child cannot be given write access.', nextStep: 'Use readOnly for directories it reads, or mode work if it must write.' }), 'permissions');
@@ -123,10 +127,6 @@ async function runSubagentBody(input: unknown, ctx: ExtensionToolContext, curren
     if (p.permissions) {
       const config = requestedConfig!;
       const requested = { networkMode: config.networkMode, readOnly: config.readOnly, readWrite: config.readWrite };
-      // Nothing raises a session past its ceiling: /hiraishi refuses above it and a host command child is refused above
-      // it, so a child is refused too instead of being put to the user.
-      if (exceedsNetworkCeiling(requested.networkMode, limit.maxNetworkMode))
-        return refusal(JSON.stringify({ reason: `Requested network mode ${requested.networkMode} exceeds the session ceiling ${limit.maxNetworkMode} (maxNetworkMode).`, nextStep: `Request ${limit.maxNetworkMode} or less, or ask the user to raise maxNetworkMode in the configuration.` }), 'network');
       const violations = ceilingViolations(requested, limit);
       // A child may start with the network mode the parent has now. Going above it is the user's decision, so the
       // parent's own approval is not enough and a session without an interactive UI refuses the request.

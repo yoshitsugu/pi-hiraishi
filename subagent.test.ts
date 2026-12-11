@@ -521,6 +521,13 @@ test('a child above the session ceiling is refused without a dialog, with or wit
     assert.match(above.content[0]!.text, /exceeds the session ceiling http-get \(maxNetworkMode\)/);
     assert.deepEqual((above.details as { denial?: unknown }).denial, { target: 'network' });
   }
+  // The ceiling is reported even when the same request would also fail the workspace or the review write check.
+  for (const extra of [{ workspace: '/' }, { readWrite: ['/project'] }]) {
+    const above = await executeSubagent({ task: 'Review.', permissions: { networkMode: 'http-all', reason: 'Docs', ...extra } }, h.ctx, () => true, undefined, sandbox, limit);
+    assert.equal(above.details.status, 'blocked');
+    assert.match(above.content[0]!.text, /exceeds the session ceiling http-get \(maxNetworkMode\)/);
+    assert.deepEqual((above.details as { denial?: unknown }).denial, { target: 'network' });
+  }
   assert.equal(asked, 0);
   assert.equal(opened, 0);
   assert.equal(h.requests.length, 0);

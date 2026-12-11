@@ -16,7 +16,7 @@ Each call runs a child in its own sandbox.
 
 - `networkMode`, `readOnly`, `readWrite` and a `reason`. They apply to that call only.
 - The network mode a child may use starts at the mode the parent has now; asking for more (raising `networkMode`) asks the user, whatever `approval` says, and without an interactive UI the call is refused. A mode above the session ceiling (`maxNetworkMode`) is refused without asking, as it is for a host command child. Directories must stay inside the session's [path ceiling](configuration.md#settings) (configured grants plus `maxReadOnly` / `maxReadWrite`).
-- Requests beyond the path ceiling are refused. With `"approval": "user"` the user is asked to cancel, run with default permissions, or run as requested. Without an interactive UI the call stops.
+- Requests beyond the path ceiling are refused unless `"approval": "user"` is set; then the user is asked to cancel, run with default permissions, or run as requested. Without an interactive UI the call stops.
 - The parent is instructed to request only what the user's approved task covers. That is guidance to the model; SRT enforces the permissions that are chosen.
 
 ## Narrowing permissions (`permissions`)
