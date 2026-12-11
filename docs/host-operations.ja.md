@@ -92,7 +92,7 @@ g() {
     -c push.recurseSubmodules=no --no-pager "$@"
 }
 g add --all -- .
-staged=$(g ls-files --stage)
+staged=$(g ls-files --stage -- ':/')
 if grep -q '^160000' <<<"$staged"; then
   g reset --quiet
   echo 'Refusing to commit a nested repository or a submodule.' >&2
@@ -143,7 +143,8 @@ g() {
     -c diff.ignoreSubmodules=all -c submodule.recurse=false -c fetch.recurseSubmodules=false \
     -c push.recurseSubmodules=no --no-pager "$@"
 }
-branch=$(g symbolic-ref --quiet --short HEAD) || branch=main
+ref=$(g symbolic-ref --quiet HEAD) || ref=refs/heads/main
+branch=${ref#refs/heads/}
 remote=$(g config --get "branch.$branch.remote" || g config --get branch.main.remote ||
   g config --get branch.master.remote) || { echo 'No remote is configured.' >&2; exit 1; }
 g fetch --prune --quiet -- "$remote"
@@ -161,7 +162,8 @@ g() {
     -c diff.ignoreSubmodules=all -c submodule.recurse=false -c fetch.recurseSubmodules=false \
     -c push.recurseSubmodules=no --no-pager "$@"
 }
-branch=$(g symbolic-ref --quiet --short HEAD) || { echo 'Not on a branch.' >&2; exit 1; }
+ref=$(g symbolic-ref --quiet HEAD) || { echo 'Not on a branch.' >&2; exit 1; }
+branch=${ref#refs/heads/}
 case "$branch" in main|master) echo "Refusing to publish $branch." >&2; exit 1 ;; esac
 if g config --get "branch.$branch.remote" >/dev/null; then
   echo "$branch already has an upstream; use git-push." >&2
@@ -183,7 +185,8 @@ g() {
     -c diff.ignoreSubmodules=all -c submodule.recurse=false -c fetch.recurseSubmodules=false \
     -c push.recurseSubmodules=no --no-pager "$@"
 }
-branch=$(g symbolic-ref --quiet --short HEAD) || { echo 'Not on a branch.' >&2; exit 1; }
+ref=$(g symbolic-ref --quiet HEAD) || { echo 'Not on a branch.' >&2; exit 1; }
+branch=${ref#refs/heads/}
 remote=$(g config --get "branch.$branch.remote") || { echo "$branch has no upstream; use git-publish." >&2; exit 1; }
 merge=$(g config --get "branch.$branch.merge") || { echo "$branch has no upstream branch." >&2; exit 1; }
 case "$merge" in refs/heads/main|refs/heads/master) echo "Refusing to push to $merge. Run git branch --unset-upstream, then git-publish." >&2; exit 1 ;; esac
