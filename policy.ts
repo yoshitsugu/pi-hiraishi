@@ -36,6 +36,9 @@ export interface Config {
   denyRead: string[];
   /** Names the sandbox may never write below a writable root; .git and .pi by default. */
   protectedNames: string[];
+  /** What the sandboxes of the sessions that started this one can write. Configuration cannot set them; a caller passes them. */
+  parentWriteRoots?: string[];
+  parentCwd?: string;
   socatPath?: string;
   hostCommands?: HostCommand[];
   /** Who judges a get request: false means the user does. Model and thinking default to the session's. */
@@ -266,7 +269,11 @@ export type Grants = Partial<Pick<Config, 'networkMode' | 'maxNetworkMode' | 're
 // reaches the child whatever shape the operator's template has (a wrapper script, env -S, positional arguments).
 // Its presence alone says the session is a delegated child. The protected names come from this session, not from the
 // configuration the child reads: a child that reads a different file must still keep what its parent protects.
-export interface ParentSession { protectedNames: string[] }
+// The write roots are every directory the sandboxes of the starting session (and of its own parents) can write: a host
+// operation the child runs must not find its programs there, although the child itself cannot write them. The working
+// directory is the one place the child may run a host operation: anywhere below it, that sandbox could have planted a
+// repository the protected names do not cover.
+export interface ParentSession { protectedNames: string[]; writeRoots?: string[]; cwd?: string }
 export interface Ceiling { networkMode: NetworkMode; readOnly: string[]; readWrite: string[] }
 // Narrowest first: every ceiling check compares these ranks (off < allowlist < http-get < http-all).
 const networkModes = ['off', 'allowlist', 'http-get', 'http-all'] as const;
@@ -283,13 +290,28 @@ export const ceilingOf = (config: Config, cwd?: string, mode: NetworkMode = conf
   readWrite: [...config.readWrite, ...config.maxReadWrite, ...(cwd ? [cwd] : [])],
 });
 
+const PARENT_WRITE_ROOTS = 256;
 function parseParent(value: unknown): ParentSession {
   if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('Invalid --hiraishi-grants: parent must be an object');
   const record = value as Record<string, unknown>;
-  if (Object.keys(record).some(key => key !== 'protectedNames') || !('protectedNames' in record))
-    throw new Error('Invalid --hiraishi-grants: parent takes the protectedNames of the session that started it');
-  try { return { protectedNames: validateProtectedNames(record.protectedNames) }; }
+  if (Object.keys(record).some(key => !['protectedNames', 'writeRoots', 'cwd'].includes(key)) || !('protectedNames' in record))
+    throw new Error('Invalid --hiraishi-grants: parent takes the protectedNames, writeRoots and cwd of the session that started it');
+  let protectedNames;
+  try { protectedNames = validateProtectedNames(record.protectedNames); }
   catch (error) { throw new Error(`Invalid --hiraishi-grants: parent ${(error as Error).message}`); }
+  const absolute = (path: unknown) => typeof path === 'string' && path.startsWith('/') && !/[\p{Cc}]/u.test(path);
+  const parent: ParentSession = { protectedNames };
+  if ('writeRoots' in record) {
+    const writeRoots = pathList(record.writeRoots, 'parent.writeRoots');
+    if (writeRoots.length > PARENT_WRITE_ROOTS || writeRoots.some(root => !absolute(root)))
+      throw new Error(`Invalid --hiraishi-grants: parent.writeRoots must be at most ${PARENT_WRITE_ROOTS} absolute paths`);
+    parent.writeRoots = [...new Set(writeRoots as string[])];
+  }
+  if ('cwd' in record) {
+    if (!absolute(record.cwd)) throw new Error('Invalid --hiraishi-grants: parent.cwd must be an absolute path');
+    parent.cwd = record.cwd as string;
+  }
+  return parent;
 }
 
 const pathList = (value: unknown, name: string) => {
@@ -427,6 +449,8 @@ export function mergeGrants(baseline: Config, grants: Grants): Config {
     denyRead: unique([...baseline.denyRead, ...(grants.denyRead ?? [])]),
     // A child keeps every name its parent protects and may only add its own configuration's names.
     protectedNames: grants.parent ? [...new Set([...grants.parent.protectedNames, ...baseline.protectedNames])] : baseline.protectedNames,
+    ...(grants.parent?.writeRoots?.length ? { parentWriteRoots: grants.parent.writeRoots } : {}),
+    ...(grants.parent?.cwd !== undefined ? { parentCwd: grants.parent.cwd } : {}),
     socatPath: baseline.socatPath,
     ...(baseline.auditor !== undefined ? { auditor: baseline.auditor } : {}),
     ...(baseline.definitionRepeats !== undefined ? { definitionRepeats: baseline.definitionRepeats } : {}),

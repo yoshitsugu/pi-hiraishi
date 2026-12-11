@@ -72,6 +72,11 @@ export default function hiraishi(pi: ExtensionAPI) {
   let lifecycle = {};
   // The mode the last off left behind. `on` restores it, and the screen names it, so both read it through commandMode.
   let modeBeforeOff: NetworkMode | undefined;
+  // Set by /hiraishi off and cleared by the next command that reaches another mode: while it is set no host operation
+  // starts. It is the user's stop, not the mode, so a session that merely starts with the network off can still run them.
+  let halted = false;
+  // Counts the offs, so that a run decided across an off and the next on still does not start.
+  let stops = 0;
   let retirement = Promise.resolve();
   let hostCommands: Config['hostCommands'] = [];
   let hostBaseline: Config | undefined;
@@ -207,6 +212,7 @@ export default function hiraishi(pi: ExtensionAPI) {
         ceiling: ceilingOf(parent.config, parent.cwd), sessionMode: parent.mode,
         protectedNames: parent.config.protectedNames,
         writable: [parent.cwd, ...parent.config.readWrite], denyRead: parent.config.denyRead,
+        inheritedWriteRoots: parent.config.parentWriteRoots ?? [],
         deniedHosts: parent.deniedHosts(),
         inheritedHosts: parent.config.deniedHosts,
         deniedSendHosts: parent.deniedSendHosts(),
@@ -216,7 +222,12 @@ export default function hiraishi(pi: ExtensionAPI) {
     },
     records,
   });
-  const request = installRequest(pi, { session: ctx => current(ctx), caller: active => children.callerOf(active), records, operations: new OperationStore(join(getAgentDir(), 'hiraishi', 'operations.json')) });
+  const request = installRequest(pi, {
+    session: ctx => current(ctx), caller: active => children.callerOf(active), records,
+    operations: new OperationStore(join(getAgentDir(), 'hiraishi', 'operations.json')),
+    // A subagent's call runs with its caller's context, so it is judged by the caller's instructions.
+    instructions, run: bridge.runOperation, halted: () => halted, stops: () => stops,
+  });
   pi.on('tool_call', (event, ctx) => {
     // The call never reaches a tool body, so its attribution comes from this event alone.
     const command = event.toolName === 'bash' ? commandOf(event.input) : undefined;
@@ -270,6 +281,7 @@ export default function hiraishi(pi: ExtensionAPI) {
     refused = false;
     // A session never inherits the memory of an earlier one, even if it starts without a stop of its own.
     modeBeforeOff = undefined;
+    halted = false;
     const token = lifecycle;
     try {
       await retirement;
@@ -375,6 +387,8 @@ export default function hiraishi(pi: ExtensionAPI) {
     }
     const command = arg === 'off' || arg === 'on' ? arg : undefined;
     if (!command && !isNetworkMode(arg)) { ctx.ui.notify('Choose off, on, allowlist, http-get, http-all, or revoke <name>.', 'error'); return; }
+    // Off stops the host operations first, before anything that can fail or wait, and keeps new ones from starting.
+    if (arg === 'off') { halted = true; stops++; bridge.stopRuns(); }
     let previous: NetworkMode | undefined;
     let target: NetworkMode | undefined;
     let stopped = 0;
@@ -384,7 +398,11 @@ export default function hiraishi(pi: ExtensionAPI) {
       previous = active.mode;
       // The one place the mode a command switches to is decided, so the screen's line and the switch cannot disagree.
       target = command === 'on' ? restoreMode(previous, modeBeforeOff, active.ceilingMode) : arg as NetworkMode;
-      if (target === undefined) throw new Error(`this session's ceiling is ${active.ceilingMode}, so there is no mode to restore`);
+      if (target === undefined) {
+        // The mode stays off, but on is still the user's word that host operations may run again.
+        if (token === lifecycle) halted = false;
+        throw new Error(`this session's ceiling is ${active.ceilingMode}, so there is no mode to restore; host operations may run again`);
+      }
       const steps = commandSteps(command, target, previous);
       if (steps.changing) ctx.ui.notify('Changing network mode stops running tools and downloads. Completed external effects cannot be undone.', 'warning');
       // A child that fails to close is reported, but it must not leave the session open: the switch goes ahead.
@@ -397,7 +415,12 @@ export default function hiraishi(pi: ExtensionAPI) {
         await active.changeMode(target);
         modeBeforeOff = target === 'off' ? previous : undefined;
       }
+      if (target !== 'off' && token === lifecycle) halted = false;
     } catch (e) { failures.push((e as Error).message); }
+    // Another command may have cleared the flag while this off waited; the off finished last, so it stands.
+    if (arg === 'off' && token === lifecycle) halted = true;
+    // A run that was decided while the command waited is stopped as well.
+    if (halted) bridge.stopRuns();
     // One record per command and none for the screen. It is written only while this is still the session that issued it:
     // a switch during the awaits must not put the choice in the next session's log. The target is the mode in force
     // after the command when it was reached, so a command that never reached the session is not recorded as a mode.

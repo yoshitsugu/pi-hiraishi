@@ -448,12 +448,18 @@ test('configured path ceilings accept grants without granting them to the sessio
 test('a child learns which session started it, and keeps the names that session protects', () => {
   assert.equal(parseGrants('{}').parent, undefined);
   assert.deepEqual(parseGrants(JSON.stringify({ parent: { protectedNames: ['.git', '.pi'] } })).parent, { protectedNames: ['.git', '.pi'] });
-  for (const value of [{ parent: true }, { parent: {} }, { parent: { other: 1 } }, { parent: { protectedNames: ['a/b'] } }])
+  assert.deepEqual(parseGrants(JSON.stringify({ parent: { protectedNames: ['.git'], writeRoots: ['/w', '/w', '/c'], cwd: '/w' } })).parent, { protectedNames: ['.git'], writeRoots: ['/w', '/c'], cwd: '/w' });
+  assert.throws(() => parseGrants(JSON.stringify({ parent: { protectedNames: ['.git'], cwd: 'w' } })), /parent.cwd/);
+  assert.throws(() => parseGrants(JSON.stringify({ parent: { protectedNames: ['.git'], writeRoots: Array.from({ length: 257 }, (_, i) => `/w${i}`) } })), /at most 256/);
+  for (const value of [{ parent: true }, { parent: {} }, { parent: { other: 1 } }, { parent: { protectedNames: ['a/b'] } },
+    { parent: { protectedNames: ['.git'], writeRoots: 'x' } }, { parent: { protectedNames: ['.git'], writeRoots: ['relative'] } }])
     assert.throws(() => parseGrants(JSON.stringify(value)), /parent/, JSON.stringify(value));
   // The child reads a different configuration, so its own names alone would drop what its parent protects.
   const childBaseline = validateConfig({ protectedNames: ['.svn'] });
   const child = mergeGrants(childBaseline, parseGrants(JSON.stringify({ parent: { protectedNames: ['.git', '.pi', '.hg'] } })));
   assert.deepEqual(child.protectedNames, ['.git', '.pi', '.hg', '.svn']);
+  assert.equal(child.parentWriteRoots, undefined);
+  assert.deepEqual(mergeGrants(childBaseline, parseGrants(JSON.stringify({ parent: { protectedNames: ['.git'], writeRoots: ['/w'] } }))).parentWriteRoots, ['/w']);
   // Without the marker the session keeps exactly its own names.
   assert.deepEqual(mergeGrants(childBaseline, parseGrants('{}')).protectedNames, ['.svn']);
 });

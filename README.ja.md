@@ -54,7 +54,7 @@ pi install git:github.com/yoshitsugu/pi-hiraishi
 | コマンド | 働き |
 | --- | --- |
 | `/hiraishi` | このセッションのモード、期限内の付与、持っている指示の件数、ホストの操作の辞書を表示します。 |
-| `/hiraishi off` | 許可の一覧（`network.allow`）も期限内の付与も拒否し、走っているツールとサブエージェントのサンドボックスを止めます。実行中のhost commandは止まりません。 |
+| `/hiraishi off` | 許可の一覧（`network.allow`）も期限内の付与も拒否し、走っているツール、サブエージェントのサンドボックス、ホストの操作を止め、`/hiraishi on`か別のモードを選ぶまでホストの操作を実行しません。実行中のhost commandは止まりません。 |
 | `/hiraishi on` | offの直前に動いていたモードに戻します。覚えていなければ`allowlist`に戻ります。 |
 | `/hiraishi <mode>` | `off`、`allowlist`、`http-get`、`http-all`に、`maxNetworkMode`まで切り替えます。実行中のツールと接続は止まります。 |
 | `/hiraishi revoke <名前>` | 全プロジェクトから、辞書のホストの操作を取り消します。 |
@@ -74,7 +74,7 @@ Hiraishiは、エージェント向けに3つのツールを加えます。
 
 | ツール | 用途 |
 | --- | --- |
-| `hiraishi_request` | ホストへの`get`や`send`の付与を求めます（[ネットワーク](docs/network.ja.md)）。ホストの操作の提案にも使います（[ホストの操作の辞書](docs/host-operations.ja.md)）。 |
+| `hiraishi_request` | ホストへの`get`や`send`の付与を求めます（[ネットワーク](docs/network.ja.md)）。ホストの操作の提案と実行にも使います（[ホストの操作の辞書](docs/host-operations.ja.md)）。 |
 | `hiraishi_subagent` | 独立したサンドボックスで子を動かします（[サブエージェント](docs/subagents.ja.md)）。 |
 | `hiraishi_host` | `hostCommands`で宣言したhost側のプログラムの操作を呼びます（[host command](docs/host-commands.ja.md)）。 |
 
@@ -94,7 +94,7 @@ Hiraishiは、エージェント向けに3つのツールを加えます。
 | [サブエージェント](docs/subagents.ja.md) | `hiraishi_subagent`の`review`と`work`のモード、受け継ぐ付与、権限の足し方と絞り方。 |
 | [host command](docs/host-commands.ja.md) | `hostCommands`と`hiraishi_host`のプレースホルダ、子の起動、`env`、`delegable`。 |
 | [利用者の指示の記録](docs/instructions.ja.md) | 利用者が打った文の記録と、子への受け渡し。 |
-| [ホストの操作の辞書](docs/host-operations.ja.md) | エージェントが提案するホストの操作と、それを認める者。 |
+| [ホストの操作の辞書](docs/host-operations.ja.md) | エージェントが提案し実行するホストの操作と、それを認める者。 |
 | [コマンドラインからの権限付与](docs/command-line-grants.ja.md) | `--hiraishi-grants`でセッション単位の権限を付けてpiを起動する方法。 |
 | [SECURITY.md](SECURITY.md) | 保護の範囲と制約。 |
 
