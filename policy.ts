@@ -279,7 +279,7 @@ export interface Ceiling { networkMode: NetworkMode; readOnly: string[]; readWri
 const networkModes = ['off', 'allowlist', 'http-get', 'http-all'] as const;
 export const networkRank = (mode: NetworkMode) => networkModes.indexOf(mode);
 export const narrowerMode = (a: NetworkMode, b: NetworkMode): NetworkMode => networkRank(a) <= networkRank(b) ? a : b;
-/** A request above the mode the session has now needs the user's decision; everything else starts without asking. */
+/** Whether a requested mode is above a limit: the session's current mode (the user decides) or its ceiling (refused). */
 export const exceedsNetworkCeiling = (requested: NetworkMode | undefined, limit: NetworkMode): boolean =>
   requested !== undefined && networkRank(requested) > networkRank(limit);
 // The ceiling a session may use. A child session passes the mode its parent has at that moment, so a parent running
