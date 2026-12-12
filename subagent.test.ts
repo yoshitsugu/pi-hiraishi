@@ -4,11 +4,12 @@ import { mkdtempSync, mkdirSync, rmSync, symlinkSync } from 'node:fs';
 import { installSubagent, runSubagent as executeSubagent } from './subagent.ts';
 import { Records } from './records.ts';
 import type { OpenSubagentSandbox } from './subagent-sandbox.ts';
-import { ceilingOf, expand, validateConfig } from './policy.ts';
+import { ceilingOf, expand, validateConfig, type NetworkMode, type SessionNetwork } from './policy.ts';
 import type { ExtensionAPI, ExtensionToolContext } from '@earendil-works/pi-coding-agent';
 
 const open: OpenSubagentSandbox = async ctx => ({ executeTool: (...args) => ctx.executeTool(...args), close: async () => {} });
-const wide = () => ({ networkMode: 'http-all' as const, maxNetworkMode: 'http-all' as const, readOnly: ['/'], readWrite: ['/'] });
+const network = (mode: NetworkMode, max: NetworkMode): SessionNetwork => ({ mode, max });
+const wide = () => ({ network: network('http-all', 'http-all'), readOnly: ['/'], readWrite: ['/'] });
 const runSubagent = (input: unknown, ctx: ExtensionToolContext, current: () => boolean, signal?: AbortSignal) => executeSubagent(input, ctx, current, signal, open, wide);
 
 const text = (value: string) => ({ type: 'text', text: value });
@@ -146,7 +147,7 @@ test('child-only denyRead and workspace narrow the child without approval', asyn
       h.ctx, () => true, undefined, async (ctx, permissions) => {
         received = permissions;
         return { executeTool: ctx.executeTool, close: async () => {} };
-      }, () => ({ networkMode: 'off' as const, maxNetworkMode: 'http-all' as const, readOnly: [], readWrite: [] }));
+      }, () => ({ network: network('off', 'http-all'), readOnly: [], readWrite: [] }));
     assert.equal(result.details.status, 'complete');
     assert.equal(received.workspace, `${root}/project/sub`);
     assert.deepEqual(received.denyRead, [expand('~/secrets'), `${root}/project/.env`]);
@@ -171,7 +172,7 @@ test('a child that names no network mode works with the mode the parent has now,
         h.ctx, () => true, undefined, async (ctx, permissions) => {
           received = permissions;
           return { executeTool: ctx.executeTool, close: async () => {} };
-        }, () => ({ networkMode: parentMode, maxNetworkMode: 'http-all' as const, readOnly: [], readWrite: [] }));
+        }, () => ({ network: network(parentMode, 'http-all'), readOnly: [], readWrite: [] }));
       assert.equal(result.details.status, 'complete', parentMode);
       assert.equal(received.networkMode, parentMode, parentMode);
     }
@@ -198,7 +199,7 @@ test('declining a widening request keeps the narrowing permissions', async () =>
       h.ctx, () => true, undefined, async (ctx, permissions) => {
         received = permissions;
         return { executeTool: ctx.executeTool, close: async () => {} };
-      }, () => ({ networkMode: 'http-get' as const, maxNetworkMode: 'http-all' as const, readOnly: [], readWrite: [] }));
+      }, () => ({ network: network('http-get', 'http-all'), readOnly: [], readWrite: [] }));
     assert.equal(result.details.status, 'complete');
     assert.deepEqual(received, { networkMode: 'http-get', readOnly: [], readWrite: [], denyRead: [`${root}/project/.env`], workspace: `${root}/project/sub` });
   } finally { rmSync(root, { recursive: true, force: true }); }
@@ -289,7 +290,7 @@ test('child starts with the parent\'s mode and workspace access, and only receiv
 });
 
 test('child permissions beyond the current mode or the path ceiling fail closed unless the user chooses', async () => {
-  const limit = () => ({ networkMode: 'http-get' as const, maxNetworkMode: 'http-all' as const, readOnly: ['/reference'], readWrite: [] });
+  const limit = () => ({ network: network('http-get', 'http-all'), readOnly: ['/reference'], readWrite: [] });
   let opened = 0;
   const sandbox = async (ctx: ExtensionToolContext) => ({ executeTool: ctx.executeTool, close: async () => { opened++; } });
   const h = harness([response([text('Done.')]), response([text('Done again.')])]);
@@ -466,7 +467,7 @@ test('file and shell text cannot impersonate structured network denial metadata'
 });
 
 test('configured path ceilings pass parent approval without a user dialog', async () => {
-  const limit = { ...ceilingOf(validateConfig({ maxReadOnly: ['/tmp/hiraishi-ceiling-reference'], maxReadWrite: ['/tmp/hiraishi-ceiling-cache'] })), maxNetworkMode: 'http-all' as const };
+  const limit = ceilingOf(validateConfig({ maxReadOnly: ['/tmp/hiraishi-ceiling-reference'], maxReadWrite: ['/tmp/hiraishi-ceiling-cache'] }), undefined, network('http-all', 'http-all'));
   let received: unknown;
   const sandbox = async (ctx: ExtensionToolContext, permissions: unknown) => {
     received = permissions;
@@ -479,7 +480,7 @@ test('configured path ceilings pass parent approval without a user dialog', asyn
 });
 
 test('a child above the parent\'s current network mode is the user\'s decision, and never starts without one', async () => {
-  const limit = () => ({ networkMode: 'off' as const, maxNetworkMode: 'http-all' as const, readOnly: [], readWrite: [] });
+  const limit = () => ({ network: network('off', 'http-all'), readOnly: [], readWrite: [] });
   const opened: { networkMode: string }[] = [];
   const sandbox = async (_ctx: ExtensionToolContext, permissions: { networkMode: string }) => {
     opened.push(permissions);
@@ -489,12 +490,17 @@ test('a child above the parent\'s current network mode is the user\'s decision, 
   const headless = await executeSubagent({ task: 'Review.', mode: 'work', permissions: { networkMode: 'http-get', reason: 'Fresh docs' } }, h.ctx, () => true, undefined, sandbox, limit);
   assert.equal(headless.details.status, 'blocked');
   assert.match(headless.content[0]!.text, /current network mode off/);
+  assert.match(headless.content[0]!.text, /exceeds the session's current mode off/);
+  assert.doesNotMatch(headless.content[0]!.text, /session ceiling/);
   assert.match(headless.content[0]!.text, /\/hiraishi-network/);
   assert.equal(opened.length, 0);
   h.ctx.hasUI = true;
   h.ctx.ui = { select: async (title: string, options: string[]) => {
     assert.match(title, /Network: http-get/);
     assert.match(title, /Exceeds the session \(network mode off\)/);
+    // The line names the mode the parent has now, not the ceiling (http-all), which the request is within.
+    assert.match(title, /networkMode http-get exceeds the session's current mode off/);
+    assert.doesNotMatch(title, /session ceiling/);
     assert.deepEqual(options, ['Cancel', 'Run with default permissions', 'Allow requested permissions']);
     return 'Allow requested permissions';
   } } as any;
@@ -508,7 +514,7 @@ test('a child above the parent\'s current network mode is the user\'s decision, 
 });
 
 test('a child above the session ceiling is refused without a dialog, with or without a UI and whatever approval says', async () => {
-  const limit = () => ({ networkMode: 'allowlist' as const, maxNetworkMode: 'http-get' as const, readOnly: [], readWrite: [] });
+  const limit = () => ({ network: network('allowlist', 'http-get'), readOnly: [], readWrite: [] });
   let opened = 0;
   const sandbox = async (ctx: ExtensionToolContext) => { opened++; return { executeTool: ctx.executeTool, close: async () => {} }; };
   const h = harness([response([text('Done.')])]);
@@ -539,7 +545,7 @@ test('a child above the session ceiling is refused without a dialog, with or wit
 
 test('a session mode change while the permission dialog is open stops the child', async () => {
   let mode: 'off' | 'http-get' = 'http-get';
-  const limit = () => ({ networkMode: mode, maxNetworkMode: 'http-all' as const, readOnly: [], readWrite: [] });
+  const limit = () => ({ network: network(mode, 'http-all'), readOnly: [], readWrite: [] });
   let opened = 0;
   const sandbox = async (ctx: ExtensionToolContext) => ({ executeTool: ctx.executeTool, close: async () => { opened++; } });
   const h = harness([]);
@@ -613,7 +619,7 @@ test('a started child is recorded with the network mode it was given', async () 
 test('a directory swapped for a symlink while the permission dialog is open is refused', async () => {
   const root = mkdtempSync('/tmp/hiraishi-subagent-swap-');
   mkdirSync(`${root}/docs`);mkdirSync(`${root}/elsewhere`);
-  const limit = () => ({ networkMode: 'http-all' as const, maxNetworkMode: 'http-all' as const, readOnly: [`${root}/docs`], readWrite: [] });
+  const limit = () => ({ network: network('http-all', 'http-all'), readOnly: [`${root}/docs`], readWrite: [] });
   const h = harness([]);
   h.ctx.hasUI = true;
   h.ctx.ui = { select: async () => {

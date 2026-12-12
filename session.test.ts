@@ -13,6 +13,7 @@ test('the configured maximum, not the startup mode, bounds network changes', asy
   const config = validateConfig({ networkMode: 'off', maxNetworkMode: 'http-get' });
   const active = session(config);
   assert.equal(active.ceilingMode, 'http-get');
+  assert.deepEqual(active.network, { mode: 'off', max: 'http-get' });
   await assert.rejects(active.changeMode('http-all'), /exceeds this session's ceiling/);
   await assert.rejects(active.changeMode('http-get'), /Sandbox is not started/);
 });

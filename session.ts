@@ -4,7 +4,7 @@ import { homedir, tmpdir } from 'node:os';
 import { dirname, isAbsolute, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { once } from 'node:events';
-import { grantKey, linkHomeGrants, networkRank, networkRefusalReport, normalizeHost, sandboxPaths, srtPackageRoot, within, type Config, type NetworkGrant, type NetworkMode } from './policy.ts';
+import { grantKey, linkHomeGrants, networkRank, networkRefusalReport, normalizeHost, sandboxPaths, srtPackageRoot, within, type Config, type NetworkGrant, type NetworkMode, type SessionNetwork } from './policy.ts';
 import type { Admitter } from './decision.ts';
 import type { DenialCount, DenyMessage, FileRequest, GrantMessage, NetworkDenial, NetworkUse, Request, Response, RunnerInit } from './protocol.ts';
 
@@ -121,6 +121,8 @@ export class SandboxSession {
     this.stopRequested = false;
     return this.transitionTo(mode, false);
   }
+  /** The mode in force now and the ceiling, as one value for a check that needs both. */
+  get network(): SessionNetwork { return { mode: this.mode, max: this.ceilingMode }; }
   changeMode(mode: NetworkMode): Promise<void> {
     if (networkRank(mode) > networkRank(this.ceilingMode)) return Promise.reject(new Error(`Network mode ${mode} exceeds this session's ceiling (${this.ceilingMode}); lower it with maxNetworkMode in the configuration`));
     if (this.state !== 'ready') return Promise.reject(this.notReadyError());
