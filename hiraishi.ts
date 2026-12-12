@@ -72,8 +72,8 @@ export default function hiraishi(pi: ExtensionAPI) {
   let lifecycle = {};
   // The mode the last off left behind. `on` restores it, and the screen names it, so both read it through commandMode.
   let modeBeforeOff: NetworkMode | undefined;
-  // Set by /hiraishi off and cleared by the next command that reaches another mode: while it is set no host operation
-  // starts. It is the user's stop, not the mode, so a session that merely starts with the network off can still run them.
+  // Set by /hiraishi off and cleared by a later command that reaches another mode, unless another off was issued after
+  // that command: while it is set no host operation starts. It is the user's stop, not the mode, so a session that merely starts with the network off can still run them.
   let halted = false;
   // Counts the offs, so that a run decided across an off and the next on still does not start.
   let stops = 0;
@@ -389,6 +389,8 @@ export default function hiraishi(pi: ExtensionAPI) {
     if (!command && !isNetworkMode(arg)) { ctx.ui.notify('Choose off, on, allowlist, http-get, http-all, or revoke <name>.', 'error'); return; }
     // Off stops the host operations first, before anything that can fail or wait, and keeps new ones from starting.
     if (arg === 'off') { halted = true; stops++; bridge.stopRuns(); }
+    // A command may lift the stop only if no off was issued after it: an on that finishes after a later off must not.
+    const stopsAtIssue = stops;
     let previous: NetworkMode | undefined;
     let target: NetworkMode | undefined;
     let stopped = 0;
@@ -415,10 +417,8 @@ export default function hiraishi(pi: ExtensionAPI) {
         await active.changeMode(target);
         modeBeforeOff = target === 'off' ? previous : undefined;
       }
-      if (target !== 'off' && token === lifecycle) halted = false;
+      if (target !== 'off' && token === lifecycle && stops === stopsAtIssue) halted = false;
     } catch (e) { failures.push((e as Error).message); }
-    // Another command may have cleared the flag while this off waited; the off finished last, so it stands.
-    if (arg === 'off' && token === lifecycle) halted = true;
     // A run that was decided while the command waited is stopped as well.
     if (halted) bridge.stopRuns();
     // One record per command and none for the screen. It is written only while this is still the session that issued it:

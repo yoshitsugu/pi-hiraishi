@@ -30,7 +30,8 @@ const shellVariable = (name: string) => SHELL_VARIABLES.has(name) || /^(?:BASH|L
 // working directory would bring its own configuration, and with it code to run on the host.
 export const GIT_RUN_CONFIG: Readonly<Record<string, string>> = { GIT_CONFIG_COUNT: '1', GIT_CONFIG_KEY_0: 'safe.bareRepository', GIT_CONFIG_VALUE_0: 'explicit' };
 const gitConfigVariable = (name: string) => /^GIT_CONFIG_(?:COUNT|PARAMETERS|KEY_\d+|VALUE_\d+)$/.test(name);
-// Variables that many programs read to find code, configuration, trusted certificates or a proxy, or to start a helper.
+// Variables that many programs read to find code, configuration, trusted certificates or a proxy, or to start a helper,
+// the tokens gh reads to choose the account it acts as, and DEBUG, which makes gh print every response it gets.
 // The host's own value is fine as an env name, but a value the agent chose would point the script's programs at files
 // the sandbox wrote or at a program of its choice.
 const LOADING_VARIABLES = new Set(['XDG_CONFIG_HOME', 'XDG_CONFIG_DIRS', 'XDG_DATA_HOME', 'XDG_DATA_DIRS', 'OPENSSL_CONF',
@@ -40,10 +41,11 @@ const LOADING_VARIABLES = new Set(['XDG_CONFIG_HOME', 'XDG_CONFIG_DIRS', 'XDG_DA
   'RUBYLIB', 'RUBYOPT', 'GNUPGHOME', 'EDITOR', 'VISUAL', 'PAGER', 'SSH_ASKPASS', 'PERLLIB', 'PYTHONHOME', 'PYTHONUSERBASE',
   'JAVA_TOOL_OPTIONS', 'JDK_JAVA_OPTIONS', 'LUA_INIT', 'LUA_PATH', 'LUA_CPATH', 'KUBECONFIG', 'AWS_CONFIG_FILE',
   'AWS_SHARED_CREDENTIALS_FILE', 'HGRCPATH', 'CURL_HOME', 'WGETRC', 'GEM_HOME', 'GEM_PATH', 'GOFLAGS', 'CARGO_HOME',
-  'RUSTC_WRAPPER', 'LESSOPEN', 'MANPAGER', 'BROWSER', 'NO_PROXY', 'LANGUAGE']);
-// git reads every GIT_ variable as its own setting (a directory, a helper to run, a configuration file), npm every
-// NPM_CONFIG_ variable, and the C library the LC_ variables to find locale files.
-const loadingVariable = (name: string) => LOADING_VARIABLES.has(name) || /^(?:GIT_|NPM_CONFIG_|LC_)/.test(name);
+  'RUSTC_WRAPPER', 'LESSOPEN', 'MANPAGER', 'BROWSER', 'NO_PROXY', 'LANGUAGE', 'GITHUB_TOKEN', 'GITHUB_ENTERPRISE_TOKEN', 'DEBUG']);
+// git reads every GIT_ variable as its own setting (a directory, a helper to run, a configuration file), gh every GH_
+// variable (GH_REPO and GH_HOST choose the repository it acts on), npm every NPM_CONFIG_ variable, and the C library
+// the LC_ variables to find locale files.
+const loadingVariable = (name: string) => LOADING_VARIABLES.has(name) || /^(?:GIT_|GH_|NPM_CONFIG_|LC_)/.test(name);
 /** The arguments of one run, together, in UTF-8: names and values. */
 export const RUN_ARG_BYTES = 4096;
 export const DESCRIPTION_LIMIT = 300;
@@ -87,7 +89,7 @@ export function parseDefinition(value: unknown): Definition | { error: string } 
     if (!VARIABLE.test(name) || FIXED_VARIABLES.has(name)) return { error: `argument ${JSON.stringify(name)} must be an upper-case variable name other than PATH, HOME and LANG` };
     if (gitConfigVariable(name)) return { error: `argument ${name} is set by Hiraishi on every run; choose another name` };
     if (shellVariable(name)) return { error: `argument ${name} is a variable that bash, the C library or the loader reads on its own; choose another name` };
-    if (loadingVariable(name)) return { error: `argument ${name} is a variable that programs read to find code, configuration, certificates or a proxy, or to start a helper; choose another name` };
+    if (loadingVariable(name)) return { error: `argument ${name} is a variable that programs read to find code, configuration, certificates, a proxy or an account, to start a helper, or to log what they receive; choose another name` };
     if (!ARG_TYPES.includes(type as ArgType)) return { error: `argument ${name} must have the type ${ARG_TYPES.join(', ')}` };
   }
   if (!Array.isArray(env) || env.length > VARIABLE_LIMIT) return { error: `env must list at most ${VARIABLE_LIMIT} variable names` };
