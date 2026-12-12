@@ -17,7 +17,9 @@ export const DEFAULT_DEFINITION_REPEATS: DefinitionRepeats = { count: 3, minutes
 export type HostPlaceholder = '{name}' | '{cwd}' | '{task}' | '{grants}' | '{lines}' | '{timeout}' | '{hiraishi}';
 export const hostPlaceholders: readonly HostPlaceholder[] = ['{name}', '{cwd}', '{task}', '{grants}', '{lines}', '{timeout}', '{hiraishi}'];
 export interface HostOperation { name: string; argv: string[]; timeoutSeconds?: number }
-export interface HostCommand { name: string; path: string; starts?: string; env?: string[]; delegable?: boolean; operations: HostOperation[] }
+/** A command that starts another child (starts names the operation) is never delegable, so it is never passed to a child. */
+export type HostCommand = { name: string; path: string; env?: string[]; operations: HostOperation[] } &
+  ({ starts?: undefined; delegable?: true } | { starts: string; delegable?: undefined });
 /** The settings a configuration can express: what the configuration file sets, or what a caller builds with validateConfig. */
 export interface FileConfig {
   networkMode: NetworkMode;
@@ -247,7 +249,8 @@ function validateHostCommands(value: unknown): HostCommand[] {
       return { name: operation.name, argv: operation.argv as string[], ...(timeoutSeconds !== undefined ? { timeoutSeconds: timeoutSeconds as number } : {}) };
     });
     if (command.starts !== undefined && !names.has(command.starts as string)) throw new Error('hostCommands starts must name an operation');
-    return { name: command.name, path: command.path, ...(command.starts !== undefined ? { starts: command.starts as string } : {}), ...(command.env !== undefined ? { env: [...new Set(command.env as string[])] } : {}), ...(command.delegable === true ? { delegable: true } : {}), operations };
+    const role = command.starts !== undefined ? { starts: command.starts as string } : command.delegable === true ? { delegable: true as const } : {};
+    return { name: command.name, path: command.path, ...role, ...(command.env !== undefined ? { env: [...new Set(command.env as string[])] } : {}), operations };
   });
 }
 export function loadConfig(path: string): FileConfig {

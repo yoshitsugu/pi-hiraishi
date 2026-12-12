@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { chmodSync, existsSync, mkdtempSync, mkdirSync, readdirSync, readlinkSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
-import { runtimePolicy as buildRuntimePolicy, normalizeHost, networkVerdict, networkRefusalReport, networkDenialActions, NETWORK_DENIAL_GUIDANCE, SUBAGENT_NETWORK_DENIAL_GUIDANCE, INHERITED_LIST_LIMIT, validateConfig, parseJsonc, parseGrants, ceilingViolations, ceilingOf, configuredNetwork, exceedsNetworkCeiling, mergeGrants, networkRank, expand, restrictGrants, validateWorkspace, sandboxPaths, linkHomeGrants, startedByCaller, storeGrant, grantKey, SandboxPathError, ObsoleteSettingError } from './policy.ts';
+import { runtimePolicy as buildRuntimePolicy, normalizeHost, networkVerdict, networkRefusalReport, networkDenialActions, NETWORK_DENIAL_GUIDANCE, SUBAGENT_NETWORK_DENIAL_GUIDANCE, INHERITED_LIST_LIMIT, validateConfig, parseJsonc, parseGrants, ceilingViolations, ceilingOf, configuredNetwork, exceedsNetworkCeiling, mergeGrants, networkRank, expand, restrictGrants, validateWorkspace, sandboxPaths, linkHomeGrants, startedByCaller, storeGrant, grantKey, SandboxPathError, ObsoleteSettingError, type HostCommand } from './policy.ts';
 
 // The runner always hands runtimePolicy the sets the session built; a policy test builds them the same way, from the same
 // input, so what is asserted about the SRT policy is what a session would launch.
@@ -363,6 +363,11 @@ test('delegable host commands are explicit and never start another child', () =>
   assert.throws(() => validateConfig({ hostCommands: [{ ...command, starts: 'run', delegable: true, operations: [{ name: 'run', argv: ['run', '{grants}'] }] }] }), /cannot be delegable and start another child/);
   for (const placeholder of ['{hiraishi}', '{grants}'])
     assert.throws(() => validateConfig({ hostCommands: [{ ...command, delegable: true, operations: [{ name: 'run', argv: ['run', placeholder] }] }] }), /delegable and cannot use \{hiraishi\} or \{grants\}/);
+  // The type says the same, so code that builds a command cannot make one either. npm run typecheck checks these lines.
+  ({ ...command, delegable: true }) satisfies HostCommand;
+  ({ ...command, starts: 'run' }) satisfies HostCommand;
+  // @ts-expect-error a delegable command cannot start another child
+  ({ ...command, delegable: true, starts: 'run' }) satisfies HostCommand;
 });
 
 test('host command keep-lists only narrow and reject unknown or re-delegating commands', () => {
