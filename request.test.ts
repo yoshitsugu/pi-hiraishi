@@ -6,7 +6,7 @@ import type { ExtensionToolContext } from '@earendil-works/pi-coding-agent';
 import { AUDITOR_HOST_LIMIT, mergeGrants, parseGrants, validateConfig, type NetworkMode } from './policy.ts';
 import { Records } from './records.ts';
 import { SandboxSession } from './session.ts';
-import { installRequest, parseEffect, parseAuditorAnswer, REQUEST_TOOL } from './request.ts';
+import { installRequest, parseEffect, parseAuditorAnswer, parseRequest, REQUEST_TOOL } from './request.ts';
 import { digest, OperationStore, parseDefinition, type Definition, type Dictionary } from './operations.ts';
 import type { InstructionSet } from './instructions.ts';
 import type { ScriptRun } from './host-bridge.ts';
@@ -81,6 +81,32 @@ function harness(options: { mode?: NetworkMode; allow?: string[]; deny?: string[
   const close = () => { records.detach(); rmSync(root, { recursive: true, force: true }); };
   return { session, caller, run, selects, notices, views, requests, outputs, answers, entries, model, installed, close };
 }
+
+test('a request is read into one command before anything is judged', () => {
+  const read = (input: Record<string, unknown>) => parseRequest(input, 0).command;
+  assert.deepEqual(read({ effect: 'get example.com', minutes: 5 }), { kind: 'network', effect: 'get', host: 'example.com', minutes: 5 });
+  assert.deepEqual(read({ effect: 'get example.com', extendMinutes: 30 }), { kind: 'network', effect: 'get', host: 'example.com', marker: { kind: 'extend', minutes: 30 } });
+  assert.deepEqual(read({ effect: 'get example.com', addHosts: 2 }), { kind: 'network', effect: 'get', host: 'example.com', marker: { kind: 'quota', hosts: 2 } });
+  // Two markers, or a marker on a send, are refused for that destination, so the destination is still read.
+  assert.deepEqual(read({ effect: 'get example.com', extendMinutes: 30, addHosts: 2 }), { kind: 'network', effect: 'get', host: 'example.com', marker: 'invalid' });
+  assert.deepEqual(read({ effect: 'send example.com', addHosts: 2 }), { kind: 'network', effect: 'send', host: 'example.com', marker: 'invalid' });
+  assert.deepEqual(read({ effect: ' define  push ', definition: { script: 'x' } }), { kind: 'define', name: 'push', definition: { script: 'x' }, marked: false });
+  assert.deepEqual(read({ effect: 'run push', args: { BRANCH: 'main' }, minutes: 1, definition: {} }), { kind: 'run', name: 'push', args: { BRANCH: 'main' }, marked: true, withDefinition: true });
+  // A field that belongs to another effect is invalid input; run is read before args and define before definition.
+  assert.equal(read({ effect: 'run' }).kind, 'invalid');
+  assert.equal(read({ effect: 'run a b' }).kind, 'invalid');
+  assert.equal((read({ effect: 'run a b', args: {} }) as { reason?: string }).reason, 'invalid-effect');
+  assert.equal((read({ effect: 'define', definition: {} }) as { reason?: string }).reason, 'invalid-definition');
+  assert.deepEqual(read({ effect: 'get example.com', args: {} }), { kind: 'invalid', reason: 'invalid-args', text: 'args belong to the effect "run <name>" alone. Nothing was asked.' });
+  assert.equal((read({ effect: 'get example.com', definition: {} }) as { reason?: string }).reason, 'invalid-definition');
+  assert.equal((read({ effect: 'post example.com' }) as { reason?: string }).reason, 'invalid-effect');
+  assert.equal(parseRequest({ effect: 'get example.com', reason: 'docs' }, 0).reason, 'docs');
+  assert.throws(() => read({ effect: 'get example.com', minutes: 0 }), /Invalid minutes/);
+  assert.throws(() => read({ effect: 'get example.com', addHosts: 1.5 }), /Invalid addHosts/);
+  // An extension must end at a valid time, counted from the moment the request is read; range errors come before the effect.
+  assert.throws(() => parseRequest({ effect: 'get example.com', extendMinutes: 1 }, 8_640_000_000_000_000), /Invalid extendMinutes/);
+  assert.throws(() => read({ effect: 'nonsense', minutes: 0, addHosts: 0 }), /Invalid minutes/);
+});
 
 test('the effect vocabulary is one parser and the auditor answer is one fixed shape', () => {
   assert.deepEqual(parseEffect('get example.com'), { effect: 'get', host: 'example.com' });
@@ -1693,6 +1719,13 @@ async function runHarness(options: Parameters<typeof harness>[0] & { definition?
   return { ...h, ran };
 }
 const push = (args: Record<string, string> = { REMOTE: 'origin', BRANCH: 'fix-3' }) => ({ effect: 'run push-branch', reason: 'the secret reason text', args });
+
+test('a get or send marker on a run or a definition is refused', async () => {
+  const h = await runHarness();
+  assert.equal(((await h.run({ ...push(), minutes: 1 })).details as any).reason, 'invalid-marker');
+  assert.equal(((await h.run({ effect: 'define say-hello', reason: 'greet', definition: { description: 'Print hello.', script: 'echo hello' }, addHosts: 1 })).details as any).reason, 'invalid-marker');
+  assert.equal(h.ran.length, 0);
+});
 
 test('a run the instructions ask for runs the reviewed copy without asking, and quotes the instruction', async () => {
   const h = await runHarness();
