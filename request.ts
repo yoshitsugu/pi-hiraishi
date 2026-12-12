@@ -125,13 +125,14 @@ Deny the definition when any of these does not hold:
   name a file for git to act on, never a directory for it to run in. Leave the GIT_CONFIG_ variables that are already
   set in the environment alone: Hiraishi sets them.
 - A file in the working directory is read or written only through git commands that refuse a path through a symbolic
-  link: the sandbox can plant a link anywhere there, pointing into .git or to any file on the host. A path argument
-  goes to git only after "--", and only to add (without --renormalize), rm --cached, status, diff (without
-  --no-index), log, restore, checkout or ls-files (without --eol). git rm without --cached (it deletes the file the
-  link leads to), git mv, git commit with a pathspec or --only, blame, annotate, grep without --cached, hash-object,
-  diff --no-index and every other program (cat, cp, rm, a redirection) follow the link. The same holds for a path
-  fixed in the script: no redirection into, and no read of, a file in the working directory except through those git
-  commands. A branch or another revision given to git is not a path and is not affected.
+  link: the sandbox can plant a link anywhere there, pointing into .git or to any file on the host. Only a pathspec
+  after "--" is checked, and only by add (without --renormalize), rm --cached, status, diff (without --no-index), log,
+  restore, checkout or ls-files (without --eol or %(eolinfo:worktree)). An option that names a file (--output, -O,
+  --pathspec-from-file and the like) follows the link on every command. So do git rm without --cached (it deletes the
+  file the link leads to), git mv, git commit with a pathspec or --only, blame, annotate, grep without --cached,
+  hash-object, diff --no-index and every other program (cat, cp, rm, a redirection). The same holds for a path fixed in
+  the script. A git command given no path, such as commit, reset or switch, and a branch or another revision, are not
+  affected.
 - git never enters a repository nested below the working directory, which the sandbox can create with its own
   configuration: every git call passes -c diff.ignoreSubmodules=all -c submodule.recurse=false
   -c fetch.recurseSubmodules=false -c push.recurseSubmodules=no, and a script that stages files refuses to add a nested
