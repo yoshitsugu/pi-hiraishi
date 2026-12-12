@@ -283,7 +283,13 @@ export type Grants = Partial<Pick<FileConfig, 'networkMode' | 'maxNetworkMode' |
 // directory is the one place the child may run a host operation: anywhere below it, that sandbox could have planted a
 // repository the protected names do not cover.
 export interface ParentSession { protectedNames: string[]; writeRoots?: string[]; cwd?: string }
-export interface Ceiling { networkMode: NetworkMode; readOnly: string[]; readWrite: string[] }
+/**
+ * The network a session has: the mode in force now, which a child may start with unasked, and the highest mode the
+ * session may reach, which no dialog goes past. The two travel together so a check cannot take one for the other.
+ * mode is never above max.
+ */
+export interface SessionNetwork { mode: NetworkMode; max: NetworkMode }
+export interface Ceiling { network: SessionNetwork; readOnly: string[]; readWrite: string[] }
 // Narrowest first: every ceiling check compares these ranks (off < allowlist < http-get < http-all).
 const networkModes = ['off', 'allowlist', 'http-get', 'http-all'] as const;
 export const networkRank = (mode: NetworkMode) => networkModes.indexOf(mode);
@@ -291,10 +297,13 @@ export const narrowerMode = (a: NetworkMode, b: NetworkMode): NetworkMode => net
 /** Whether a requested mode is above a limit: the session's current mode (the user decides) or its ceiling (refused). */
 export const exceedsNetworkCeiling = (requested: NetworkMode | undefined, limit: NetworkMode): boolean =>
   requested !== undefined && networkRank(requested) > networkRank(limit);
-// The ceiling a session may use. A child session passes the mode its parent has at that moment, so a parent running
-// with the network off cannot hand a child more than it has itself.
-export const ceilingOf = (config: FileConfig, cwd?: string, mode: NetworkMode = config.maxNetworkMode): Ceiling => ({
-  networkMode: mode,
+/** The network a configuration starts a session with, for a check made before any session runs. Such a check reads
+ * only max: grants may still change the mode a session starts with. */
+export const configuredNetwork = (config: FileConfig): SessionNetwork => ({ mode: config.networkMode, max: config.maxNetworkMode });
+// The ceiling a session may use. A running session passes its own network, so the mode it has now travels with the
+// ceiling and a caller compares a child against the right one.
+export const ceilingOf = (config: FileConfig, cwd: string | undefined, network: SessionNetwork): Ceiling => ({
+  network,
   readOnly: [...config.readOnly, ...config.maxReadOnly, ...config.maxReadWrite, ...(cwd ? [cwd] : [])],
   readWrite: [...config.readWrite, ...config.maxReadWrite, ...(cwd ? [cwd] : [])],
 });
@@ -403,8 +412,8 @@ export function ceilingViolations(grants: Grants, ceiling: Ceiling): string[] {
   const violations: string[] = [];
   for (const key of ['networkMode', 'maxNetworkMode'] as const) {
     const value = grants[key];
-    if (value && networkRank(value) > networkRank(ceiling.networkMode))
-      violations.push(`${key} ${value} exceeds the session ceiling ${ceiling.networkMode}`);
+    if (value && networkRank(value) > networkRank(ceiling.network.max))
+      violations.push(`${key} ${value} exceeds the session ceiling ${ceiling.network.max}`);
   }
   for (const name of ['readOnly', 'readWrite'] as const) {
     const roots = ceiling[name].map(canonicalPath);
@@ -469,7 +478,7 @@ export function mergeGrants(baseline: FileConfig, grants: Grants): Config {
 }
 // "Start with baseline" keeps every restriction the request asked for while dropping its additions.
 export function restrictGrants(baseline: FileConfig, grants: Grants): Config {
-  const ceiling = ceilingOf(baseline);
+  const ceiling = ceilingOf(baseline, undefined, configuredNetwork(baseline));
   const requested = grants.maxNetworkMode ?? grants.networkMode;
   const lowered = requested && networkRank(requested) < networkRank(baseline.maxNetworkMode) ? requested : baseline.maxNetworkMode;
   const replace = grants.replace && ceilingViolations({ replace: grants.replace }, ceiling).length === 0 ? grants.replace : undefined;

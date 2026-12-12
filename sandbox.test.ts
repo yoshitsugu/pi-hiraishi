@@ -1323,7 +1323,7 @@ integration('host and subagent children reach the same real home grant through t
     commands: () => [{ name: 'hc', path: process.execPath, starts: 'run', operations: [{ name: 'run', argv: ['{grants}'] }] }],
     baseline: () => f.session.config,
     scope: () => ({
-      ceiling: ceilingOf(f.session.config, f.session.cwd), sessionMode: f.session.mode,
+      ceiling: ceilingOf(f.session.config, f.session.cwd, f.session.network),
       protectedNames: f.session.config.protectedNames,
       writable: [f.session.cwd, ...f.session.config.readWrite], denyRead: f.session.config.denyRead,
       deniedHosts: f.session.deniedHosts(), inheritedHosts: f.session.config.deniedHosts ?? [], deniedSendHosts: f.session.deniedSendHosts(), refusedDefinitions: [],

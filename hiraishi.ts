@@ -5,7 +5,7 @@ import {
   createReadToolDefinition, createWriteToolDefinition, createEditToolDefinition, createBashToolDefinition, getAgentDir,
   type ExtensionAPI, type ExtensionContext, type ToolDefinition,
 } from '@earendil-works/pi-coding-agent';
-import { canonicalPath, ceilingOf, ceilingViolations, isNetworkMode, loadConfig, mergeGrants, NETWORK_DENIAL_GUIDANCE, networkRank, ObsoleteSettingError, parseGrants, restrictGrants, startedByCaller, within, type Config, type FileConfig, type NetworkMode } from './policy.ts';
+import { canonicalPath, ceilingOf, ceilingViolations, configuredNetwork, isNetworkMode, loadConfig, mergeGrants, NETWORK_DENIAL_GUIDANCE, networkRank, ObsoleteSettingError, parseGrants, restrictGrants, startedByCaller, within, type Config, type FileConfig, type NetworkMode } from './policy.ts';
 import { SandboxSession } from './session.ts';
 import { attachRefusalNotes, createOperations } from './tools.ts';
 import { installSubagent } from './subagent.ts';
@@ -132,7 +132,7 @@ export default function hiraishi(pi: ExtensionAPI) {
       refused = !ctx.hasUI;
       throw new Error(`Working directory changed since this child was launched: expected ${grants.expectedCwd}`);
     }
-    const violations = ceilingViolations(grants, ceilingOf(baseline));
+    const violations = ceilingViolations(grants, ceilingOf(baseline, undefined, configuredNetwork(baseline)));
     if (!violations.length) return mergeResolvedGrants(grants);
     // A caller that cannot ask the user must not get a session at all.
     refused = true;
@@ -201,7 +201,7 @@ export default function hiraishi(pi: ExtensionAPI) {
     const parent = current(ctx), epoch = parent.epoch;
     return () => parent === session && parent.status === 'ready' && parent.epoch === epoch;
   }, (ctx, permissions, signal, workspaceCwd) => children.open(current(ctx), ctx, permissions, signal, workspaceCwd),
-  ctx => { const parent = current(ctx); return { ...ceilingOf(parent.config, parent.cwd, parent.mode), maxNetworkMode: parent.ceilingMode }; }, records);
+  ctx => { const parent = current(ctx); return ceilingOf(parent.config, parent.cwd, parent.network); }, records);
   const bridge = installHostBridge(pi, {
     hiraishiPath: sourcePath,
     commands: () => hostCommands ?? [],
@@ -209,7 +209,7 @@ export default function hiraishi(pi: ExtensionAPI) {
     scope: ctx => {
       const parent = current(ctx);
       return {
-        ceiling: ceilingOf(parent.config, parent.cwd), sessionMode: parent.mode,
+        ceiling: ceilingOf(parent.config, parent.cwd, parent.network),
         protectedNames: parent.config.protectedNames,
         writable: [parent.cwd, ...parent.config.readWrite], denyRead: parent.config.denyRead,
         inheritedWriteRoots: parent.config.parentWriteRoots ?? [],
