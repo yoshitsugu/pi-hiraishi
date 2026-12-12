@@ -888,8 +888,8 @@ integration('an off issued while an earlier on is still switching keeps host ope
   const f = await extensionFixture({ networkMode: 'http-get' });
   try {
     await f.commands.get('hiraishi').handler('off', f.ctx);
-    // on rebuilds the runner for http-get; the off that arrives meanwhile fails at once because the sandbox is changing,
-    // so the on is the command that finishes last.
+    // on rebuilds the runner for http-get; the off that arrives meanwhile finds the mode still off and has nothing to
+    // switch, so the on is the command that finishes last.
     const order: string[] = [];
     const on = f.commands.get('hiraishi').handler('on', f.ctx).then(() => order.push('on'));
     const off = f.commands.get('hiraishi').handler('off', f.ctx).then(() => order.push('off'));
