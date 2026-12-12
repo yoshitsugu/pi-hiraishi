@@ -75,7 +75,8 @@ const fieldOf = (value: unknown, key: string): string => {
 const grantPaths = (grants: Grants | undefined): string[] => grants
   ? [...grants.readOnly ?? [], ...grants.readWrite ?? [], ...grants.replace?.readOnly ?? [], ...grants.replace?.readWrite ?? [], ...grants.denyRead ?? []]
   : [];
-const delegableCommands = (commands: HostCommand[]) => commands.filter(command => command.delegable === true && command.starts === undefined &&
+// A delegable command never has starts: the type and validateHostCommands both rule it out.
+const delegableCommands = (commands: HostCommand[]) => commands.filter(command => command.delegable === true &&
   command.operations.every(operation => operation.argv.every(arg => !arg.includes('{hiraishi}') && !arg.includes('{grants}')))).map(command => command.name);
 class Cancelled extends Error {}
 // A decision about permissions: those are refusals worth recording. A malformed request is not.
