@@ -89,7 +89,7 @@ export function parseDefinition(value: unknown): Definition | { error: string } 
     if (!VARIABLE.test(name) || FIXED_VARIABLES.has(name)) return { error: `argument ${JSON.stringify(name)} must be an upper-case variable name other than PATH, HOME and LANG` };
     if (gitConfigVariable(name)) return { error: `argument ${name} is set by Hiraishi on every run; choose another name` };
     if (shellVariable(name)) return { error: `argument ${name} is a variable that bash, the C library or the loader reads on its own; choose another name` };
-    if (loadingVariable(name)) return { error: `argument ${name} is a variable that programs read to find code, configuration, certificates, a proxy or an account, or to start a helper; choose another name` };
+    if (loadingVariable(name)) return { error: `argument ${name} is a variable that programs read to find code, configuration, certificates, a proxy or an account, to start a helper, or to log what they receive; choose another name` };
     if (!ARG_TYPES.includes(type as ArgType)) return { error: `argument ${name} must have the type ${ARG_TYPES.join(', ')}` };
   }
   if (!Array.isArray(env) || env.length > VARIABLE_LIMIT) return { error: `env must list at most ${VARIABLE_LIMIT} variable names` };
