@@ -882,6 +882,56 @@ integration('/hiraishi shows the session, off stops everything, and on restores 
   } finally { await f.cleanup(); }
 });
 
+// An on that is still switching when an off arrives must not lift that off when it finishes later. Only the stop of host
+// operations is checked here: the network mode itself still ends as the later-finishing on leaves it.
+integration('an off issued while an earlier on is still switching keeps host operations stopped', async () => {
+  const f = await extensionFixture({ networkMode: 'http-get' });
+  try {
+    await f.commands.get('hiraishi').handler('off', f.ctx);
+    // on rebuilds the runner for http-get; the off that arrives meanwhile finds the mode still off and has nothing to
+    // switch, so the on is the command that finishes last.
+    const order: string[] = [];
+    const on = f.commands.get('hiraishi').handler('on', f.ctx).then(() => order.push('on'));
+    const off = f.commands.get('hiraishi').handler('off', f.ctx).then(() => order.push('off'));
+    await Promise.all([on, off]);
+    assert.deepEqual(order, ['off', 'on'], 'the on must be the command that finishes last');
+    const run = await f.nested.execute('call-run-after-race', 'hiraishi_request', { effect: 'run say-hello', reason: 'r', args: {} });
+    assert.equal((run.result.details as any).reason, 'mode-off', JSON.stringify(run.result));
+    // The next on is the user's word again and lifts the stop.
+    await f.commands.get('hiraishi').handler('on', f.ctx);
+    const after = await f.nested.execute('call-run-after-on', 'hiraishi_request', { effect: 'run say-hello', reason: 'r', args: {} });
+    assert.notEqual((after.result.details as any).reason, 'mode-off', JSON.stringify(after.result));
+  } finally { await f.cleanup(); }
+});
+
+// An on issued after an off is the user's last word for host operations even when that off finishes after it. The network
+// mode still ends as the off leaves it.
+integration('an on issued while an earlier off is still switching lets host operations run', async () => {
+  const f = await extensionFixture({ networkMode: 'http-get' });
+  try {
+    const order: string[] = [];
+    // The off waits to stop the children and rebuild the runner; the on sees http-get, changes nothing and finishes first.
+    const off = f.commands.get('hiraishi').handler('off', f.ctx).then(() => order.push('off'));
+    const on = f.commands.get('hiraishi').handler('on', f.ctx).then(() => order.push('on'));
+    await Promise.all([off, on]);
+    assert.deepEqual(order, ['on', 'off'], 'the off must be the command that finishes last');
+    const run = await f.nested.execute('call-run-after-late-off', 'hiraishi_request', { effect: 'run say-hello', reason: 'r', args: {} });
+    assert.notEqual((run.result.details as any).reason, 'mode-off', JSON.stringify(run.result));
+  } finally { await f.cleanup(); }
+});
+
+// A second on that fails because the first is still switching is not an off: the first on still lifts the stop.
+integration('a command that fails while an earlier on is switching does not keep host operations stopped', async () => {
+  const f = await extensionFixture({ networkMode: 'http-get' });
+  try {
+    await f.commands.get('hiraishi').handler('off', f.ctx);
+    await Promise.all([f.commands.get('hiraishi').handler('on', f.ctx), f.commands.get('hiraishi').handler('on', f.ctx)]);
+    assert(f.notices.some(text => /changing/.test(text)), `the second on did not fail: ${f.notices.join('\n')}`);
+    const run = await f.nested.execute('call-run-after-two-ons', 'hiraishi_request', { effect: 'run say-hello', reason: 'r', args: {} });
+    assert.notEqual((run.result.details as any).reason, 'mode-off', JSON.stringify(run.result));
+  } finally { await f.cleanup(); }
+});
+
 integration('on says the session ceiling leaves nothing to restore, instead of a switch that would be refused', async () => {
   const f = await extensionFixture({ maxNetworkMode: 'off' });
   try {
@@ -1273,7 +1323,7 @@ integration('host and subagent children reach the same real home grant through t
     commands: () => [{ name: 'hc', path: process.execPath, starts: 'run', operations: [{ name: 'run', argv: ['{grants}'] }] }],
     baseline: () => f.session.config,
     scope: () => ({
-      ceiling: ceilingOf(f.session.config, f.session.cwd), sessionMode: f.session.mode,
+      ceiling: ceilingOf(f.session.config, f.session.cwd, f.session.network),
       protectedNames: f.session.config.protectedNames,
       writable: [f.session.cwd, ...f.session.config.readWrite], denyRead: f.session.config.denyRead,
       deniedHosts: f.session.deniedHosts(), inheritedHosts: f.session.config.deniedHosts ?? [], deniedSendHosts: f.session.deniedSendHosts(), refusedDefinitions: [],

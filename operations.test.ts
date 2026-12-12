@@ -141,11 +141,11 @@ test('a variable bash, the C library or the loader reads on its own is neither a
   assert(!('error' in parseDefinition({ ...valid, args: { BASHFUL: 'text' }, env: ['LDAP_HOST'] })));
 });
 
-test('an argument never names where a program finds its code, configuration, certificates or a proxy, but the host may pass one', () => {
-  for (const name of ['XDG_CONFIG_HOME', 'OPENSSL_CONF', 'SSL_CERT_FILE', 'LOCPATH', 'TMPDIR', 'HTTPS_PROXY', 'NODE_OPTIONS', 'GIT_SSH_COMMAND', 'GIT_DIR', 'KUBECONFIG', 'NPM_CONFIG_USERCONFIG', 'LC_ALL', 'LANGUAGE'])
-    assert.match((parseDefinition({ ...valid, args: { [name]: 'text' } }) as { error: string }).error, /programs read to find code, configuration, certificates or a proxy/, name);
+test('an argument never names where a program finds its code, configuration, certificates, a proxy or an account, or what it logs, but the host may pass one', () => {
+  for (const name of ['XDG_CONFIG_HOME', 'OPENSSL_CONF', 'SSL_CERT_FILE', 'LOCPATH', 'TMPDIR', 'HTTPS_PROXY', 'NODE_OPTIONS', 'GIT_SSH_COMMAND', 'GIT_DIR', 'GH_REPO', 'GH_HOST', 'GITHUB_TOKEN', 'GITHUB_ENTERPRISE_TOKEN', 'DEBUG', 'KUBECONFIG', 'NPM_CONFIG_USERCONFIG', 'LC_ALL', 'LANGUAGE'])
+    assert.match((parseDefinition({ ...valid, args: { [name]: 'text' } }) as { error: string }).error, /programs read to find code, configuration, certificates, a proxy or an account, to start a helper, or to log/, name);
   // The user's own value of such a variable is the host's, not the agent's.
-  assert(!('error' in parseDefinition({ ...valid, env: ['XDG_CONFIG_HOME', 'SSL_CERT_FILE', 'GIT_SSH_COMMAND'] })));
+  assert(!('error' in parseDefinition({ ...valid, env: ['XDG_CONFIG_HOME', 'SSL_CERT_FILE', 'GIT_SSH_COMMAND', 'GH_TOKEN'] })));
   // What Hiraishi sets for git on every run is neither.
   for (const name of ['GIT_CONFIG_COUNT', 'GIT_CONFIG_KEY_0', 'GIT_CONFIG_VALUE_3', 'GIT_CONFIG_PARAMETERS']) {
     assert.match((parseDefinition({ ...valid, args: { [name]: 'text' } }) as { error: string }).error, /set by Hiraishi on every run/, name);

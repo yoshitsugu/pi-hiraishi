@@ -60,7 +60,8 @@ function harness(configured: HostCommand[], roots: string[], options: { baseline
     hiraishiPath: '/opt/hiraishi/hiraishi.ts',
     commands: () => configured,
     baseline: () => baseline,
-    scope: () => ({ ceiling, sessionMode, protectedNames: options.protectedNames ?? ['.git', '.pi'], writable: roots, denyRead: options.denyRead ?? [], deniedHosts, inheritedHosts, deniedSendHosts, refusedDefinitions: options.refusedDefinitions ?? [], instructions: options.instructions ?? { items: [], omitted: 0 } }),
+    // The harness keeps the mode apart from the configured ceiling so a test can move it; the scope joins them.
+    scope: () => ({ ceiling: { network: { mode: sessionMode, max: ceiling.networkMode }, readOnly: ceiling.readOnly, readWrite: ceiling.readWrite }, protectedNames: options.protectedNames ?? ['.git', '.pi'], writable: roots, denyRead: options.denyRead ?? [], deniedHosts, inheritedHosts, deniedSendHosts, refusedDefinitions: options.refusedDefinitions ?? [], instructions: options.instructions ?? { items: [], omitted: 0 } }),
     ...(options.records ? { records: options.records } : {}),
     ...(options.real ? {} : { exec }),
   });
@@ -464,15 +465,15 @@ test('a refused or unavailable outside workspace blocks, and a dismissed dialog 
 const approvalInput = (overrides: Partial<ApprovalInput> = {}): ApprovalInput => ({
   command: 'hc', operation: 'run', cwd: '/work/outside', timeout: 120,
   scope: {
-    ceiling: { networkMode: 'http-get', readOnly: ['/work/docs'], readWrite: ['/work/cache'] },
-    sessionMode: 'http-get', protectedNames: ['.git', '.pi'], writable: ['/work/ws', '/work/cache'], denyRead: ['/work/.env'], deniedHosts: [], inheritedHosts: [], deniedSendHosts: [], refusedDefinitions: [], instructions: { items: [], omitted: 0 },
+    ceiling: { network: { mode: 'http-get', max: 'http-get' }, readOnly: ['/work/docs'], readWrite: ['/work/cache'] },
+    protectedNames: ['.git', '.pi'], writable: ['/work/ws', '/work/cache'], denyRead: ['/work/.env'], deniedHosts: [], inheritedHosts: [], deniedSendHosts: [], refusedDefinitions: [], instructions: { items: [], omitted: 0 },
   },
   home: '/home/u', sessionCommands: ['hc'],
   ...overrides,
 });
 const quietScope: ApprovalInput['scope'] = {
-  ceiling: { networkMode: 'off', readOnly: ['/work/docs'], readWrite: ['/work/cache'] },
-  sessionMode: 'off', protectedNames: ['.git', '.pi'], writable: ['/work/ws', '/work/cache'], denyRead: ['/work/.env'], deniedHosts: [], inheritedHosts: [], deniedSendHosts: [], refusedDefinitions: [], instructions: { items: [], omitted: 0 },
+  ceiling: { network: { mode: 'off', max: 'off' }, readOnly: ['/work/docs'], readWrite: ['/work/cache'] },
+  protectedNames: ['.git', '.pi'], writable: ['/work/ws', '/work/cache'], denyRead: ['/work/.env'], deniedHosts: [], inheritedHosts: [], deniedSendHosts: [], refusedDefinitions: [], instructions: { items: [], omitted: 0 },
 };
 const dangerLine = (lines: string[]) => lines.find(line => line.startsWith('! 危険度: '))!;
 const noGrantsCommand: HostCommand[] = [{ name: 'nc', path: '/usr/bin/nc', operations: [{ name: 'run', argv: ['run', '{cwd}', '{task}'] }] }];

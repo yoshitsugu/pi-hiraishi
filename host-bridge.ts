@@ -12,9 +12,8 @@ const GRANTS_ARGUMENT_BYTES = 120 * 1024;
 export const HOST_TOOL = 'hiraishi_host';
 
 export interface HostScope {
+  /** ceiling.network.mode is what a child may start with unasked; ceiling.network.max is what no dialog goes past. */
   ceiling: Ceiling;
-  /** The mode this session runs with now: a child may not start above it unasked. */
-  sessionMode: NetworkMode;
   /** The names this session protects; a child keeps them whatever configuration it reads. */
   protectedNames: string[];
   writable: string[];
@@ -76,7 +75,8 @@ const fieldOf = (value: unknown, key: string): string => {
 const grantPaths = (grants: Grants | undefined): string[] => grants
   ? [...grants.readOnly ?? [], ...grants.readWrite ?? [], ...grants.replace?.readOnly ?? [], ...grants.replace?.readWrite ?? [], ...grants.denyRead ?? []]
   : [];
-const delegableCommands = (commands: HostCommand[]) => commands.filter(command => command.delegable === true && command.starts === undefined &&
+// A delegable command never has starts: the type and validateHostCommands both rule it out.
+const delegableCommands = (commands: HostCommand[]) => commands.filter(command => command.delegable === true &&
   command.operations.every(operation => operation.argv.every(arg => !arg.includes('{hiraishi}') && !arg.includes('{grants}')))).map(command => command.name);
 class Cancelled extends Error {}
 // A decision about permissions: those are refusals worth recording. A malformed request is not.
@@ -177,7 +177,7 @@ function approvalDiff(input: ApprovalInput): ApprovalDiff {
   const asked = [granted?.networkMode ?? 'off', granted?.maxNetworkMode ?? 'off']
     .reduce((highest, mode) => networkRank(mode) > networkRank(highest) ? mode : highest, 'off' as NetworkMode);
   const networkMode = asked;
-  const sessionNetwork = input.scope.sessionMode;
+  const sessionNetwork = input.scope.ceiling.network.mode;
   const network = networkRank(networkMode) > networkRank(sessionNetwork) ? 'increase'
     : networkRank(networkMode) < networkRank(sessionNetwork) ? 'replace' : 'same';
   const delegated = granted?.hostCommands ?? [];
@@ -413,7 +413,7 @@ export function installHostBridge(pi: ExtensionAPI, options: HostOptions) {
     };
     // A child the caller says nothing about works as this session does now, so delegating a task does not take the
     // network away from it. Raising only the ceiling leaves the child at that mode until it is raised there.
-    const networkMode = narrowerMode(requested?.networkMode ?? scope.sessionMode, networkCeiling);
+    const networkMode = narrowerMode(requested?.networkMode ?? scope.ceiling.network.mode, networkCeiling);
     const grants = {
       networkMode,
       maxNetworkMode: networkCeiling,
@@ -469,8 +469,8 @@ export function installHostBridge(pi: ExtensionAPI, options: HostOptions) {
       }
       wantedNetwork = requested?.maxNetworkMode ?? requested?.networkMode;
     }
-    const networkBeyond = exceedsNetworkCeiling(wantedNetwork, scope.sessionMode);
-    const childCeiling = networkRank(wantedNetwork ?? scope.sessionMode) <= networkRank(scope.ceiling.networkMode) ? wantedNetwork ?? scope.sessionMode : scope.ceiling.networkMode;
+    const networkBeyond = exceedsNetworkCeiling(wantedNetwork, scope.ceiling.network.mode);
+    const childCeiling = narrowerMode(wantedNetwork ?? scope.ceiling.network.mode, scope.ceiling.network.max);
     check();
     let cwd: string | undefined;
     if (used.has('{cwd}')) {
@@ -499,7 +499,7 @@ export function installHostBridge(pi: ExtensionAPI, options: HostOptions) {
     if (networkBeyond || cwdOutside) {
       if (!ctx.hasUI) {
         if (networkBeyond && cwdOutside) throw new Refused(`The child would run with network mode ${wantedNetwork} and in ${cwd}, both outside this session. Ask the user to raise the mode with /hiraishi-network and to add the directory to maxReadWrite in the Hiraishi configuration.`);
-        if (networkBeyond) throw new Refused(`The child would run with network mode ${wantedNetwork}, above this session's current mode ${scope.sessionMode}, and no interactive UI is available to approve it. Ask the user to raise the mode with /hiraishi-network, or request ${scope.sessionMode} or less.`);
+        if (networkBeyond) throw new Refused(`The child would run with network mode ${wantedNetwork}, above this session's current mode ${scope.ceiling.network.mode}, and no interactive UI is available to approve it. Ask the user to raise the mode with /hiraishi-network, or request ${scope.ceiling.network.mode} or less.`);
         throw new Refused(`cwd ${cwd} is outside this session's writable workspace and write ceiling. A child workspace is writable, so it cannot be a read-only grant. Ask the user to add it to maxReadWrite in the Hiraishi configuration.`);
       }
       const asked = Date.now();
@@ -526,8 +526,8 @@ export function installHostBridge(pi: ExtensionAPI, options: HostOptions) {
       // The answer was given for the session as it was shown. A mode change while the dialog was open means the request
       // now asks for something other than what the user saw, so it goes back to them instead of starting the child.
       const now = options.scope(ctx);
-      if (now.sessionMode !== scope.sessionMode)
-        throw new Refused(`The session network mode changed from ${scope.sessionMode} to ${now.sessionMode} while the request was waiting; ask again with the current session.`);
+      if (now.ceiling.network.mode !== scope.ceiling.network.mode)
+        throw new Refused(`The session network mode changed from ${scope.ceiling.network.mode} to ${now.ceiling.network.mode} while the request was waiting; ask again with the current session.`);
       scope = now;
     }
     for (const path of checkedPaths) {

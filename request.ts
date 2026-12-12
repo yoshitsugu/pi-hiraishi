@@ -187,7 +187,6 @@ type ModelContext = Parameters<ExtensionToolContext['modelRegistry']['streamSimp
 type AuditorDecision = 'allow' | 'deny' | 'escalate';
 type Judgment = { decision: AuditorDecision; findings: string[]; instruction?: string };
 type Answer = Judgment | { failure: AuditorFailure; attempts: number } | { cancelled: true };
-type Marker = 'extend' | 'quota';
 /** What a failed auditor call leaves behind: a refusal, a request that was not decided, or the caller's abort. */
 type FailureOutcome = { denied: string } | { unavailable: string } | { cancelled: true };
 /** What this session used a destination for. No command text: the auditor sees whether it was used and when. Each runner
@@ -347,7 +346,7 @@ const listingOf = (dictionary: Map<string, Operation>) => {
   const lines = dictionaryLines(dictionary);
   return lines.length ? `\n\nThe dictionary of host operations now:\n${lines.join('\n')}` : '\n\nThe dictionary of host operations is empty.';
 };
-const markerText = (marker: Marker) => marker === 'extend' ? 'The extend marker was not used.' : 'The quota marker was not used.';
+const markerText = (marker: NetworkMarker['kind']) => marker === 'extend' ? 'The extend marker was not used.' : 'The quota marker was not used.';
 
 /** `get <host>` or `send <host>`, and nothing else in this release. The destination is normalized; the text is never recorded. */
 export function parseEffect(value: unknown): Effect | undefined {
@@ -356,6 +355,61 @@ export function parseEffect(value: unknown): Effect | undefined {
   if (tokens.length !== 2 || (tokens[0] !== 'get' && tokens[0] !== 'send')) return undefined;
   const host = normalizeHost(tokens[1]);
   return host ? { effect: tokens[0], host } : undefined;
+}
+
+/** A marker a get may carry: extend a grant the auditor made, or raise the destinations it may admit. */
+type NetworkMarker = { kind: 'extend'; minutes: number } | { kind: 'quota'; hosts: number };
+/**
+ * What a request asks for, read from the tool's input before anything is judged. A marker on a send, or two markers,
+ * is kept as 'invalid': it is refused as a judgment of that destination, not as input that could not be read. A marker
+ * or a definition on a run or a definition travels as a flag for the same reason: it is refused and recorded as that
+ * run or definition, after its name is checked.
+ */
+type RequestCommand =
+  | { kind: 'network'; effect: Effect['effect']; host: string; minutes?: number; marker?: NetworkMarker | 'invalid' }
+  | { kind: 'define'; name: string; definition: unknown; marked: boolean }
+  | { kind: 'run'; name: string; args: unknown; marked: boolean; withDefinition: boolean }
+  | { kind: 'invalid'; reason: 'invalid-effect' | 'invalid-args' | 'invalid-definition'; text: string };
+
+/**
+ * Reads the tool's input. A value that cannot be applied (minutes, extendMinutes, addHosts out of range) throws, as a
+ * bad argument does, before the effect is read; an effect that cannot be read, or a field that belongs to another
+ * effect, is an 'invalid' command.
+ */
+export function parseRequest(input: unknown, now: number): { command: RequestCommand; reason: string } {
+  const fields = (input ?? {}) as { effect?: unknown; reason?: unknown; minutes?: unknown; extendMinutes?: unknown; addHosts?: unknown; definition?: unknown; args?: unknown };
+  const { minutes, extendMinutes, addHosts } = fields;
+  if (minutes !== undefined && (typeof minutes !== 'number' || !Number.isFinite(minutes) || minutes < MIN_MINUTES || minutes > MAX_MINUTES))
+    throw new Error(`Invalid minutes: use a number from ${MIN_MINUTES} (one second) to ${MAX_MINUTES}`);
+  // A marker value that cannot be applied is a bad value, not a judgment: it fails like an out-of-range `minutes`,
+  // and nothing is recorded, because no request was judged.
+  if (extendMinutes !== undefined && (typeof extendMinutes !== 'number' || !Number.isFinite(extendMinutes) || extendMinutes < MIN_MINUTES || now + extendMinutes * 60_000 > MAX_TIME))
+    throw new Error(`Invalid extendMinutes: use a number from ${MIN_MINUTES} (one second) to what stays a valid time`);
+  if (addHosts !== undefined && (typeof addHosts !== 'number' || !Number.isInteger(addHosts) || addHosts < 1 || addHosts > QUOTA_STEP_LIMIT))
+    throw new Error(`Invalid addHosts: use a whole number from 1 to ${QUOTA_STEP_LIMIT}`);
+  const reason = typeof fields.reason === 'string' ? fields.reason : '';
+  const command = (): RequestCommand => {
+    const marked = minutes !== undefined || extendMinutes !== undefined || addHosts !== undefined;
+    const effect = typeof fields.effect === 'string' ? fields.effect.trim() : undefined;
+    const running = effect === undefined ? null : /^run(?:\s+(\S+))?$/.exec(effect);
+    if (effect !== undefined && /^run\b/.test(effect) && !running?.[1])
+      return { kind: 'invalid', reason: 'invalid-effect', text: 'A run names one operation and nothing after it: "run <name>". Nothing ran.' };
+    if (running) return { kind: 'run', name: running[1]!, args: fields.args, marked, withDefinition: fields.definition !== undefined };
+    if (fields.args !== undefined) return { kind: 'invalid', reason: 'invalid-args', text: 'args belong to the effect "run <name>" alone. Nothing was asked.' };
+    const named = effect === undefined ? null : /^define\s+(\S+)$/.exec(effect);
+    if (named) return { kind: 'define', name: named[1]!, definition: fields.definition, marked };
+    if (fields.definition !== undefined) return { kind: 'invalid', reason: 'invalid-definition', text: 'A definition belongs to the effect "define <name>" alone. Nothing was asked.' };
+    const parsed = parseEffect(fields.effect);
+    if (!parsed) return { kind: 'invalid', reason: 'invalid-effect', text: 'The effect could not be read. This release admits "get <host>", "send <host>", "define <name>" with a definition and "run <name>" with args, each with one name and nothing after it. Nothing was asked.' };
+    // A marker belongs to a get, one at a time. A send is never extended and has no quota: it is the user's decision.
+    const marker: NetworkMarker | 'invalid' | undefined =
+      (extendMinutes !== undefined && addHosts !== undefined) || (parsed.effect === 'send' && (extendMinutes !== undefined || addHosts !== undefined)) ? 'invalid'
+        : extendMinutes !== undefined ? { kind: 'extend', minutes: extendMinutes }
+        : addHosts !== undefined ? { kind: 'quota', hosts: addHosts }
+        : undefined;
+    return { kind: 'network', ...parsed, ...(minutes !== undefined ? { minutes } : {}), ...(marker !== undefined ? { marker } : {}) };
+  };
+  return { command: command(), reason };
 }
 
 /** The fixed output shape, and only that: a bare JSON object, optionally in one surrounding code fence. */
@@ -562,19 +616,7 @@ export function installRequest(pi: ExtensionAPI, options: {
         const deadlineMs = options.deadlineMs ?? REQUEST_DEADLINE_MS;
         const deadline = Date.now() + deadlineMs;
         const now = Date.now();
-        const fields = (input ?? {}) as { effect?: unknown; reason?: unknown; minutes?: unknown; extendMinutes?: unknown; addHosts?: unknown; definition?: unknown; args?: unknown };
-        const minutes = fields.minutes;
-        if (minutes !== undefined && (typeof minutes !== 'number' || !Number.isFinite(minutes) || minutes < MIN_MINUTES || minutes > MAX_MINUTES))
-          throw new Error(`Invalid minutes: use a number from ${MIN_MINUTES} (one second) to ${MAX_MINUTES}`);
-        const extendMinutes = fields.extendMinutes;
-        const addHosts = fields.addHosts;
-        // A marker value that cannot be applied is a bad value, not a judgment: it fails like an out-of-range `minutes`,
-        // and nothing is recorded, because no request was judged.
-        if (extendMinutes !== undefined && (typeof extendMinutes !== 'number' || !Number.isFinite(extendMinutes) || extendMinutes < MIN_MINUTES || now + extendMinutes * 60_000 > MAX_TIME))
-          throw new Error(`Invalid extendMinutes: use a number from ${MIN_MINUTES} (one second) to what stays a valid time`);
-        if (addHosts !== undefined && (typeof addHosts !== 'number' || !Number.isInteger(addHosts) || addHosts < 1 || addHosts > QUOTA_STEP_LIMIT))
-          throw new Error(`Invalid addHosts: use a whole number from 1 to ${QUOTA_STEP_LIMIT}`);
-        const reason = typeof fields.reason === 'string' ? fields.reason : '';
+        const { command, reason } = parseRequest(input, now);
         // The auditor for one session: its model, its thinking level, and the failure that is not a decision.
         const askSessionAuditor = async (instructions: string, payload: Record<string, unknown>): Promise<Answer> => {
           const auditorConfig = judge.config.auditor || undefined;
@@ -754,7 +796,7 @@ export function installRequest(pi: ExtensionAPI, options: {
         };
         // A run of a host operation from the dictionary. The auditor judges it against the user's instructions alone: the
         // reason and the conversation never reach it, and the values the agent chose are data it checks.
-        const runOperation = async (name: string, raw: unknown, marked: boolean): Promise<Result> => {
+        const runOperation = async (name: string, raw: unknown, marked: boolean, withDefinition: boolean): Promise<Result> => {
           const store = options.operations;
           let operation: Operation | undefined;
           type Ending = { outcome?: RunOutcome; exitCode?: number | null; signal?: string; instruction?: string };
@@ -765,7 +807,7 @@ export function installRequest(pi: ExtensionAPI, options: {
           };
           if (!validName(name)) throw new Error('Invalid run: the name is lower-case letters, digits and hyphens, starting with a letter, at most 40');
           if (marked) return done('denied', 'minutes, extendMinutes and addHosts belong to a get or a send, not to a run. Nothing ran.', 'invalid-marker', 'rules', 'rules');
-          if (fields.definition !== undefined) return done('denied', 'A definition belongs to "define <name>", not to a run. Nothing ran.', 'invalid-definition', 'rules', 'rules');
+          if (withDefinition) return done('denied', 'A definition belongs to "define <name>", not to a run. Nothing ran.', 'invalid-definition', 'rules', 'rules');
           if (!store || !options.run) return done('unavailable', 'This session cannot run host operations. Nothing ran.', 'no-dictionary', 'rules', 'rules');
           // /hiraishi off is the user's stop for everything that leaves the sandbox, so it covers runs too.
           const modeOff = () => done('denied', 'The user stopped everything with /hiraishi off, and that stops host operations too. Nothing ran. Do not ask for it again unless the user turns it back on with /hiraishi on.', 'mode-off', 'rules', 'rules');
@@ -918,30 +960,13 @@ export function installRequest(pi: ExtensionAPI, options: {
           const doubts = answer.decision === 'allow' ? ['監査役が許可したが、根拠の指示を記録の中から引けなかった', ...findings] : findings;
           return canAsk ? byUser('auditor', doubts, instruction) : unsure('auditor', 'The auditor was unsure about this run.');
         };
-        const running = typeof fields.effect === 'string' ? /^run(?:\s+(\S+))?$/.exec(fields.effect.trim()) : null;
-        if (typeof fields.effect === 'string' && /^run\b/.test(fields.effect.trim()) && !running?.[1]) {
-          records?.request('invalid', INVALID_EFFECT_TARGET, { stage: 'rules', decider: 'rules', result: 'deny', reason: 'invalid-effect' });
-          return result('denied', 'A run names one operation and nothing after it: "run <name>". Nothing ran.', { reason: 'invalid-effect' });
+        if (command.kind === 'invalid') {
+          records?.request('invalid', INVALID_EFFECT_TARGET, { stage: 'rules', decider: 'rules', result: 'deny', reason: command.reason });
+          return result('denied', command.text, { reason: command.reason });
         }
-        if (running) return await runOperation(running[1]!, fields.args, fields.minutes !== undefined || extendMinutes !== undefined || addHosts !== undefined);
-        if (fields.args !== undefined) {
-          records?.request('invalid', INVALID_EFFECT_TARGET, { stage: 'rules', decider: 'rules', result: 'deny', reason: 'invalid-args' });
-          return result('denied', 'args belong to the effect "run <name>" alone. Nothing was asked.', { reason: 'invalid-args' });
-        }
-        const named = typeof fields.effect === 'string' ? /^define\s+(\S+)$/.exec(fields.effect.trim()) : null;
-        if (named) return await defineOperation(named[1]!, fields.definition, fields.minutes !== undefined || extendMinutes !== undefined || addHosts !== undefined);
-        if (fields.definition !== undefined) {
-          records?.request('invalid', INVALID_EFFECT_TARGET, { stage: 'rules', decider: 'rules', result: 'deny', reason: 'invalid-definition' });
-          return result('denied', 'A definition belongs to the effect "define <name>" alone. Nothing was asked.', { reason: 'invalid-definition' });
-        }
-        const parsed = parseEffect(fields.effect);
-        if (!parsed) {
-          records?.request('invalid', INVALID_EFFECT_TARGET, { stage: 'rules', decider: 'rules', result: 'deny', reason: 'invalid-effect' });
-          return result('denied', 'The effect could not be read. This release admits "get <host>", "send <host>", "define <name>" with a definition and "run <name>" with args, each with one name and nothing after it. Nothing was asked.', { reason: 'invalid-effect' });
-        }
-        const { effect, host } = parsed;
-        const both = extendMinutes !== undefined && addHosts !== undefined;
-        const marker: Marker | undefined = extendMinutes !== undefined && addHosts === undefined ? 'extend' : addHosts !== undefined && extendMinutes === undefined ? 'quota' : undefined;
+        if (command.kind === 'run') return await runOperation(command.name, command.args, command.marked, command.withDefinition);
+        if (command.kind === 'define') return await defineOperation(command.name, command.definition, command.marked);
+        const { effect, host, minutes, marker } = command;
 
         const denied = (text: string, details: { reason: DenialReason; stage: Stage; decider: Decider }) => result('denied', text, { effect, host, ...details });
         const withNote = (outcome: Result, note: string) => ({ ...outcome, content: [{ type: 'text' as const, text: `${outcome.content[0]!.text} ${note}` }] });
@@ -961,11 +986,10 @@ export function installRequest(pi: ExtensionAPI, options: {
           return result('granted', grantedText(effect, host, expiresAt), { effect, host, expiresAt, stage, decider });
         };
 
-        // A marker belongs to a get, one at a time. A send is never extended and has no quota: it is the user's decision.
-        if (both || (effect === 'send' && (extendMinutes !== undefined || addHosts !== undefined)))
+        if (marker === 'invalid')
           return deny('The extend and quota markers belong to a get request, and one request carries at most one of them. Nothing was asked.', 'invalid-marker', 'rules', 'rules');
         if (caller && marker)
-          return deny(`A subagent cannot ${marker === 'extend' ? 'extend a grant' : 'add destinations'}: that changes what its caller holds. Return the request to the caller. Nothing was asked.`, 'caller-only', 'rules', 'rules');
+          return deny(`A subagent cannot ${marker.kind === 'extend' ? 'extend a grant' : 'add destinations'}: that changes what its caller holds. Return the request to the caller. Nothing was asked.`, 'caller-only', 'rules', 'rules');
 
         const inherited = session.config.deniedHosts;
         const verdict = networkVerdict({
@@ -1032,7 +1056,7 @@ export function installRequest(pi: ExtensionAPI, options: {
 
         // A destination this session's user refused is refused again without the auditor and without a dialog.
         if (!verdict.allow && verdict.code === 'user-denied')
-          return deny(`The user already refused GET https://${host}/ in this session. It is refused without asking again.${marker ? ` ${markerText(marker)}` : ''}`, 'user-denied', 'user', 'user');
+          return deny(`The user already refused GET https://${host}/ in this session. It is refused without asking again.${marker ? ` ${markerText(marker.kind)}` : ''}`, 'user-denied', 'user', 'user');
 
         // A destination the parent's user refused: the first request is bounced, a reasoned one this session's user
         // decides. The auditor is never asked for it, and a grant made here opens it from then on.
@@ -1040,10 +1064,10 @@ export function installRequest(pi: ExtensionAPI, options: {
           if (caller) return deny(`GET https://${host}/ was refused by the caller's user; only that user can reopen it.${toCaller} Nothing was sent.`, 'user-required', 'user', 'rules');
           if (!state.bounced.has(host)) {
             state.bounced.add(host);
-            return deny(`GET https://${host}/ was refused by the user in the session that started this one. If it is still needed, ask again with a reason: this session's user decides that request.${marker ? ` ${markerText(marker)}` : ''}`, 'inherited', 'user', 'rules');
+            return deny(`GET https://${host}/ was refused by the user in the session that started this one. If it is still needed, ask again with a reason: this session's user decides that request.${marker ? ` ${markerText(marker.kind)}` : ''}`, 'inherited', 'user', 'rules');
           }
           if (!reason.trim())
-            return deny(`GET https://${host}/ was refused by the parent's user. Ask again with a reason if it is still needed.${marker ? ` ${markerText(marker)}` : ''}`, 'inherited', 'user', 'rules');
+            return deny(`GET https://${host}/ was refused by the parent's user. Ask again with a reason if it is still needed.${marker ? ` ${markerText(marker.kind)}` : ''}`, 'inherited', 'user', 'rules');
           if (!hasUser)
             return deny(`GET https://${host}/ needs the user's decision, and this session cannot ask for one.${toCaller} Nothing was sent.`, 'user-required', 'user', 'rules');
           return userDecides('user');
@@ -1054,7 +1078,7 @@ export function installRequest(pi: ExtensionAPI, options: {
         // upgrade, a port no list or grant covers, a method no get may use. Only a destination the rules would decide,
         // and a grant of the auditor's, reach the markers below.
         if (!verdict.allow && verdict.code !== 'not-listed')
-          return deny(`${verdict.reason}${marker ? ` ${markerText(marker)}` : ''}`, verdict.code, 'rules', 'rules');
+          return deny(`${verdict.reason}${marker ? ` ${markerText(marker.kind)}` : ''}`, verdict.code, 'rules', 'rules');
 
         const decideGet = async (note = ''): Promise<Result> => {
           let outcome: Result;
@@ -1088,12 +1112,13 @@ export function installRequest(pi: ExtensionAPI, options: {
         // A marker that extends a grant the auditor made, in force or expired. The extension is applied from the later of
         // now and the grant's own expiry, so a short extension never shortens a grant, and it cannot outlive the session:
         // the row lives in this session's memory only.
-        if (marker === 'extend') {
+        if (marker?.kind === 'extend') {
+          const extendMinutes = marker.minutes;
           if (verdict.allow && verdict.by === 'mode') return admitted(verdict, ` ${markerText('extend')}`);
           const row = session.grantFor(host, 'get');
           const current = row?.expiresAt ?? now;
           const refuse = (text: string, reasonText: DenialReason, stage: Stage, decider: Decider) => {
-            records?.extend(host, { stage, decider, result: 'deny', reason: reasonText, minutes: extendMinutes!, expiresAt: current, extensions: state.extensions.get(host) ?? 0 });
+            records?.extend(host, { stage, decider, result: 'deny', reason: reasonText, minutes: extendMinutes, expiresAt: current, extensions: state.extensions.get(host) ?? 0 });
             return denied(text, { reason: reasonText, stage, decider });
           };
           // Only a row the auditor made can be extended. A row the user decided, including one that replaced the auditor's
@@ -1101,7 +1126,7 @@ export function installRequest(pi: ExtensionAPI, options: {
           // those refusals came back above, before this point.
           if (!row || row.by !== 'auditor')
             return refuse(`GET https://${host}/ was not admitted by the auditor in this session, so there is nothing to extend. Ask for the get itself where that tool is available; a grant the user decided is asked for again after it expires.`, 'extend-no-grant', 'rules', 'rules');
-          if (Math.max(now, current) + extendMinutes! * 60_000 > MAX_TIME)
+          if (Math.max(now, current) + extendMinutes * 60_000 > MAX_TIME)
             return refuse(`Extending GET https://${host}/ by ${extendMinutes} minutes would reach further than a valid time allows. The grant keeps its expiry.`, 'extend-too-long', 'rules', 'rules');
           const claim = recordText(reason, CLAIM_LIMIT);
           if (!claim)
@@ -1109,14 +1134,14 @@ export function installRequest(pi: ExtensionAPI, options: {
           const apply = (stage: Stage, decider: Admitter) => {
             // The deadline may have taken a while, so the expiry is counted from the moment the grant is made: from the
             // row's own expiry while it is in force, from now when it has run out.
-            const extended = Math.min(MAX_TIME, Math.max(Date.now(), current) + extendMinutes! * 60_000);
+            const extended = Math.min(MAX_TIME, Math.max(Date.now(), current) + extendMinutes * 60_000);
             // The row keeps the origin of the admission it extends: the user who allowed more time did not decide the
             // destination, so the row stays one the auditor made and can be extended again.
             session.grantNetwork(host, extended, 'get', 'auditor');
             const extensions = (state.extensions.get(host) ?? 0) + 1;
             state.extensions.set(host, extensions);
-            records?.extend(host, { stage, decider, result: 'allow', reason: decider, minutes: extendMinutes!, expiresAt: extended, extensions });
-            return result('granted', extendedText(host, extendMinutes!, extended), { effect, host, expiresAt: extended, stage, decider, extensions });
+            records?.extend(host, { stage, decider, result: 'allow', reason: decider, minutes: extendMinutes, expiresAt: extended, extensions });
+            return result('granted', extendedText(host, extendMinutes, extended), { effect, host, expiresAt: extended, stage, decider, extensions });
           };
           const title = `通信: GET https://${host}/ の延長（+${extendMinutes}分、今の期限 ${row ? new Date(row.expiresAt).toISOString() : 'なし'}）\n場所: ${session.cwd}\n理由: ${recordText(reason, 300)}`;
           const byUser = async (stage: Stage) => {
@@ -1139,7 +1164,7 @@ export function installRequest(pi: ExtensionAPI, options: {
             const failed = await auditorFailed(answer.failure, answer.attempts, host, `extending GET https://${host}/`);
             if ('cancelled' in failed) throw new Error('Hiraishi request cancelled');
             if ('denied' in failed) return refuse(failed.denied, 'auditor-failure', 'auditor', 'rules');
-            records?.extend(host, { stage: 'auditor', decider: 'auditor', result: 'unavailable', reason: 'auditor-failure', minutes: extendMinutes!, expiresAt: current, extensions: state.extensions.get(host) ?? 0 });
+            records?.extend(host, { stage: 'auditor', decider: 'auditor', result: 'unavailable', reason: 'auditor-failure', minutes: extendMinutes, expiresAt: current, extensions: state.extensions.get(host) ?? 0 });
             return result('unavailable', failed.unavailable, { effect, host, reason: 'auditor-failure', stage: 'auditor', decider: 'auditor' });
           }
           if (answer.decision === 'allow') return apply('auditor', 'auditor');
@@ -1150,11 +1175,12 @@ export function installRequest(pi: ExtensionAPI, options: {
 
         // A marker that raises the destinations the auditor may admit, after they are used up. The add answers this get:
         // once the quota holds one more, the get is judged as a request without a marker.
-        if (marker === 'quota') {
+        if (marker?.kind === 'quota') {
+          const addHosts = marker.hosts;
           if (verdict.allow) return admitted(verdict, ` ${markerText('quota')}`);
           const workspace = basename(session.cwd);
           const refuse = (text: string, reasonText: DenialReason, stage: Stage, decider: Decider) => {
-            records?.quota(workspace, { stage, decider, result: 'deny', reason: reasonText, requested: addHosts!, added: 0, limit: shared.quota.limit });
+            records?.quota(workspace, { stage, decider, result: 'deny', reason: reasonText, requested: addHosts, added: 0, limit: shared.quota.limit });
             return denied(text, { reason: reasonText, stage, decider });
           };
           if (verdict.code !== 'not-listed')
@@ -1168,8 +1194,8 @@ export function installRequest(pi: ExtensionAPI, options: {
           if (!claim)
             return refuse(`Asking for more destinations needs a reason: say what they are for, which hosts are needed and how many.`, 'quota-no-claim', 'rules', 'rules');
           const apply = (stage: Stage, decider: Admitter) => {
-            addQuota(shared.quota, addHosts!);
-            records?.quota(workspace, { stage, decider, result: 'allow', reason: decider, requested: addHosts!, added: addHosts!, limit: shared.quota.limit });
+            addQuota(shared.quota, addHosts);
+            records?.quota(workspace, { stage, decider, result: 'allow', reason: decider, requested: addHosts, added: addHosts, limit: shared.quota.limit });
             const note = `The auditor's quota now admits ${shared.quota.limit} destinations.`;
             // The user who has just allowed more destinations has answered this request too: asking again for the same
             // destination in a second dialog adds nothing but another wait.
@@ -1202,7 +1228,7 @@ export function installRequest(pi: ExtensionAPI, options: {
             const failed = await auditorFailed(answer.failure, answer.attempts, workspace, `adding ${addHosts} destinations`);
             if ('cancelled' in failed) throw new Error('Hiraishi request cancelled');
             if ('denied' in failed) return refuse(failed.denied, 'auditor-failure', 'auditor', 'rules');
-            records?.quota(workspace, { stage: 'auditor', decider: 'auditor', result: 'unavailable', reason: 'auditor-failure', requested: addHosts!, added: 0, limit: shared.quota.limit });
+            records?.quota(workspace, { stage: 'auditor', decider: 'auditor', result: 'unavailable', reason: 'auditor-failure', requested: addHosts, added: 0, limit: shared.quota.limit });
             return result('unavailable', failed.unavailable, { effect, host, reason: 'auditor-failure', stage: 'auditor', decider: 'auditor' });
           }
           if (answer.decision === 'allow') return apply('auditor', 'auditor');

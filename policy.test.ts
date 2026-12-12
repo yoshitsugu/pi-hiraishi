@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { chmodSync, existsSync, mkdtempSync, mkdirSync, readdirSync, readlinkSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
-import { runtimePolicy as buildRuntimePolicy, normalizeHost, networkVerdict, networkRefusalReport, networkDenialActions, NETWORK_DENIAL_GUIDANCE, SUBAGENT_NETWORK_DENIAL_GUIDANCE, INHERITED_LIST_LIMIT, validateConfig, parseJsonc, parseGrants, ceilingViolations, ceilingOf, exceedsNetworkCeiling, mergeGrants, networkRank, expand, restrictGrants, validateWorkspace, sandboxPaths, linkHomeGrants, startedByCaller, storeGrant, grantKey, SandboxPathError, ObsoleteSettingError } from './policy.ts';
+import { runtimePolicy as buildRuntimePolicy, normalizeHost, networkVerdict, networkRefusalReport, networkDenialActions, NETWORK_DENIAL_GUIDANCE, SUBAGENT_NETWORK_DENIAL_GUIDANCE, INHERITED_LIST_LIMIT, validateConfig, parseJsonc, parseGrants, ceilingViolations, ceilingOf, configuredNetwork, exceedsNetworkCeiling, mergeGrants, networkRank, expand, restrictGrants, validateWorkspace, sandboxPaths, linkHomeGrants, startedByCaller, storeGrant, grantKey, SandboxPathError, ObsoleteSettingError, type HostCommand } from './policy.ts';
 
 // The runner always hands runtimePolicy the sets the session built; a policy test builds them the same way, from the same
 // input, so what is asserted about the SRT policy is what a session would launch.
@@ -180,7 +180,7 @@ test('CLI grants add to the baseline, cap at maxNetworkMode, and never shrink de
   try {
     mkdirSync(`${root}/docs`); mkdirSync(`${root}/docs/sub`); mkdirSync(`${root}/cache`); mkdirSync(`${root}/project`);
     const baseline = validateConfig({ networkMode: 'off', maxNetworkMode: 'http-get', readOnly: [`${root}/docs`], readWrite: [`${root}/cache`], denyRead: [`${root}/project/.env`] });
-    const ceiling = ceilingOf(baseline);
+    const ceiling = ceilingOf(baseline, undefined, configuredNetwork(baseline));
     assert.throws(() => parseGrants('not json'), /not valid JSON/);
     assert.throws(() => parseGrants('[]'), /JSON object/);
     assert.throws(() => parseGrants('{"socatPath":"/usr/bin/socat"}'), /socatPath/);
@@ -218,7 +218,7 @@ test('CLI grants add to the baseline, cap at maxNetworkMode, and never shrink de
     assert.equal(ceilingViolations(crossed, ceiling).length, 1);
     const home = parseGrants(JSON.stringify({ readOnly: ['~/reference'] }));
     assert.deepEqual(home.readOnly, [expand('~/reference')]);
-    assert.equal(ceilingViolations(home, { networkMode: 'off', readOnly: [expand('~/reference')], readWrite: [] }).length, 0);
+    assert.equal(ceilingViolations(home, { network: { mode: 'off', max: 'off' }, readOnly: [expand('~/reference')], readWrite: [] }).length, 0);
     assert(networkRank('off') < networkRank('http-get'));
     assert(networkRank('http-get') < networkRank('http-all'));
   } finally { rmSync(root, { recursive: true, force: true }); }
@@ -237,7 +237,7 @@ test('an explicit grant mode caps the session ceiling unless the user approves i
   assert.equal(mergeGrants(baseline, parseGrants('{}')).maxNetworkMode, 'http-all');
   assert.equal(mergeGrants(baseline, parseGrants('{"networkMode":"off","maxNetworkMode":"http-get"}')).maxNetworkMode, 'http-get');
   const tight = validateConfig({ maxNetworkMode: 'http-get' });
-  assert.equal(ceilingViolations(parseGrants('{"networkMode":"http-all"}'), ceilingOf(tight)).length, 1);
+  assert.equal(ceilingViolations(parseGrants('{"networkMode":"http-all"}'), ceilingOf(tight, undefined, configuredNetwork(tight))).length, 1);
   assert.equal(mergeGrants(tight, parseGrants('{"networkMode":"http-all"}')).maxNetworkMode, 'http-all');
   assert.throws(() => parseGrants('{"readOnly":["/a"],"replace":{"readOnly":["/a"]}}'), /not both/);
 });
@@ -363,6 +363,11 @@ test('delegable host commands are explicit and never start another child', () =>
   assert.throws(() => validateConfig({ hostCommands: [{ ...command, starts: 'run', delegable: true, operations: [{ name: 'run', argv: ['run', '{grants}'] }] }] }), /cannot be delegable and start another child/);
   for (const placeholder of ['{hiraishi}', '{grants}'])
     assert.throws(() => validateConfig({ hostCommands: [{ ...command, delegable: true, operations: [{ name: 'run', argv: ['run', placeholder] }] }] }), /delegable and cannot use \{hiraishi\} or \{grants\}/);
+  // The type says the same, so code that builds a command cannot make one either. npm run typecheck checks these lines.
+  ({ ...command, delegable: true }) satisfies HostCommand;
+  ({ ...command, starts: 'run' }) satisfies HostCommand;
+  // @ts-expect-error a delegable command cannot start another child
+  ({ ...command, delegable: true, starts: 'run' }) satisfies HostCommand;
 });
 
 test('host command keep-lists only narrow and reject unknown or re-delegating commands', () => {
@@ -390,10 +395,10 @@ test('grants are canonicalized so a later symlink swap cannot widen the grant', 
     symlinkSync(`${root}/docs/inner`, `${root}/docs/link`);
     const baseline = validateConfig({ readOnly: [`${root}/docs`] });
     const grants = parseGrants(JSON.stringify({ readOnly: [`${root}/docs/link`] }));
-    assert.deepEqual(ceilingViolations(grants, ceilingOf(baseline)), []);
+    assert.deepEqual(ceilingViolations(grants, ceilingOf(baseline, undefined, configuredNetwork(baseline))), []);
     assert.deepEqual(mergeGrants(baseline, grants).readOnly, [`${root}/docs`, `${root}/docs/inner`]);
     const escaping = parseGrants(JSON.stringify({ readOnly: [`${root}/outside`] }));
-    assert.equal(ceilingViolations(escaping, ceilingOf(baseline)).length, 1);
+    assert.equal(ceilingViolations(escaping, ceilingOf(baseline, undefined, configuredNetwork(baseline))).length, 1);
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
 
@@ -412,7 +417,7 @@ test('configured path ceilings accept grants without granting them to the sessio
     assert.throws(() => validateConfig({ maxReadWrite: [`${root}/*`] }));
     assert.throws(() => validateConfig({ maxReadOnly: [42] }));
 
-    const ceiling = ceilingOf(baseline, `${root}/project`);
+    const ceiling = ceilingOf(baseline, `${root}/project`, configuredNetwork(baseline));
     assert.deepEqual(ceiling.readOnly, [`${root}/docs`, `${root}/secret`, `${root}/cache`, `${root}/project`]);
     assert.deepEqual(ceiling.readWrite, [`${root}/cache`, `${root}/project`]);
 
@@ -515,10 +520,11 @@ test('allowCwdGitWrite is gone, and a configuration that still carries it stops 
   assert.throws(() => parseGrants(JSON.stringify({ allowCwdGitWrite: true })), /was removed/);
 });
 
-test('a child ceiling is the mode its parent has now, not the configured maximum', () => {
-  const config = validateConfig({ networkMode: 'off', maxNetworkMode: 'http-all' });
-  assert.equal(ceilingOf(config).networkMode, 'http-all');
-  assert.equal(ceilingOf(config, undefined, 'off').networkMode, 'off');
+test('a ceiling checks a requested network mode against the maximum, not the mode the session has now', () => {
+  const config = validateConfig({ networkMode: 'off', maxNetworkMode: 'http-get' });
+  const ceiling = ceilingOf(config, undefined, configuredNetwork(config));
+  assert.equal(ceilingViolations(parseGrants('{"networkMode":"http-get"}'), ceiling).length, 0);
+  assert.equal(ceilingViolations(parseGrants('{"networkMode":"http-all"}'), ceiling).length, 1);
   assert.equal(exceedsNetworkCeiling('http-get', 'off'), true);
   assert.equal(exceedsNetworkCeiling('http-get', 'http-get'), false);
   assert.equal(exceedsNetworkCeiling(undefined, 'off'), false);
