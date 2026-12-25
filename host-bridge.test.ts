@@ -31,17 +31,17 @@ interface Harness {
   stopRuns(): void;
 }
 
-function harness(configured: HostCommand[], roots: string[], options: { baseline?: Config; denyRead?: string[]; ceiling?: { networkMode: NetworkMode; readOnly: string[]; readWrite: string[] }; sessionMode?: NetworkMode; protectedNames?: string[]; ctx?: ExtensionToolContext; real?: boolean; records?: Records; deniedHosts?: string[]; inheritedHosts?: string[]; deniedSendHosts?: string[]; refusedDefinitions?: string[]; instructions?: InstructionSet } = {}): Harness {
+function harness(configured: HostCommand[], roots: string[], options: { baseline?: Config; denyRead?: string[]; ceiling?: { networkMode: NetworkMode; readOnly: string[]; readWrite: string[] }; sessionMode?: NetworkMode; protectedNames?: string[]; ctx?: ExtensionToolContext; real?: boolean; records?: Records; deniedHosts?: string[]; inheritedHosts?: string[]; deniedSendHosts?: string[]; refusedDefinitions?: string[]; instructions?: InstructionSet; route?: { issue(name: string, ctx: ExtensionToolContext): Promise<{ socket: string; token: string } | undefined>; revoke(token: string): void }; halted?: () => boolean; stops?: () => number; receivedToken?: () => string | undefined; exec?: HostExec } = {}): Harness {
   const tools = new Map<string, any>();
   const calls: { bin: string; args: string[]; timeout: number; env?: string[] }[] = [];
   let failed = false;
   let abortedAfterStart = false;
-  const exec: HostExec = async (bin, args, execOptions) => {
+  const exec: HostExec = options.exec ?? (async (bin, args, execOptions) => {
     if (execOptions.signal?.aborted) return { output: '', failed: false, aborted: true };
     calls.push({ bin, args, timeout: execOptions.timeout, env: execOptions.env });
     if (abortedAfterStart) return { output: 'partial', failed: false, aborted: true };
     return { output: failed ? 'boom' : 'ok', failed };
-  };
+  });
   let loading = true;
   const pi = {
     registerTool: (tool: any) => { tools.set(tool.name, { ...tool, sourceInfo: { source: 'extension', path: '/opt/hiraishi/hiraishi.ts' } }); },
@@ -63,6 +63,10 @@ function harness(configured: HostCommand[], roots: string[], options: { baseline
     // The harness keeps the mode apart from the configured ceiling so a test can move it; the scope joins them.
     scope: () => ({ ceiling: { network: { mode: sessionMode, max: ceiling.networkMode }, readOnly: ceiling.readOnly, readWrite: ceiling.readWrite }, protectedNames: options.protectedNames ?? ['.git', '.pi'], writable: roots, denyRead: options.denyRead ?? [], deniedHosts, inheritedHosts, deniedSendHosts, refusedDefinitions: options.refusedDefinitions ?? [], instructions: options.instructions ?? { items: [], omitted: 0 } }),
     ...(options.records ? { records: options.records } : {}),
+    ...(options.route ? { route: options.route } : {}),
+    ...(options.halted ? { halted: options.halted } : {}),
+    ...(options.stops ? { stops: options.stops } : {}),
+    ...(options.receivedToken ? { receivedToken: options.receivedToken } : {}),
     ...(options.real ? {} : { exec }),
   });
   loading = false;
@@ -1484,5 +1488,264 @@ test('the end of the session and /hiraishi off stop a run that is still going, a
     const missing = await runIn(`${root}/missing`, 'echo hi');
     assert.match(missing.error ?? '', /ENOENT/);
     assert.equal(missing.output, '');
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test('the bridge issues a route token for a child it starts, keeps it out of the dialog and the results, and revokes it when the start fails', async () => {
+  const { root, roots, baseline } = setup();
+  const token = 't'.repeat(64);
+  const issued: string[] = [];
+  const revoked: string[] = [];
+  const route = {
+    issue: async (name: string) => { issued.push(name); return { socket: '/tmp/hiraishi-route-test/route.sock', token }; },
+    revoke: (value: string) => { revoked.push(value); },
+  };
+  try {
+    const h = harness(commands, roots, { baseline, route });
+    // The operation that starts a child receives the route the bridge issued, bound to the child's name.
+    const started = await h.run({ command: 'hc', operation: 'run', name: 'fix', cwd: `${root}/workspace`, task: 'Fix the test' });
+    assert.equal(started.details.status, 'complete');
+    assert.deepEqual(issued, ['fix']);
+    const grants = JSON.parse(h.calls[0]!.args[h.calls[0]!.args.indexOf('--hiraishi-grants') + 1]!);
+    assert.deepEqual(grants.parent.route, { socket: '/tmp/hiraishi-route-test/route.sock', token });
+    // Without a name the token is bound to the command name: a starts operation whose template takes no {name}.
+    const unnamed = [{ name: 'hc2', path: '/usr/bin/hc2', starts: 'run', operations: [{ name: 'run', argv: ['run', '--cwd', '{cwd}', 'pi', '-e', '{hiraishi}', '--hiraishi-grants', '{grants}', '{task}'] }] }];
+    const u = harness(unnamed, roots, { baseline, route });
+    await u.run({ command: 'hc2', operation: 'run', cwd: `${root}/workspace`, task: 'Fix the test' });
+    assert.deepEqual(issued, ['fix', 'hc2']);
+    // An operation that passes {grants} without starting a child gets no route.
+    const wrapper = [{ name: 'wrap', path: '/usr/bin/wrap', operations: [{ name: 'run', argv: ['run', '--hiraishi-grants', '{grants}'] }] }];
+    const w = harness(wrapper, roots, { baseline, route });
+    await w.run({ command: 'wrap', operation: 'run' });
+    assert.deepEqual(issued, ['fix', 'hc2'], 'no token was issued for an operation that starts no child');
+    const wrapped = JSON.parse(w.calls[0]!.args[2]!);
+    assert.equal(wrapped.parent.route, undefined);
+    // A parent the caller wrote into {grants} is rebuilt: the caller's route never reaches the child.
+    const foreign = harness(commands, roots, { baseline, route });
+    await foreign.run({ command: 'hc', operation: 'run', name: 'fix', cwd: `${root}/workspace`, task: 't', grants: JSON.stringify({ parent: { protectedNames: ['.git'], route: { socket: '/tmp/caller.sock', token: 'c'.repeat(64) } } }) });
+    const rebuilt = JSON.parse(foreign.calls[0]!.args[foreign.calls[0]!.args.indexOf('--hiraishi-grants') + 1]!);
+    assert.deepEqual(rebuilt.parent.route, { socket: '/tmp/hiraishi-route-test/route.sock', token });
+    assert.equal(JSON.stringify(rebuilt).includes('c'.repeat(64)), false);
+    assert.equal(JSON.stringify(rebuilt).includes('/tmp/caller.sock'), false);
+    // The token never appears in a tool result, even when the child's output echoes its own argv.
+    const leaking = harness(commands, roots, { baseline, route, exec: async (bin, args) => {
+      return { output: `argv was ${args.join(' ')}`, failed: false };
+    } });
+    const leaked = await leaking.run({ command: 'hc', operation: 'run', name: 'fix', cwd: `${root}/workspace`, task: 't' });
+    assert.equal(leaked.content[0]!.text.includes(token), false);
+    assert.match(leaked.content[0]!.text, /\[redacted\]/);
+    // A start that failed or was cancelled revokes its token.
+    const failed = harness(commands, roots, { baseline, route });
+    failed.setFailed(true);
+    await failed.run({ command: 'hc', operation: 'run', name: 'fix', cwd: `${root}/workspace`, task: 't' });
+    assert.deepEqual(revoked, [token]);
+    const aborted = harness(commands, roots, { baseline, route });
+    aborted.setAborted(true);
+    await aborted.run({ command: 'hc', operation: 'run', name: 'fix', cwd: `${root}/workspace`, task: 't' });
+    assert.deepEqual(revoked, [token, token]);
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test('the route stays out of the approval dialog, in both the summary and the details', async () => {
+  const { root, roots, baseline } = setup();
+  const token = 't'.repeat(64);
+  const titles: string[] = [];
+  const ctx = { hasUI: true, ui: { select: async (title: string) => { titles.push(title); return titles.length === 1 ? '詳細' : '拒否'; } } } as unknown as ExtensionToolContext;
+  try {
+    const h = harness(commands, roots, {
+      baseline, sessionMode: 'off', ctx,
+      route: { issue: async () => ({ socket: '/tmp/hiraishi-route-test/route.sock', token }), revoke: () => {} },
+    });
+    // The child asks for more network than the session has, so the dialog opens; the answer refuses in the end.
+    const outcome = await h.run({ command: 'hc', operation: 'run', name: 'fix', cwd: `${root}/workspace`, task: 't', grants: JSON.stringify({ networkMode: 'http-get' }) });
+    assert.equal(outcome.details.status, 'blocked');
+    assert.equal(titles.length, 2, 'the summary and the details were both shown');
+    for (const title of titles) {
+      assert.equal(title.includes(token), false, 'the token is not in the dialog');
+      assert.equal(title.includes('/tmp/hiraishi-route-test/route.sock'), false, 'the socket is not in the dialog');
+      assert.equal(title.includes('route'), false, 'no route key is in the dialog');
+    }
+    assert.equal(h.calls.length, 0, 'the refused child never started');
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test('while the session is halted, a child asking for more network than the session has is refused without a dialog', async () => {
+  const { root, roots, baseline } = setup();
+  const titles: string[] = [];
+  const ctx = { hasUI: true, ui: { select: async (title: string) => { titles.push(title); return '実行'; } } } as unknown as ExtensionToolContext;
+  const issued: string[] = [];
+  try {
+    const halted = harness(commands, roots, {
+      baseline, sessionMode: 'off', ctx, halted: () => true,
+      route: { issue: async (name: string) => { issued.push(name); return { socket: '/tmp/sock', token: 't'.repeat(64) }; }, revoke: () => {} },
+    });
+    const refused = await halted.run({ command: 'hc', operation: 'run', name: 'fix', cwd: `${root}/workspace`, task: 't', grants: JSON.stringify({ networkMode: 'http-get' }) });
+    assert.equal(refused.details.status, 'blocked');
+    assert.match(refused.content[0]!.text, /stopped with \/hiraishi off/);
+    assert.equal(titles.length, 0, 'no dialog was opened');
+    assert.equal(halted.calls.length, 0, 'nothing was started');
+    assert.deepEqual(issued, [], 'no token was issued');
+    // A child that does not ask for more network than the session has starts as before, without a dialog.
+    const plain = await halted.run({ command: 'hc', operation: 'run', name: 'fix', cwd: `${root}/workspace`, task: 't' });
+    assert.equal(plain.details.status, 'complete');
+    assert.equal(titles.length, 0);
+    assert.deepEqual(issued, ['fix']);
+    // The same request with the session running goes to the dialog as before.
+    const running = harness(commands, roots, { baseline, sessionMode: 'off', ctx, halted: () => false });
+    const asked = await running.run({ command: 'hc', operation: 'run', name: 'fix', cwd: `${root}/workspace`, task: 't', grants: JSON.stringify({ networkMode: 'http-get' }) });
+    assert.equal(asked.details.status, 'complete');
+    assert.equal(titles.length, 1, 'the dialog opened when the session was not halted');
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test('a token stays redacted in every later operation result and error text, a revoked one included', async () => {
+  const { root, roots, baseline } = setup();
+  const token = 't'.repeat(64);
+  const revoked: string[] = [];
+  const route = {
+    issue: async () => ({ socket: '/tmp/hiraishi-route-test/route.sock', token }),
+    revoke: (value: string) => { revoked.push(value); },
+  };
+  // A command with a second operation that prints the arguments its children were started with, grants included.
+  const listing = [{ name: 'hc', path: '/usr/bin/hc', starts: 'run', operations: [
+    { name: 'run', argv: ['run', '--name', '{name}', '--cwd', '{cwd}', 'pi', '-e', '{hiraishi}', '--hiraishi-grants', '{grants}', '{task}'] },
+    { name: 'list', argv: ['list'] },
+  ] }];
+  const harnessWithLog = (startOutcome: 'ok' | 'fail', listError = false) => {
+    const startedArgv: string[][] = [];
+    const h = harness(listing, roots, { baseline, route, exec: async (bin, args) => {
+      if (args[0] === 'run') { startedArgv.push(args); return { output: startOutcome === 'fail' ? 'boom' : 'ok', failed: startOutcome === 'fail' }; }
+      if (listError) throw new Error(`cannot read the child list: ${token}`);
+      // `hc list` prints the argv the children were started with, where the grants and the token travel.
+      return { output: startedArgv.map(argv => argv.join(' ')).join('\n'), failed: false };
+    } });
+    return { h, startedArgv };
+  };
+  try {
+    const { h, startedArgv } = harnessWithLog('ok');
+    const started = await h.run({ command: 'hc', operation: 'run', name: 'fix', cwd: `${root}/workspace`, task: 't' });
+    assert.equal(started.details.status, 'complete');
+    assert.equal(startedArgv[0]!.join(' ').includes(token), true, 'the token really travels in the child argv');
+    // A later operation of the same command, whose output carries the token the start issued, is redacted too.
+    const listed = await h.run({ command: 'hc', operation: 'list' });
+    assert.equal(listed.details.status, 'complete');
+    assert.equal(listed.content[0]!.text.includes(token), false, listed.content[0]!.text);
+    assert.match(listed.content[0]!.text, /\[redacted\]/);
+    // An error text that carries the token is redacted as well.
+    const { h: erring } = harnessWithLog('ok', true);
+    await erring.run({ command: 'hc', operation: 'run', name: 'fix', cwd: `${root}/workspace`, task: 't' });
+    const errored = await erring.run({ command: 'hc', operation: 'list' });
+    assert.equal(errored.content[0]!.text.includes(token), false, errored.content[0]!.text);
+    assert.match(errored.content[0]!.text, /\[redacted\]/);
+    // A token whose start failed is revoked, and stays redacted in later results all the same.
+    const { h: failing, startedArgv: failedArgv } = harnessWithLog('fail');
+    const failedStart = await failing.run({ command: 'hc', operation: 'run', name: 'fix', cwd: `${root}/workspace`, task: 't' });
+    assert.equal(failedStart.details.status, 'failed');
+    assert.deepEqual(revoked, [token]);
+    assert.equal(failedArgv[0]!.join(' ').includes(token), true);
+    const afterRevoke = await failing.run({ command: 'hc', operation: 'list' });
+    assert.equal(afterRevoke.content[0]!.text.includes(token), false, 'a revoked token is redacted too');
+    assert.match(afterRevoke.content[0]!.text, /\[redacted\]/);
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test('a mode change while the route issue waits refuses the start and revokes the token', async () => {
+  const { root, roots, baseline } = setup();
+  const token = 't'.repeat(64);
+  const revoked: string[] = [];
+  let h: ReturnType<typeof harness>;
+  const route = {
+    // The session mode changes while the issue waits: the re-check after the issue must catch it.
+    issue: async () => { h.setSessionMode('off'); return { socket: '/tmp/hiraishi-route-test/route.sock', token }; },
+    revoke: (value: string) => { revoked.push(value); },
+  };
+  try {
+    h = harness(commands, roots, { baseline, route });
+    const outcome = await h.run({ command: 'hc', operation: 'run', name: 'fix', cwd: `${root}/workspace`, task: 't' });
+    assert.equal(outcome.details.status, 'blocked', JSON.stringify(outcome));
+    assert.match(outcome.content[0]!.text, /mode changed/);
+    assert.deepEqual(revoked, [token], 'the issued token is revoked');
+    assert.equal(h.calls.length, 0, 'the child was not started');
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test('an operation that runs {hiraishi} receives a route even when it is not the starts operation', async () => {
+  const { root, roots, baseline } = setup();
+  const token = 't'.repeat(64);
+  const issued: string[] = [];
+  const route = {
+    issue: async (name: string) => { issued.push(name); return { socket: '/tmp/hiraishi-route-test/route.sock', token }; },
+    revoke: () => {},
+  };
+  // A command whose starts operation is 'run', plus a second operation that starts pi with {hiraishi} and {grants}.
+  const spawning = [{ name: 'hc', path: '/usr/bin/hc', starts: 'run', operations: [
+    { name: 'run', argv: ['run', '--name', '{name}', '--cwd', '{cwd}', '{task}'] },
+    { name: 'spawn', argv: ['spawn', '--cwd', '{cwd}', 'pi', '-e', '{hiraishi}', '--hiraishi-grants', '{grants}', '{task}'] },
+  ] }];
+  try {
+    const h = harness(spawning, roots, { baseline, route });
+    const outcome = await h.run({ command: 'hc', operation: 'spawn', cwd: `${root}/workspace`, task: 't' });
+    assert.equal(outcome.details.status, 'complete', JSON.stringify(outcome));
+    assert.deepEqual(issued, ['hc'], 'the token is bound to the command name when the operation takes no name');
+    const grants = JSON.parse(h.calls[0]!.args[h.calls[0]!.args.indexOf('--hiraishi-grants') + 1]!);
+    assert.deepEqual(grants.parent.route, { socket: '/tmp/hiraishi-route-test/route.sock', token });
+    // An operation with {grants} but no {hiraishi} still gets no route.
+    const wrapped = harness([{ name: 'wrap', path: '/usr/bin/wrap', operations: [{ name: 'run', argv: ['run', '--hiraishi-grants', '{grants}'] }] }], roots, { baseline, route });
+    await wrapped.run({ command: 'wrap', operation: 'run' });
+    assert.deepEqual(issued, ['hc'], 'no token for an operation that starts no hiraishi');
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test('an off during the route issue refuses the start even when the configured mode was already off', async () => {
+  const { root, roots, baseline } = setup();
+  const token = 't'.repeat(64);
+  const revoked: string[] = [];
+  let stops = 0;
+  let halted = false;
+  const route = {
+    issue: async () => { stops++; halted = true; return { socket: '/tmp/hiraishi-route-test/route.sock', token }; },
+    revoke: (value: string) => { revoked.push(value); },
+  };
+  try {
+    const h = harness(commands, roots, { baseline, sessionMode: 'off', halted: () => halted, stops: () => stops, route });
+    const outcome = await h.run({ command: 'hc', operation: 'run', name: 'fix', cwd: `${root}/workspace`, task: 't' });
+    assert.equal(outcome.details.status, 'blocked', JSON.stringify(outcome));
+    assert.equal(outcome.content[0]!.text, 'An off was issued while the request was waiting; ask again.');
+    assert.deepEqual(revoked, [token]);
+    assert.equal(h.calls.length, 0, 'the child was not started');
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test('the real execFile closes the child stdin so a program waiting for EOF returns before the timeout', async () => {
+  const { root, roots, baseline } = setup();
+  const reading = [{ name: 'stdin', path: process.execPath, operations: [{ name: 'run', argv: ['-e', 'process.stdin.on("data", () => {}); process.stdin.on("end", () => console.log("eof"));'] }] }];
+  try {
+    const h = harness(reading, roots, { baseline, real: true });
+    const started = Date.now();
+    const outcome = await h.run({ command: 'stdin', operation: 'run', timeoutSeconds: 5 });
+    assert.equal(outcome.details.status, 'complete', JSON.stringify(outcome));
+    assert.equal(outcome.content[0]!.text, 'eof');
+    assert(Date.now() - started < 2000, `the child waited for the timeout: ${Date.now() - started}ms`);
+    const notExecutable = harness([{ name: 'not-executable', path: `${root}/outside`, operations: [{ name: 'run', argv: [] }] }], roots, { baseline, real: true });
+    const failed = await notExecutable.run({ command: 'not-executable', operation: 'run' });
+    assert.equal(failed.details.status, 'failed', JSON.stringify(failed));
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test('dictionary operation output redacts issued and received route tokens', async () => {
+  const { root, roots, baseline } = setup();
+  const issued = 'i'.repeat(64);
+  const received = 'r'.repeat(64);
+  const route = { issue: async () => ({ socket: '/tmp/hiraishi-route-test/route.sock', token: issued }), revoke: () => {} };
+  try {
+    const h = harness(commands, roots, { baseline, route, receivedToken: () => received });
+    const started = await h.run({ command: 'hc', operation: 'run', name: 'fix', cwd: `${root}/workspace`, task: 't' });
+    assert.equal(started.details.status, 'complete');
+    const ran = await h.runOperation('printf \'%s\\n\' "$ISSUED" "$RECEIVED"', {
+      name: 'leak', cwd: root, env: { ISSUED: issued, RECEIVED: received }, timeout: 5,
+    });
+    assert.equal(ran.output.includes(issued), false, ran.output);
+    assert.equal(ran.output.includes(received), false, ran.output);
+    assert.deepEqual(ran.output.trim().split('\n'), ['[redacted]', '[redacted]']);
   } finally { rmSync(root, { recursive: true, force: true }); }
 });

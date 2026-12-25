@@ -21,6 +21,7 @@ JSONで指定できる項目：
 | `noHostCommands` | `true`で、すべてのhost commandを外します。`hostCommands`と併用すると、その名前だけが残ります。 |
 
 - どの項目も、権限を絞る方向か、設定の上限の内側でしか働きません。`socatPath`、`maxReadOnly`、`maxReadWrite`は指定できません。
+- `parent`は、セッションを起動したHiraishiのhost bridgeが書くもので、人が書くものではありません。子が親から引き継ぐもの(保護する名前・書き込み根・想定ディレクトリ)と、親のoffと後から打った指示が届く[親への経路](host-commands.ja.md#親への経路)である`parent.route`を運びます。host commandの`{grants}`に呼び出し側が書いた`parent`は、bridgeが組み直すため子には届きません。コマンドラインに直接書いたときは、`instructions`と同じく、その人の選択です。
 - `networkMode`と`maxNetworkMode`は、`{"networkMode":"off","maxNetworkMode":"http-get"}`なら、offで始めて`http-get`まで上げられます。`networkMode`が`maxNetworkMode`を超える指定は拒否します。設定の`maxNetworkMode`を超える値は、ユーザーの承認が必要で、承認された値が上限になります。
 - 空の`hostCommands: []`は、`noHostCommands: true`と同じで、すべて外します。
 - 空でない`--hiraishi-grants`で起動したセッションは、[ホストの操作の実行](host-operations.ja.md#操作の実行)について利用者に聞きません。人の判断が要る実行は拒否します。別のHiraishiのセッションが起動したときは、そのセッションの作業ディレクトリでだけ操作を実行します。

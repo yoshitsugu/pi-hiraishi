@@ -28,7 +28,7 @@ export type DenialReason = NetworkDenialCode | InvalidReason
   | 'quota-full' | 'quota-not-needed' | 'quota-no-claim' | 'quota-denied'
   | 'extend-no-grant' | 'extend-too-long' | 'extend-no-claim' | 'extend-denied'
   | 'define-conflict' | 'define-denied'
-  | 'unknown-operation' | 'definition-changed' | 'cwd-changed' | 'no-path' | 'run-denied';
+  | 'unknown-operation' | 'definition-changed' | 'instructions-changed' | 'cwd-changed' | 'no-path' | 'run-denied';
 /** Why a request was left undecided. */
 export type UnavailableReason = 'auditor-failure' | 'no-dictionary' | 'dictionary-unreadable' | 'dictionary-write';
 export type ReasonCode = AdmissionReason | DenialReason | UnavailableReason;

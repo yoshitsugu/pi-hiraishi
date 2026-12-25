@@ -53,7 +53,7 @@ Apply changes with a new session or `/reload`. The full settings table, the path
 | Command | What it does |
 | --- | --- |
 | `/hiraishi` | Shows this session's mode, the grants in force, how many instructions it holds, and the dictionary of host operations. |
-| `/hiraishi off` | Refuses the allow list and every grant, stops the running tools, subagent sandboxes and host operations, and starts no host operation until `/hiraishi on` or another mode is chosen. Running host commands are not stopped. |
+| `/hiraishi off` | Refuses the allow list and every grant, stops the running tools, subagent sandboxes and host operations, and starts no host operation until `/hiraishi on` or another mode is chosen. Running host commands are not stopped. The off also reaches the workers that hold the [route](docs/host-commands.md#the-route-to-the-parent) to this session. |
 | `/hiraishi on` | Restores the mode that was in force before `off`, or `allowlist` when there is none. |
 | `/hiraishi <mode>` | Switches to `off`, `allowlist`, `http-get` or `http-all`, up to `maxNetworkMode`. Running tools and connections are stopped. |
 | `/hiraishi revoke <name>` | Removes a host operation from the dictionary for every project. |

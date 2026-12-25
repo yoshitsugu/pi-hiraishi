@@ -469,6 +469,31 @@ test('a child learns which session started it, and keeps the names that session 
   assert.deepEqual(mergeGrants(childBaseline, parseGrants('{}')).protectedNames, ['.svn']);
 });
 
+test('the route a parent passes reaches the child parsed, and never the configuration or the runner', () => {
+  const route = { socket: '/tmp/hiraishi-route-x/route.sock', token: 'a'.repeat(64) };
+  const parsed = parseGrants(JSON.stringify({ parent: { protectedNames: ['.git'], route } }));
+  assert.deepEqual(parsed.parent, { protectedNames: ['.git'], route });
+  // The route is held by the extension, not merged into the configuration the sandbox and the runner read.
+  const config = mergeGrants(validateConfig({}), parsed);
+  assert.equal((config as unknown as Record<string, unknown>).parent, undefined);
+  assert.equal(JSON.stringify(config).includes(route.token), false);
+  assert.equal(JSON.stringify(config).includes(route.socket), false);
+  for (const value of [
+    { parent: { protectedNames: ['.git'], route: { socket: 'relative/sock', token: 'a'.repeat(64) } } },
+    { parent: { protectedNames: ['.git'], route: { socket: `/tmp/${'x'.repeat(108)}`, token: 'a'.repeat(64) } } },
+    { parent: { protectedNames: ['.git'], route: { socket: '/tmp/a\u0000b', token: 'a'.repeat(64) } } },
+    { parent: { protectedNames: ['.git'], route: { socket: '/tmp/sock', token: 'A'.repeat(64) } } },
+    { parent: { protectedNames: ['.git'], route: { socket: '/tmp/sock', token: 'a'.repeat(63) } } },
+    { parent: { protectedNames: ['.git'], route: { socket: '/tmp/sock', token: 'g'.repeat(64) } } },
+    { parent: { protectedNames: ['.git'], route: { socket: '/tmp/sock' } } },
+    { parent: { protectedNames: ['.git'], route: { socket: '/tmp/sock', token: 'a'.repeat(64), extra: 1 } } },
+    { parent: { protectedNames: ['.git'], route: 'x' } },
+  ])
+    assert.throws(() => parseGrants(JSON.stringify(value)), /parent\.route/, JSON.stringify(value));
+  // Exactly 107 bytes of socket path is accepted; 108 is not.
+  assert.equal(parseGrants(JSON.stringify({ parent: { protectedNames: ['.git'], route: { socket: `/tmp/${'x'.repeat(102)}`, token: 'a'.repeat(64) } } })).parent?.route?.socket.length, 107);
+});
+
 test('protected names keep their entries out of reach below every writable root, existing or not', () => {
   const root = mkdtempSync('/tmp/hiraishi-protected-roots-');
   for (const d of ['project/.git/hooks', 'project/nested/deep/.Pi', 'project/.pi/extensions', 'extra/.Git', 'extra/sub/.git', 'extra/.hg', 'session/temp', 'session/home']) mkdirSync(`${root}/${d}`, { recursive: true });

@@ -54,7 +54,7 @@ pi install git:github.com/yoshitsugu/pi-hiraishi
 | コマンド | 働き |
 | --- | --- |
 | `/hiraishi` | このセッションのモード、期限内の付与、持っている指示の件数、ホストの操作の辞書を表示します。 |
-| `/hiraishi off` | 許可の一覧（`network.allow`）も期限内の付与も拒否し、走っているツール、サブエージェントのサンドボックス、ホストの操作を止め、`/hiraishi on`か別のモードを選ぶまでホストの操作を実行しません。実行中のhost commandは止まりません。 |
+| `/hiraishi off` | 許可の一覧（`network.allow`）も期限内の付与も拒否し、走っているツール、サブエージェントのサンドボックス、ホストの操作を止め、`/hiraishi on`か別のモードを選ぶまでホストの操作を実行しません。実行中のhost commandは止まりません。offは、このセッションへの[経路](docs/host-commands.ja.md#親への経路)を持つ作業者にも届きます。 |
 | `/hiraishi on` | offの直前に動いていたモードに戻します。覚えていなければ`allowlist`に戻ります。 |
 | `/hiraishi <mode>` | `off`、`allowlist`、`http-get`、`http-all`に、`maxNetworkMode`まで切り替えます。実行中のツールと接続は止まります。 |
 | `/hiraishi revoke <名前>` | 全プロジェクトから、辞書のホストの操作を取り消します。 |

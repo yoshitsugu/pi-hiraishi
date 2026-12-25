@@ -283,9 +283,12 @@ export type Grants = Partial<Pick<FileConfig, 'networkMode' | 'maxNetworkMode' |
 // configuration the child reads: a child that reads a different file must still keep what its parent protects.
 // The write roots are every directory the sandboxes of the starting session (and of its own parents) can write: a host
 // operation the child runs must not find its programs there, although the child itself cannot write them. The working
-// directory is the one place the child may run a host operation: anywhere below it, that sandbox could have planted a
-// repository the protected names do not cover.
-export interface ParentSession { protectedNames: string[]; writeRoots?: string[]; cwd?: string }
+// directory is the one place the child may run a host operation: anywhere below it, that sandbox could have
+// planted a repository the protected names do not cover. The route is written by the starting session's bridge alone: a
+// parent a caller writes into {grants} is rebuilt and never reaches the child, so the socket and token in a child's
+// grants are always the ones the bridge issued.
+export interface ParentRoute { socket: string; token: string }
+export interface ParentSession { protectedNames: string[]; writeRoots?: string[]; cwd?: string; route?: ParentRoute }
 /**
  * The network a session has: the mode in force now, which a child may start with unasked, and the highest mode the
  * session may reach, which no dialog goes past. The two travel together so a check cannot take one for the other.
@@ -312,11 +315,18 @@ export const ceilingOf = (config: FileConfig, cwd: string | undefined, network: 
 });
 
 const PARENT_WRITE_ROOTS = 256;
+// A Unix socket path fits the 108 bytes of sun_path with its terminating null. The route server refuses to hand out a
+// longer path (the child would reject it and could not start), and parseParent enforces the same limit.
+export const ROUTE_SOCKET_BYTES = 107;
+/** Whether a socket path is one the child's parseParent accepts: absolute, no control characters, at most
+ * ROUTE_SOCKET_BYTES. The route server and parseParent both call this, so they cannot drift apart. */
+export const validRouteSocket = (path: unknown): path is string =>
+  typeof path === 'string' && path.startsWith('/') && !/[\p{Cc}]/u.test(path) && Buffer.byteLength(path, 'utf8') <= ROUTE_SOCKET_BYTES;
 function parseParent(value: unknown): ParentSession {
   if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('Invalid --hiraishi-grants: parent must be an object');
   const record = value as Record<string, unknown>;
-  if (Object.keys(record).some(key => !['protectedNames', 'writeRoots', 'cwd'].includes(key)) || !('protectedNames' in record))
-    throw new Error('Invalid --hiraishi-grants: parent takes the protectedNames, writeRoots and cwd of the session that started it');
+  if (Object.keys(record).some(key => !['protectedNames', 'writeRoots', 'cwd', 'route'].includes(key)) || !('protectedNames' in record))
+    throw new Error('Invalid --hiraishi-grants: parent takes the protectedNames, writeRoots, cwd and route of the session that started it');
   let protectedNames;
   try { protectedNames = validateProtectedNames(record.protectedNames); }
   catch (error) { throw new Error(`Invalid --hiraishi-grants: parent ${(error as Error).message}`); }
@@ -331,6 +341,15 @@ function parseParent(value: unknown): ParentSession {
   if ('cwd' in record) {
     if (!absolute(record.cwd)) throw new Error('Invalid --hiraishi-grants: parent.cwd must be an absolute path');
     parent.cwd = record.cwd as string;
+  }
+  if ('route' in record) {
+    const route = record.route as Record<string, unknown> | null;
+    if (!route || typeof route !== 'object' || Array.isArray(route) ||
+        Object.keys(route).some(key => !['socket', 'token'].includes(key)) ||
+        !validRouteSocket(route.socket) ||
+        typeof route.token !== 'string' || !/^[0-9a-f]{64}$/.test(route.token))
+      throw new Error(`Invalid --hiraishi-grants: parent.route must be { socket: an absolute path of at most ${ROUTE_SOCKET_BYTES} bytes, token: 64 lower-case hex characters }`);
+    parent.route = { socket: route.socket, token: route.token };
   }
   return parent;
 }

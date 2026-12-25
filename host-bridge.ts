@@ -42,6 +42,17 @@ export interface HostOptions {
   commands: () => HostCommand[];
   exec?: HostExec;
   records?: Records;
+  /** The route to the parent session: the bridge alone writes it, issuing a token per child it starts. Undefined means no route: the child starts without one. */
+  route?: {
+    issue(name: string, ctx: ExtensionToolContext): Promise<{ socket: string; token: string } | undefined>;
+    revoke(token: string): void;
+  };
+  /** True while the user has stopped this session with /hiraishi off. */
+  halted?: () => boolean;
+  /** How many offs this session has issued: a start may not cross one while it waits. */
+  stops?: () => number;
+  /** The route token this session received from its own parent, if it has one. */
+  receivedToken?: () => string | undefined;
 }
 
 type Request = { command: string; operation: string; name?: string; cwd?: string; task?: string; grants?: string; lines?: number; timeoutSeconds?: number };
@@ -301,12 +312,13 @@ function request(value: unknown): Request {
 const defaultExec: HostExec = (bin, args, options) => new Promise(resolve => {
   const keys = [...new Set([...envKeys, ...(options.env ?? [])])];
   const env: NodeJS.ProcessEnv = Object.fromEntries(keys.filter(key => process.env[key] !== undefined).map(key => [key, process.env[key]!]));
-  execFile(bin, args, { timeout: options.timeout * 1000, cwd: options.cwd, env, signal: options.signal, maxBuffer: 4 * 1024 * 1024 },
+  const child = execFile(bin, args, { timeout: options.timeout * 1000, cwd: options.cwd, env, signal: options.signal, maxBuffer: 4 * 1024 * 1024 },
     (error, stdout, stderr) => resolve({
       output: `${stdout}${stderr}`.trim(),
       failed: !!error && !options.signal?.aborted,
       aborted: !!options.signal?.aborted,
     }));
+  child.stdin?.end();
 });
 
 /** What a run of a host operation returns to the agent: the end of its output, where an error or a summary usually is. */
@@ -378,12 +390,24 @@ export function installHostBridge(pi: ExtensionAPI, options: HostOptions) {
   const running = new Set<AbortController>();
   // Runs are also kept apart, because `/hiraishi off` stops them and leaves the host commands alone.
   const runs = new Set<AbortController>();
+  // Every token this session's bridge issued, revoked ones included, and the one this session received: none may appear
+  // in a result or error text, whatever operation the output came from.
+  const issuedTokens = new Set<string>();
+  const redact = (text: string): string => {
+    let out = text;
+    for (const token of issuedTokens) out = out.split(token).join('[redacted]');
+    const received = options.receivedToken?.();
+    if (received) out = out.split(received).join('[redacted]');
+    return out;
+  };
   const owns = (info: ToolInfo | undefined) => !!info && info.name === HOST_TOOL &&
     info.parameters === parameters && info.sourceInfo.path === options.hiraishiPath && info.sourceInfo.source !== 'builtin';
 
   // The child reads its own config baseline, so every delegated grant is intersected with it and rewritten as an exact
   // set. That keeps the child inside this session even when the caller used replace, and it never widens the ceiling.
-  const childGrants = (requested: Grants | undefined, scope: HostScope, request: Request, networkCeiling: NetworkMode, workspace?: string) => {
+  // `route` is the address the bridge issued for this child; the preview the dialog shows is built without it, so the
+  // token never appears in a dialog.
+  const childGrants = (requested: Grants | undefined, scope: HostScope, request: Request, networkCeiling: NetworkMode, workspace?: string, route?: { socket: string; token: string }) => {
     // The refusals travel whole or not at all: silently dropping the newest ones would let a child ask again for a
     // destination this session's user refused. More than one argv element can carry is a fault, so the child does not start.
     // Both lists travel: what this session refused and what it inherited from its own parent, so the rule reaches a
@@ -422,7 +446,7 @@ export function installHostBridge(pi: ExtensionAPI, options: HostOptions) {
       cwd: workspace ?? canonicalPath(request.cwd ?? scope.writable[0]!),
       noHostCommands: true,
       ...(delegable.length ? { hostCommands: delegable } : {}),
-      parent: { protectedNames: [...new Set(scope.protectedNames)], writeRoots: unique([...scope.writable, ...scope.ceiling.readWrite, ...(scope.inheritedWriteRoots ?? [])]), cwd: canonicalPath(scope.writable[0]!) },
+      parent: { protectedNames: [...new Set(scope.protectedNames)], writeRoots: unique([...scope.writable, ...scope.ceiling.readWrite, ...(scope.inheritedWriteRoots ?? [])]), cwd: canonicalPath(scope.writable[0]!), ...(route ? { route } : {}) },
       ...(refused.length ? { deniedHosts: refused } : {}),
       ...(refusedSend.length ? { deniedSendHosts: refusedSend } : {}),
       ...(refusedDefinitions.length ? { refusedDefinitions } : {}),
@@ -440,7 +464,8 @@ export function installHostBridge(pi: ExtensionAPI, options: HostOptions) {
     return withInstructions;
   };
 
-  const substitute = async (template: string[], request: Request, operation: HostOperation, commandName: string, scope: HostScope, timeout: number, signal: AbortSignal | undefined, ctx: ExtensionToolContext, check: () => void) => {
+  const substitute = async (template: string[], request: Request, operation: HostOperation, commandName: string, scope: HostScope, timeout: number, signal: AbortSignal | undefined, ctx: ExtensionToolContext, check: () => void, starting: boolean) => {
+    const stopsAtRequest = options.stops?.() ?? 0;
     const used = new Set(template.flatMap(entry => entry.match(/\{[a-z]+\}/g) ?? []));
     // Every placeholder is exactly one argv element, so a template means the same whatever program it runs.
     const values = new Map<string, string[]>();
@@ -496,6 +521,10 @@ export function installHostBridge(pi: ExtensionAPI, options: HostOptions) {
     // The paths the user is about to see. A directory swapped for a symlink while the dialog is open must not become the
     // child's workspace or a grant after the answer.
     const checkedPaths = [...new Set([...(cwd !== undefined ? [cwd] : []), ...(workspace !== undefined ? [workspace] : []), ...grantPaths(requested)])];
+    // While the user has stopped the session, a child that asks for more network than the session has is refused
+    // without a dialog: the child would start off anyway, so the answer would decide nothing.
+    if (networkBeyond && options.halted?.())
+      throw new Refused(`The session is stopped with /hiraishi off, so a child asking for network mode ${wantedNetwork} is refused without a dialog. Ask the user to turn the session on with /hiraishi on, then ask again.`);
     if (networkBeyond || cwdOutside) {
       if (!ctx.hasUI) {
         if (networkBeyond && cwdOutside) throw new Refused(`The child would run with network mode ${wantedNetwork} and in ${cwd}, both outside this session. Ask the user to raise the mode with /hiraishi-network and to add the directory to maxReadWrite in the Hiraishi configuration.`);
@@ -523,32 +552,47 @@ export function installHostBridge(pi: ExtensionAPI, options: HostOptions) {
         if (!choice || signal?.aborted) throw new Cancelled();
         throw new Refused(`User refused ${networkBeyond ? `network mode ${wantedNetwork}` : `cwd ${cwd}`} for ${commandName} ${operation.name}.`);
       }
-      // The answer was given for the session as it was shown. A mode change while the dialog was open means the request
-      // now asks for something other than what the user saw, so it goes back to them instead of starting the child.
+    }
+    // The token is issued before the final re-checks, so the wait for it is covered by them: a directory swapped or a
+    // session switched while the issue waited is caught below, and anything that fails from here on revokes the token
+    // again. No route means the child starts without one; a session that ended refuses the start instead. The route
+    // goes to any operation that starts a child or runs {hiraishi}, not only the command's starts operation.
+    let issued: { socket: string; token: string } | undefined;
+    try {
+      if (used.has('{grants}') && (starting || used.has('{hiraishi}'))) {
+        issued = await options.route?.issue(request.name ?? commandName, ctx);
+        if (issued) issuedTokens.add(issued.token);
+      }
+      if (signal?.aborted) throw new Cancelled();
+      if ((options.stops?.() ?? 0) !== stopsAtRequest)
+        throw new Refused('An off was issued while the request was waiting; ask again.');
+      // The request was made for the session as it was: a mode change while it waited, dialog or issue included,
+      // means it now asks for something other than what was shown, so it goes back instead of starting the child.
       const now = options.scope(ctx);
       if (now.ceiling.network.mode !== scope.ceiling.network.mode)
         throw new Refused(`The session network mode changed from ${scope.ceiling.network.mode} to ${now.ceiling.network.mode} while the request was waiting; ask again with the current session.`);
       scope = now;
+      for (const path of checkedPaths) {
+        if (canonicalPath(path) !== path) throw new Refused(`${path} changed while the request was waiting; ask again with the current path.`);
+      }
+      if (cwd !== undefined) {
+        let directory = false;
+        try { directory = statSync(cwd).isDirectory(); } catch { directory = false; }
+        if (!directory) throw new Refused(`${cwd} is no longer an existing directory; ask again with the current path.`);
+      }
+      if (used.has('{grants}')) values.set('{grants}', [childGrants(requested, scope, request, childCeiling, workspace, issued)]);
+      if (cwd !== undefined) values.set('{cwd}', [cwd]);
+      const argv = template.flatMap(entry => {
+        const name = entry.match(/^\{([a-z]+)\}$/)?.[1];
+        if (!name) return [entry];
+        if (!values.has(`{${name}}`)) throw new Error(`Unsupported placeholder {${name}}`);
+        return values.get(`{${name}}`)!;
+      });
+      return { argv, issued };
+    } catch (error) {
+      if (issued) options.route?.revoke(issued.token);
+      throw error;
     }
-    for (const path of checkedPaths) {
-      if (canonicalPath(path) !== path) throw new Refused(`${path} changed while the request was waiting; ask again with the current path.`);
-    }
-    if (cwd !== undefined) {
-      let directory = false;
-      try { directory = statSync(cwd).isDirectory(); } catch { directory = false; }
-      if (!directory) throw new Refused(`${cwd} is no longer an existing directory; ask again with the current path.`);
-    }
-    if (used.has('{grants}')) {
-      values.set('{grants}', [childGrants(requested, scope, request, childCeiling, workspace)]);
-    }
-    if (cwd !== undefined) values.set('{cwd}', [cwd]);
-    const argv = template.flatMap(entry => {
-      const name = entry.match(/^\{([a-z]+)\}$/)?.[1];
-      if (!name) return [entry];
-      if (!values.has(`{${name}}`)) throw new Error(`Unsupported placeholder {${name}}`);
-      return values.get(`{${name}}`)!;
-    });
-    return { argv };
   };
 
   // Everything this bridge starts is stopped with the session: `reset` aborts what is still running.
@@ -567,9 +611,11 @@ export function installHostBridge(pi: ExtensionAPI, options: HostOptions) {
     return stoppedWithSession(signal, stopping => exec(bin, argv, { timeout, cwd, env, signal: stopping }));
   };
   /** Run a host operation from the dictionary. What may run, and with which values, is decided before this is called. */
-  const runOperation = async (script: string, run: { name: string; cwd: string; env: Record<string, string>; timeout: number }, signal?: AbortSignal): Promise<ScriptRun> =>
-    signal?.aborted ? { output: '', truncated: false, exitCode: null, timedOut: false, aborted: true }
-      : stoppedWithSession(signal, stopping => runBash(script, { ...run, signal: stopping }), runs);
+  const runOperation = async (script: string, run: { name: string; cwd: string; env: Record<string, string>; timeout: number }, signal?: AbortSignal): Promise<ScriptRun> => {
+    const ran: ScriptRun = signal?.aborted ? { output: '', truncated: false, exitCode: null, timedOut: false, aborted: true }
+      : await stoppedWithSession(signal, stopping => runBash(script, { ...run, signal: stopping }), runs);
+    return { ...ran, output: redact(ran.output), ...(ran.error !== undefined ? { error: redact(ran.error) } : {}) };
+  };
   /** Stop the host operations still running; the host commands keep running. */
   const stopRuns = () => { for (const controller of runs) controller.abort(); };
 
@@ -597,16 +643,25 @@ export function installHostBridge(pi: ExtensionAPI, options: HostOptions) {
         const timeout = Math.min(p.timeoutSeconds ?? operation.timeoutSeconds ?? 120, operation.timeoutSeconds ?? 3600);
         const tracked = started.get(command.name) ?? new Set<string>();
         const usesName = used.has('{name}');
-        const { argv } = await substitute(operation.argv, p, operation, command.name, scope, timeout, signal, ctx, () => {
+        const { argv, issued } = await substitute(operation.argv, p, operation, command.name, scope, timeout, signal, ctx, () => {
           if (usesName && command.starts && operation.name !== command.starts && (!p.name || !tracked.has(p.name)))
             throw new Error(`Unknown child ${p.name}. This bridge only controls children it started.`);
           if (usesName && command.starts === operation.name && p.name && tracked.has(p.name))
             throw new Error(`A child named ${p.name} already exists for ${command.name}.`);
-        });
-        const outcome = await spawn(bin, argv, timeout, '/', command.env, signal);
+        }, command.starts === operation.name);
+        let outcome: { output: string; failed: boolean; aborted?: boolean };
+        try {
+          outcome = await spawn(bin, argv, timeout, '/', command.env, signal);
+        } catch (error) {
+          if (issued) options.route?.revoke(issued.token);
+          throw error;
+        }
+        // Revoke a start that failed before connecting; a child already running keeps its route for the parent's off.
+        if (issued && (outcome.failed || outcome.aborted)) options.route?.revoke(issued.token);
         // A use of a registered operation is recorded with how it ended; a program that does not exist shows as failed.
         records?.grant('host-command', `${command.name} ${operation.name}`, { usesName, status: outcome.aborted ? 'cancelled' : outcome.failed ? 'failed' : 'complete' });
-        const text = outcome.output || `${command.name} ${operation.name} finished without output.`;
+        // Redact before clipping: a child's output can echo its argv, token included, from any operation.
+        const text = redact(outcome.output || `${command.name} ${operation.name} finished without output.`);
         if (outcome.aborted) return result('cancelled', 'Host command cancelled.');
         if (outcome.failed) return result('failed', clip(text));
         if (usesName && command.starts === operation.name && p.name) {
@@ -615,7 +670,7 @@ export function installHostBridge(pi: ExtensionAPI, options: HostOptions) {
         }
         return result('complete', clip(text));
       } catch (error) {
-        const message = error instanceof Cancelled ? 'Host command cancelled.' : String((error as Error).message).slice(0, 4000);
+        const message = redact(error instanceof Cancelled ? 'Host command cancelled.' : String((error as Error).message)).slice(0, 4000);
         // A decision about permissions is a refusal; a malformed request is not.
         if (!(error instanceof Cancelled) && !signal?.aborted && error instanceof Refused)
           records?.denial('host-command', `${fieldOf(input, 'command')} ${fieldOf(input, 'operation')}`.trim(), message);
