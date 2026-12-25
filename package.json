@@ -3,7 +3,7 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "test": "node --test policy.test.ts session.test.ts sandbox.test.ts network.test.ts extension.test.ts subagent.test.ts subagent-sandbox.test.ts host-bridge.test.ts records.test.ts request.test.ts operations.test.ts script-view.test.ts instructions.test.ts footer.test.ts route.test.ts host/hiraishi-publish.test.ts",
+    "test": "node --test policy.test.ts session.test.ts control.test.ts sandbox.test.ts network.test.ts extension.test.ts subagent.test.ts subagent-sandbox.test.ts host-bridge.test.ts records.test.ts request.test.ts operations.test.ts script-view.test.ts instructions.test.ts footer.test.ts route.test.ts host/hiraishi-publish.test.ts",
     "typecheck": "node node_modules/typescript/bin/tsc --noEmit"
   },
   "pi": {
@@ -25,6 +25,7 @@
   },
   "files": [
     "hiraishi.ts",
+    "control.ts",
     "footer.ts",
     "policy.ts",
     "protocol.ts",

@@ -155,6 +155,29 @@ test('an append that throws after pi took the entry is not written again, and ev
   assert.deepEqual(onBranch(branch, recorded).map(item => item.text), ['commit', 'then push']);
 });
 
+test('only a person\'s unrecorded input is pending, and recording, idling or forgetting clears it', () => {
+  const s = session();
+  assert.equal(s.capture.unrecorded, false);
+  s.input('do not push');
+  s.input('extension input', { source: 'extension' });
+  s.input('rpc input', { source: 'rpc' });
+  s.input('delegated input', { delegated: true });
+  assert.equal(s.capture.unrecorded, true);
+  assert.deepEqual(s.capture.unrecordedTexts, ['do not push']);
+  s.save('do not push');
+  s.flush();
+  assert.equal(s.capture.unrecorded, false);
+  assert.deepEqual(s.capture.unrecordedTexts, []);
+  s.input('withdrawn input');
+  assert.equal(s.capture.unrecorded, true);
+  s.flush(true);
+  assert.equal(s.capture.unrecorded, false);
+  s.input('input on the old branch');
+  assert.equal(s.capture.unrecorded, true);
+  s.capture.forget();
+  assert.equal(s.capture.unrecorded, false);
+});
+
 test('an instruction keeps its first 4 KiB, cut between characters', () => {
   const s = session();
   const long = `a${'指'.repeat(2000)}`;

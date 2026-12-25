@@ -10,6 +10,7 @@ import { ARG_TYPE_MEANINGS, ARG_TYPES, byName, checkArgs, DEFAULT_TIMEOUT_SECOND
 import type { InstructionSet } from './instructions.ts';
 import { RUN_OUTPUT_BYTES, type ScriptRun } from './host-bridge.ts';
 import type { RouteWorker } from './route.ts';
+import { initialControl, isStopped, stoppedSince, type Control } from './control.ts';
 
 export const REQUEST_TOOL = 'hiraishi_request';
 const INVALID_EFFECT_TARGET = 'invalid-effect';
@@ -190,6 +191,7 @@ type Judgment = { decision: AuditorDecision; findings: string[]; instruction?: s
 type Answer = Judgment | { failure: AuditorFailure; attempts: number } | { cancelled: true };
 /** What a failed auditor call leaves behind: a refusal, a request that was not decided, or the caller's abort. */
 type FailureOutcome = { denied: string } | { unavailable: string } | { cancelled: true };
+type OffFailureOutcome = FailureOutcome | { modeOff: true };
 /** What this session used a destination for. No command text: the auditor sees whether it was used and when. Each runner
  * reports its own running total, so `base` is what the runners before the current one counted and `current` is the total of
  * the runner named by `epoch`; the numbers the auditor sees are their sum. */
@@ -595,15 +597,16 @@ export function installRequest(pi: ExtensionAPI, options: {
   instructions?: (ctx: ExtensionToolContext) => InstructionSet;
   /** Whether those instructions arrived from the parent session rather than being typed in this one. */
   fromParent?: () => boolean;
-  /** True while the user has stopped everything with /hiraishi off: no host operation starts. */
-  halted?: () => boolean;
-  /** How many times the user typed /hiraishi off: a run decided across an off does not start, even after an on. */
-  stops?: () => number;
+  /** Human input that has not been recorded as an instruction yet. A parent sends only the flag to a worker. */
+  pendingInstructions?: (ctx: ExtensionToolContext) => { pending: boolean; texts: string[] };
+  /** The user's current stop and mode decision. */
+  control?: () => Control;
   /** The route of this session: the children it started, or the parent that started it. */
   route?: () => RouteScreen;
   /** Runs a host operation's script on the host. Without it, a run is refused as unavailable. */
   run?: (script: string, run: { name: string; cwd: string; env: Record<string, string>; timeout: number }, signal?: AbortSignal) => Promise<ScriptRun>;
 }) {
+  const controlNow = () => options.control?.() ?? initialControl;
   const owns = (info: ToolInfo | undefined) => !!info && info.name === REQUEST_TOOL && info.parameters === parameters &&
     info.sourceInfo.source !== 'builtin' && info.sourceInfo.path === pi.getAllTools().find(tool => tool.name === 'read')?.sourceInfo.path;
 
@@ -649,9 +652,12 @@ export function installRequest(pi: ExtensionAPI, options: {
         };
         // A failure is a record, not a decision: the request is never given an allow, and the continuation dialog is
         // offered once per session, however often the auditor fails.
-        const auditorFailed = async (failure: AuditorFailure, attempts: number, target: string, subject: string, heading = '宛先'): Promise<FailureOutcome> => {
+        function auditorFailed(failure: AuditorFailure, attempts: number, target: string, subject: string, heading?: string): Promise<FailureOutcome>;
+        function auditorFailed(failure: AuditorFailure, attempts: number, target: string, subject: string, heading: string | undefined, offDuring: () => boolean): Promise<OffFailureOutcome>;
+        async function auditorFailed(failure: AuditorFailure, attempts: number, target: string, subject: string, heading = '宛先', offDuring?: () => boolean): Promise<OffFailureOutcome> {
           records?.auditor(target, failure, attempts);
           const failed = `The auditor could not judge ${subject} (${failure}).`;
+          if (offDuring?.()) return { modeOff: true };
           if (!canAsk) return { denied: `${failed} This session cannot ask the user, so it is refused. Do not repeat it.${toCaller}` };
           if (!shared.asked) {
             shared.asked = true;
@@ -664,9 +670,10 @@ export function installRequest(pi: ExtensionAPI, options: {
             }
             if (signal?.aborted) return { cancelled: true as const };
             shared.policy = choice === '監査役で再試行する' ? 'auditor' : choice === 'このセッションでは利用者のダイアログで受け持つ' ? 'user' : 'refuse';
+            if (offDuring?.()) return { modeOff: true };
           }
           return { unavailable: `${failed} The request was not decided; ask again later.` };
-        };
+        }
 
         // A definition for the dictionary of host operations. Neither the reason nor the conversation reaches the auditor,
         // and nothing about the network rules applies: the definition is judged on its own text.
@@ -830,8 +837,9 @@ export function installRequest(pi: ExtensionAPI, options: {
           if (!store || !options.run) return done('unavailable', 'This session cannot run host operations. Nothing ran.', 'no-dictionary', 'rules', 'rules');
           // /hiraishi off is the user's stop for everything that leaves the sandbox, so it covers runs too.
           const modeOff = () => done('denied', 'The user stopped everything with /hiraishi off, and that stops host operations too. Nothing ran. Do not ask for it again unless the user turns it back on with /hiraishi on.', 'mode-off', 'rules', 'rules');
-          if (options.halted?.()) return modeOff();
-          const stopsAtStart = options.stops?.();
+          const before = controlNow();
+          const offDuringRun = () => stoppedSince(before, controlNow());
+          if (offDuringRun()) return modeOff();
           const unreadable = (error: unknown) => done('unavailable', `The dictionary of host operations cannot be read (${(error as Error).message}), so nothing ran. Only the user can repair or remove ${store.file}.`, 'dictionary-unreadable', 'rules', 'rules');
           let dictionary;
           try { dictionary = await store.read(); } catch (error) { return unreadable(error); }
@@ -858,8 +866,8 @@ export function installRequest(pi: ExtensionAPI, options: {
           const held = options.instructions?.(ctx) ?? { items: [], omitted: 0 };
           // A refusal stands until the user types something new: the same run is not judged again to fish for an allow,
           // and a later instruction is judged afresh.
-          const instructionKey = (current: InstructionSet) => [current.omitted, current.items.length, current.items.at(-1)?.at ?? ''];
-          const runKey = JSON.stringify([reviewed.sha256, cwd, args, ...instructionKey(held)]);
+          const instructionKey = (current: InstructionSet) => JSON.stringify(current);
+          const runKey = JSON.stringify([reviewed.sha256, cwd, args, instructionKey(held)]);
           // The parents' write roots too: a host command child cannot write them, but the sandbox that started it could.
           const writable = [...new Set([judge.cwd, session.cwd, ...judge.config.readWrite, ...judge.config.maxReadWrite, ...session.config.readWrite,
             ...judge.config.parentWriteRoots ?? [], ...session.config.parentWriteRoots ?? []])]
@@ -879,11 +887,28 @@ export function installRequest(pi: ExtensionAPI, options: {
             let real;
             try { real = canonicalPath(cwd); } catch { real = undefined; }
             if (real !== cwd) return done('denied', `${cwd} now resolves to another directory. Nothing ran.`, 'cwd-changed', 'rules', 'rules');
-            if (options.halted?.() || options.stops?.() !== stopsAtStart) return modeOff();
+            if (offDuringRun()) return modeOff();
             if (decider === 'auditor') {
               const current: InstructionSet = options.instructions?.(ctx) ?? { items: [], omitted: 0 };
-              if (JSON.stringify(instructionKey(current)) !== JSON.stringify(instructionKey(held)))
+              if (instructionKey(current) !== instructionKey(held))
                 return done('denied', `The user's instructions changed while the run of ${name} was being decided. Nothing ran. Ask again so it is judged against the current instructions.`, 'instructions-changed', 'rules', 'rules');
+              const pending = options.pendingInstructions?.(ctx);
+              if (pending?.pending) {
+                const retry = options.route?.().parent?.status === 'connected' ? ', or ask again after its next instruction arrives' : '';
+                const text = options.fromParent?.()
+                  ? `The user typed a message in the session that started this one, and it has not arrived here as an instruction yet. Nothing ran. Do not repeat the request in a loop: report this to the session that started you${retry}.`
+                  : caller
+                    ? 'The user typed a message during this response that has not been read as an instruction yet. Nothing ran.'
+                    : 'The user typed a message during this response that has not been read as an instruction yet. Nothing ran. Ask again after it is recorded or discarded.';
+                if (caller) return done('denied', `${text}${toCaller}`, 'user-required', 'rules', 'rules');
+                if (!canAsk) return done('denied', text, 'instructions-changed', 'rules', 'rules');
+                const omitted = Math.max(0, pending.texts.length - 5);
+                return byUser('auditor', [], instruction, [
+                  '判断の材料:', '今の応答の間に打った文が、まだ指示として読まれていない',
+                  ...(omitted ? [`古い ${omitted} 件は省略`] : []),
+                  ...pending.texts.slice(-5).map(text => recordText(text, 300)),
+                ]);
+              }
             }
             const path = hostPath(writable);
             // With an empty PATH, bash looks a bare command up in the working directory, which the sandbox can write.
@@ -928,20 +953,23 @@ export function installRequest(pi: ExtensionAPI, options: {
             const shown = JSON.stringify(chars.slice(0, 200).join('')).replace(/ (?= )|[^\P{Z} ]|[\p{C}\p{M}]/gu, c => `\\u{${c.codePointAt(0)!.toString(16)}}`);
             return `- ${arg}(${reviewed.args[arg]}): ${shown}${chars.length > 200 ? `（全 ${chars.length} 文字のうち先頭 200 文字）` : ''}`;
           });
-          const byUser = async (stage: Stage, findings: readonly string[], instruction?: string, heading = '監査役の迷った点:'): Promise<Result> => {
+          const byUser = async (stage: Stage, findings: readonly string[], instruction?: string, notes: readonly string[] = [], heading = '監査役の迷った点:'): Promise<Result> => {
             const title = [
               `ホストの操作の実行: ${name}（ホストで、サンドボックスの外で動く）`, `説明: ${recordText(reviewed.description, DESCRIPTION_LIMIT)}`, `場所: ${cwd}`,
               ...(values.length ? ['引数:', ...values] : ['引数: なし']),
               ...(firstUse ? ['この場所で使うのは初めて'] : []),
               ...(instruction ? [`監査役が引いた指示: ${recordText(instruction, 300)}`] : []),
+              ...notes,
               ...(findings.length ? [heading, ...findings.slice(0, 5).map(finding => `- ${recordText(finding, 200)}`)] : []),
               `理由: ${recordText(reason, 300)}`, `スクリプト: ${reviewed.script.split('\n').length} 行、sha256 ${reviewed.sha256}（「${READ_SCRIPT}」で全文）`,
             ].join('\n');
             let answer: UserAnswer;
             // The user may never have read this script: the auditor alone may have admitted it. Reading it is not an answer.
             for (;;) {
+              if (offDuringRun()) return modeOff();
               answer = await askByDeadline(ctx, title, RUN_CHOICES, deadline, signal, records, 'operation-run');
               if (!('chosen' in answer) || answer.chosen !== READ_SCRIPT) break;
+              if (offDuringRun()) return modeOff();
               answer = await waitByDeadline(closing => readScript(ctx, name, reviewed.script, closing), deadline, signal, records, 'operation-script', 'read');
               if (!('chosen' in answer)) break;
             }
@@ -964,7 +992,7 @@ export function installRequest(pi: ExtensionAPI, options: {
             return done('denied', `The auditor is not asked in this session, so the run of ${name} is refused. Nothing ran. Do not repeat it.`, 'auditor-failure', 'auditor', 'rules');
           if (shared.policy === 'user') return canAsk ? byUser('user', []) : unsure('user', 'The auditor does not decide runs in this session.');
           // Nothing the user typed can ask for the run, so there is nothing for the auditor to weigh.
-          if (!held.items.length) return canAsk ? byUser('rules', ['このセッションには利用者の指示の記録がない（監査役には聞いていない）'], undefined, '判断の材料:') : unsure('rules', 'This session holds no instruction from the user.');
+          if (!held.items.length) return canAsk ? byUser('rules', ['このセッションには利用者の指示の記録がない（監査役には聞いていない）'], undefined, [], '判断の材料:') : unsure('rules', 'This session holds no instruction from the user.');
           const answer = await askSessionAuditor(RUN_INSTRUCTIONS, {
             request: 'run', name, description: reviewed.description, script: reviewed.script,
             args: Object.fromEntries(Object.entries(args).map(([arg, value]) => [arg, { type: reviewed.args[arg], value }])),
@@ -972,8 +1000,9 @@ export function installRequest(pi: ExtensionAPI, options: {
           });
           if ('cancelled' in answer) throw new Error('Hiraishi request cancelled');
           if ('failure' in answer) {
-            const failed = await auditorFailed(answer.failure, answer.attempts, name, `the run of ${name}`, '実行');
+            const failed = await auditorFailed(answer.failure, answer.attempts, name, `the run of ${name}`, '実行', offDuringRun);
             if ('cancelled' in failed) throw new Error('Hiraishi request cancelled');
+            if ('modeOff' in failed) return modeOff();
             if ('denied' in failed) return done('denied', failed.denied, 'auditor-failure', 'auditor', 'rules');
             return done('unavailable', failed.unavailable, 'auditor-failure', 'auditor', 'auditor');
           }
@@ -995,6 +1024,7 @@ export function installRequest(pi: ExtensionAPI, options: {
         if (command.kind === 'run') return await runOperation(command.name, command.args, command.marked, command.withDefinition);
         if (command.kind === 'define') return await defineOperation(command.name, command.definition, command.marked);
         const { effect, host, minutes, marker } = command;
+        const before = controlNow();
 
         const denied = (text: string, details: { reason: DenialReason; stage: Stage; decider: Decider }) => result('denied', text, { effect, host, ...details });
         const withNote = (outcome: Result, note: string) => ({ ...outcome, content: [{ type: 'text' as const, text: `${outcome.content[0]!.text} ${note}` }] });
@@ -1002,10 +1032,18 @@ export function installRequest(pi: ExtensionAPI, options: {
           records?.request(effect, host, { stage, decider, result: 'deny', reason: reasonText });
           return denied(text, { reason: reasonText, stage, decider });
         };
+        const offDuringRequest = () => stoppedSince(before, controlNow());
+        const modeOff = (atEntry = false) => deny(atEntry
+          ? 'The user has stopped everything with /hiraishi off. Nothing was granted. Ask again after the user turns it back on.'
+          : 'The user stopped everything with /hiraishi off while this request was being decided. Nothing was granted. Ask again after the user turns it back on with /hiraishi on.', 'mode-off', 'rules', 'rules');
+        if (offDuringRequest()) return modeOff(true);
+        // A session that is changing modes, failed or stopped takes no late grant, extension or quota add.
+        const requireReady = () => {
+          if (session.status !== 'ready') throw new Error('Hiraishi request cancelled: the sandbox was changing or had ended while this was being decided. The destination was not opened, and no expiry was changed. Ask again if it is still needed.');
+        };
         const grant = (stage: Stage, decider: Admitter) => {
-          // A subagent stopped while its caller's auditor was answering has nothing to hold the grant: the quota is not spent
-          // and no allow is recorded for it.
-          if (caller && session.status !== 'ready') throw new Error('Hiraishi request cancelled');
+          if (offDuringRequest()) return modeOff();
+          requireReady();
           const expiresAt = Date.now() + (minutes ?? DEFAULT_MINUTES) * 60_000;
           session.grantNetwork(host, expiresAt, effect, decider);
           // The quota counts the destinations the auditor admitted, once each; a user's allow is not the auditor's.
@@ -1039,6 +1077,7 @@ export function installRequest(pi: ExtensionAPI, options: {
 
         // The user decides an effect: allow makes the grant, and a refusal is remembered for the session.
         const userDecides = async (stage: Stage) => {
+          if (offDuringRequest()) return modeOff();
           // A send reaches this session's own user even in a host command child: that user is the one who answers here.
           const answer = await askByDeadline(ctx, dialogTitle(effect, host, session, reason), effect === 'send' ? SEND_CHOICES : GET_CHOICES,
             deadline, signal, records, effect === 'send' ? 'network-send' : 'network-get');
@@ -1121,9 +1160,10 @@ export function installRequest(pi: ExtensionAPI, options: {
             const answer = await askSessionAuditor(NETWORK_INSTRUCTIONS, payload);
             if ('cancelled' in answer) throw new Error('Hiraishi request cancelled');
             if ('failure' in answer) {
-              const failed = await auditorFailed(answer.failure, answer.attempts, host, `GET https://${host}/`);
+              const failed = await auditorFailed(answer.failure, answer.attempts, host, `GET https://${host}/`, '宛先', offDuringRequest);
               if ('cancelled' in failed) throw new Error('Hiraishi request cancelled');
-              if ('denied' in failed) outcome = deny(failed.denied, 'auditor-failure', 'auditor', 'rules');
+              if ('modeOff' in failed) outcome = modeOff();
+              else if ('denied' in failed) outcome = deny(failed.denied, 'auditor-failure', 'auditor', 'rules');
               else {
                 records?.request(effect, host, { stage: 'auditor', decider: 'auditor', result: 'unavailable', reason: 'auditor-failure' });
                 outcome = result('unavailable', failed.unavailable, { effect, host, reason: 'auditor-failure', stage: 'auditor', decider: 'auditor' });
@@ -1159,7 +1199,10 @@ export function installRequest(pi: ExtensionAPI, options: {
           const claim = recordText(reason, CLAIM_LIMIT);
           if (!claim)
             return refuse(`Extending GET https://${host}/ needs a reason: say what it is for and how long you will keep using it.`, 'extend-no-claim', 'rules', 'rules');
+          const off = () => refuse('The user stopped everything with /hiraishi off while the extension was being decided. The grant keeps its expiry.', 'mode-off', 'rules', 'rules');
           const apply = (stage: Stage, decider: Admitter) => {
+            if (offDuringRequest()) return off();
+            requireReady();
             // The deadline may have taken a while, so the expiry is counted from the moment the grant is made: from the
             // row's own expiry while it is in force, from now when it has run out.
             const extended = Math.min(MAX_TIME, Math.max(Date.now(), current) + extendMinutes * 60_000);
@@ -1173,6 +1216,7 @@ export function installRequest(pi: ExtensionAPI, options: {
           };
           const title = `通信: GET https://${host}/ の延長（+${extendMinutes}分、今の期限 ${row ? new Date(row.expiresAt).toISOString() : 'なし'}）\n場所: ${session.cwd}\n理由: ${recordText(reason, 300)}`;
           const byUser = async (stage: Stage) => {
+            if (offDuringRequest()) return off();
             const answer = await askByDeadline(ctx, title, EXTEND_CHOICES, deadline, signal, records, 'network-extend');
             if ('cancelled' in answer) throw new Error('Hiraishi request cancelled');
             if ('deadline' in answer) return refuse(deadlineText(deadlineMs), 'deadline', stage, 'user');
@@ -1189,8 +1233,9 @@ export function installRequest(pi: ExtensionAPI, options: {
           });
           if ('cancelled' in answer) throw new Error('Hiraishi request cancelled');
           if ('failure' in answer) {
-            const failed = await auditorFailed(answer.failure, answer.attempts, host, `extending GET https://${host}/`);
+            const failed = await auditorFailed(answer.failure, answer.attempts, host, `extending GET https://${host}/`, '宛先', offDuringRequest);
             if ('cancelled' in failed) throw new Error('Hiraishi request cancelled');
+            if ('modeOff' in failed) return off();
             if ('denied' in failed) return refuse(failed.denied, 'auditor-failure', 'auditor', 'rules');
             records?.extend(host, { stage: 'auditor', decider: 'auditor', result: 'unavailable', reason: 'auditor-failure', minutes: extendMinutes, expiresAt: current, extensions: state.extensions.get(host) ?? 0 });
             return result('unavailable', failed.unavailable, { effect, host, reason: 'auditor-failure', stage: 'auditor', decider: 'auditor' });
@@ -1221,7 +1266,10 @@ export function installRequest(pi: ExtensionAPI, options: {
           const claim = recordText(reason, CLAIM_LIMIT);
           if (!claim)
             return refuse(`Asking for more destinations needs a reason: say what they are for, which hosts are needed and how many.`, 'quota-no-claim', 'rules', 'rules');
+          const off = () => refuse('The user stopped everything with /hiraishi off while the quota add was being decided. The quota stays at its current limit.', 'mode-off', 'rules', 'rules');
           const apply = (stage: Stage, decider: Admitter) => {
+            if (offDuringRequest()) return off();
+            requireReady();
             addQuota(shared.quota, addHosts);
             records?.quota(workspace, { stage, decider, result: 'allow', reason: decider, requested: addHosts, added: addHosts, limit: shared.quota.limit });
             const note = `The auditor's quota now admits ${shared.quota.limit} destinations.`;
@@ -1236,6 +1284,7 @@ export function installRequest(pi: ExtensionAPI, options: {
             `宛先: GET https://${host}/`, '許可すると、この宛先にも GET を許します（監査役はこの宛先を判断していません）',
             `作業ディレクトリ: ${workspace}`, `理由: ${recordText(reason, 300)}`].join('\n');
           const byUser = async (stage: Stage) => {
+            if (offDuringRequest()) return off();
             const answer = await askByDeadline(ctx, title, QUOTA_CHOICES, deadline, signal, records, 'network-quota');
             if ('cancelled' in answer) throw new Error('Hiraishi request cancelled');
             if ('deadline' in answer) return refuse(deadlineText(deadlineMs), 'deadline', stage, 'user');
@@ -1253,8 +1302,9 @@ export function installRequest(pi: ExtensionAPI, options: {
           });
           if ('cancelled' in answer) throw new Error('Hiraishi request cancelled');
           if ('failure' in answer) {
-            const failed = await auditorFailed(answer.failure, answer.attempts, workspace, `adding ${addHosts} destinations`);
+            const failed = await auditorFailed(answer.failure, answer.attempts, workspace, `adding ${addHosts} destinations`, '宛先', offDuringRequest);
             if ('cancelled' in failed) throw new Error('Hiraishi request cancelled');
+            if ('modeOff' in failed) return off();
             if ('denied' in failed) return refuse(failed.denied, 'auditor-failure', 'auditor', 'rules');
             records?.quota(workspace, { stage: 'auditor', decider: 'auditor', result: 'unavailable', reason: 'auditor-failure', requested: addHosts, added: 0, limit: shared.quota.limit });
             return result('unavailable', failed.unavailable, { effect, host, reason: 'auditor-failure', stage: 'auditor', decider: 'auditor' });
@@ -1297,5 +1347,5 @@ export function installRequest(pi: ExtensionAPI, options: {
     ...(session.config.refusedDefinitions ?? []),
     ...[...stateFor(session).judged].filter(([, entry]) => entry.verdict !== 'unsure').map(([sha256]) => sha256),
   ])];
-  return { owns, noteUses, noteDenials, revoke, refusedDefinitions, screen: (session: SandboxSession, restore?: NetworkMode) => screenFor(session, stateFor(session), restore, options.operations, !!options.halted?.(), options.route?.()) };
+  return { owns, noteUses, noteDenials, revoke, refusedDefinitions, screen: (session: SandboxSession, restore?: NetworkMode) => screenFor(session, stateFor(session), restore, options.operations, isStopped(controlNow()), options.route?.()) };
 }

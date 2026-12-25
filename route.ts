@@ -15,13 +15,15 @@ export const FIRST_STATE_TIMEOUT_MS = 3_000;
 const ROUTE_RETRY_DELAY_MS = 100;
 const ROUTE_RETRY_LIMIT = 3;
 
-/** The state the parent holds and sends whole on every change: its off count and the user's instructions. */
-export interface RouteState { off: boolean; stops: number; instructions: InstructionSet }
+/** The state the parent holds and sends whole on every change: its off count, pending input flag and instructions. */
+export interface RouteState { off: boolean; stops: number; pending: boolean; instructions: InstructionSet }
 
 /** The route a child receives in `{grants}`: where to connect, and the token that names it. */
 export interface RouteAddress { socket: string; token: string }
 
 export interface RouteWorker { name: string; status: 'unconnected' | 'connected' | 'disconnected' }
+
+interface ServerConnection { name: string; offStops: number; failed: boolean }
 
 // Lines are split on the byte 0x0a, which never appears inside a multi-byte UTF-8 character, so buffering bytes and
 // decoding one whole line at a time keeps a character that arrives split across receives intact.
@@ -44,22 +46,24 @@ class LineBuffer {
   }
 }
 
-const stateLine = (state: RouteState) => `${JSON.stringify({ type: 'state', off: state.off, stops: state.stops, instructions: state.instructions })}\n`;
+const stateLine = (state: RouteState) => `${JSON.stringify({ type: 'state', off: state.off, stops: state.stops, pending: state.pending, instructions: state.instructions })}\n`;
 
 function parseState(value: unknown): RouteState {
   const fail = (): never => { throw new Error('Invalid route state'); };
   if (!value || typeof value !== 'object' || Array.isArray(value)) fail();
   const record = value as Record<string, unknown>;
-  if (Object.keys(record).some(key => !['type', 'off', 'stops', 'instructions'].includes(key)) || record.type !== 'state' || typeof record.off !== 'boolean' ||
-      typeof record.stops !== 'number' || !Number.isInteger(record.stops) || record.stops < 0) fail();
-  return { off: record.off as boolean, stops: record.stops as number, instructions: parseInstructionSet(record.instructions) };
+  if (Object.keys(record).some(key => !['type', 'off', 'stops', 'pending', 'instructions'].includes(key)) || record.type !== 'state' || typeof record.off !== 'boolean' ||
+      typeof record.stops !== 'number' || !Number.isInteger(record.stops) || record.stops < 0 || typeof record.pending !== 'boolean') fail();
+  return { off: record.off as boolean, stops: record.stops as number, pending: record.pending as boolean, instructions: parseInstructionSet(record.instructions) };
 }
 
 export interface RouteServerEvents {
   onConnect?: (name: string) => void;
   onDisconnect?: (name: string) => void;
-  /** A state with off: true and a new off count reached a child on this connection. */
+  /** A state with off: true and a new off count finished writing on this connection; the child need not have read it. */
   onOffSent?: (name: string) => void;
+  /** A send failed; the connection was destroyed and this is the only notification for it. */
+  onSendFailed?: (name: string) => void;
 }
 
 /**
@@ -72,9 +76,9 @@ export class RouteServer {
   private directory: string | undefined;
   private listening: Promise<string | undefined> | undefined;
   private ended = false;
-  private tokens = new Map<string, { name: string; socket: Socket | undefined; everConnected: boolean }>();
-  private connections = new Map<Socket, { name: string; offStops: number }>();
-  private held: RouteState = { off: false, stops: 0, instructions: { items: [], omitted: 0 } };
+  private tokens = new Map<string, { name: string; socket: Socket | undefined; everConnected: boolean; launchFailed: boolean; onConnected?: () => void }>();
+  private connections = new Map<Socket, ServerConnection>();
+  private held: RouteState = { off: false, stops: 0, pending: false, instructions: { items: [], omitted: 0 } };
   private line = stateLine(this.held);
   private readonly events: RouteServerEvents;
 
@@ -88,12 +92,12 @@ export class RouteServer {
    * Issue a token bound to a child's name, once the socket is listening. Resolves undefined when no route can be
    * created: a route that fails is not an error the child pays for — the child starts without one.
    */
-  async issue(name: string): Promise<RouteAddress | undefined> {
+  async issue(name: string, onConnected?: () => void): Promise<RouteAddress | undefined> {
     if (this.ended) return undefined;
     const socket = await this.listen();
     if (socket === undefined || this.ended) return undefined;
     const token = randomBytes(32).toString('hex');
-    this.tokens.set(token, { name, socket: undefined, everConnected: false });
+    this.tokens.set(token, { name, socket: undefined, everConnected: false, launchFailed: false, ...(onConnected ? { onConnected } : {}) });
     return { socket, token };
   }
 
@@ -148,14 +152,20 @@ export class RouteServer {
     return socketPath;
   }
 
-  /** Invalidate a token whose start failed before connecting. A running child keeps its route for the parent's off. */
+  /** Invalidate a token whose program did not start. A running child keeps its route for the parent's off. */
   revoke(token: string): void {
     const row = this.tokens.get(token);
     if (!row || row.everConnected) return;
     this.tokens.delete(token);
   }
 
-  /** Hold a new state and send it whole to every connected child. An unchanged state is not sent again. */
+  /** Keep a started program's token after failure or cancellation, hiding its row until a late child connects. */
+  retain(token: string): void {
+    const row = this.tokens.get(token);
+    if (row) row.launchFailed = true;
+  }
+
+  /** Hold a new state and send it whole to every connected child. A failed connection is dropped and is not retried. */
   setState(state: RouteState): void {
     const line = stateLine(state);
     if (line === this.line) return;
@@ -164,9 +174,9 @@ export class RouteServer {
     for (const [socket, connection] of this.connections) this.deliver(socket, connection);
   }
 
-  /** The children that hold a token: connected now, connected before, or never connected. */
+  /** The children that hold a token, excluding a failed start that has not connected yet. */
   children(): RouteWorker[] {
-    return [...this.tokens.values()].map(row => ({
+    return [...this.tokens.values()].filter(row => !row.launchFailed || row.everConnected).map(row => ({
       name: row.name,
       status: row.socket ? 'connected' : row.everConnected ? 'disconnected' : 'unconnected',
     }));
@@ -184,16 +194,32 @@ export class RouteServer {
       try { rmSync(this.directory, { recursive: true, force: true }); this.directory = undefined; } catch { /* the rest of the session stop must still run */ }
     }
     this.listening = undefined;
-    this.held = { off: false, stops: 0, instructions: { items: [], omitted: 0 } };
+    this.held = { off: false, stops: 0, pending: false, instructions: { items: [], omitted: 0 } };
     this.line = stateLine(this.held);
   }
 
-  private deliver(socket: Socket, connection: { name: string; offStops: number }): void {
-    socket.write(this.line);
-    if (this.held.off && this.held.stops !== connection.offStops) {
-      connection.offStops = this.held.stops;
-      this.events.onOffSent?.(connection.name);
-    }
+  private fail(socket: Socket, connection: ServerConnection): void {
+    if (this.ended || connection.failed) return;
+    connection.failed = true;
+    socket.destroy();
+    try { this.events.onSendFailed?.(connection.name); } catch {}
+  }
+
+  private deliver(socket: Socket, connection: ServerConnection): void {
+    if (this.ended || connection.failed) return;
+    if (socket.destroyed || !socket.writable) { this.fail(socket, connection); return; }
+    const line = this.line;
+    const held = this.held;
+    try {
+      socket.write(line, error => {
+        if (this.ended || connection.failed) return;
+        if (error) { this.fail(socket, connection); return; }
+        if (held.off && held.stops !== connection.offStops) {
+          connection.offStops = held.stops;
+          this.events.onOffSent?.(connection.name);
+        }
+      });
+    } catch { this.fail(socket, connection); }
   }
 
   private accept(socket: Socket): void {
@@ -222,10 +248,11 @@ export class RouteServer {
         row.everConnected = true;
         row.socket = socket;
         clearTimeout(timer);
-        const connection = { name: row.name, offStops: -1 };
+        const connection = { name: row.name, offStops: -1, failed: false };
         this.connections.set(socket, connection);
-        this.deliver(socket, connection);
+        row.onConnected?.();
         this.events.onConnect?.(row.name);
+        this.deliver(socket, connection);
       }
     });
     socket.on('close', () => {

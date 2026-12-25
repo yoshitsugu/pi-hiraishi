@@ -6,6 +6,7 @@ import type { ExtensionAPI, ExtensionToolContext, ToolInfo } from '@earendil-wor
 import { canonicalPath, ceilingViolations, exceedsNetworkCeiling, inheritedRefusals, INHERITED_DEFINITION_LIMIT, INHERITED_LIST_LIMIT, narrowerMode, networkRank, parseGrants, within, type Ceiling, type Config, type Grants, type HostCommand, type HostOperation, type NetworkMode } from './policy.ts';
 import type { Records } from './records.ts';
 import { INSTRUCTIONS_BUDGET, newest, type InstructionSet } from './instructions.ts';
+import { initialControl, isStopped, offSince, type Control } from './control.ts';
 // Linux caps one argv element at MAX_ARG_STRLEN (128 KiB); {grants} stays a little under it.
 const GRANTS_ARGUMENT_BYTES = 120 * 1024;
 
@@ -44,13 +45,12 @@ export interface HostOptions {
   records?: Records;
   /** The route to the parent session: the bridge alone writes it, issuing a token per child it starts. Undefined means no route: the child starts without one. */
   route?: {
-    issue(name: string, ctx: ExtensionToolContext): Promise<{ socket: string; token: string } | undefined>;
+    issue(name: string, ctx: ExtensionToolContext, onConnected?: () => void): Promise<{ socket: string; token: string } | undefined>;
     revoke(token: string): void;
+    retain(token: string): void;
   };
-  /** True while the user has stopped this session with /hiraishi off. */
-  halted?: () => boolean;
-  /** How many offs this session has issued: a start may not cross one while it waits. */
-  stops?: () => number;
+  /** The user's current stop and mode decisions. */
+  control?: () => Control;
   /** The route token this session received from its own parent, if it has one. */
   receivedToken?: () => string | undefined;
 }
@@ -385,8 +385,14 @@ const shownGrants = (preview: string): ApprovalGrants => {
 
 export function installHostBridge(pi: ExtensionAPI, options: HostOptions) {
   const exec = options.exec ?? defaultExec;
+  const controlNow = options.control ?? (() => initialControl);
   const records = options.records;
   const started = new Map<string, Set<string>>();
+  const trackedChildren = (command: string) => {
+    const tracked = started.get(command) ?? new Set<string>();
+    started.set(command, tracked);
+    return tracked;
+  };
   const running = new Set<AbortController>();
   // Runs are also kept apart, because `/hiraishi off` stops them and leaves the host commands alone.
   const runs = new Set<AbortController>();
@@ -464,8 +470,8 @@ export function installHostBridge(pi: ExtensionAPI, options: HostOptions) {
     return withInstructions;
   };
 
-  const substitute = async (template: string[], request: Request, operation: HostOperation, commandName: string, scope: HostScope, timeout: number, signal: AbortSignal | undefined, ctx: ExtensionToolContext, check: () => void, starting: boolean) => {
-    const stopsAtRequest = options.stops?.() ?? 0;
+  const substitute = async (template: string[], request: Request, operation: HostOperation, commandName: string, scope: HostScope, timeout: number, signal: AbortSignal | undefined, ctx: ExtensionToolContext, check: () => void, starting: boolean, onConnected: () => void) => {
+    const before = controlNow();
     const used = new Set(template.flatMap(entry => entry.match(/\{[a-z]+\}/g) ?? []));
     // Every placeholder is exactly one argv element, so a template means the same whatever program it runs.
     const values = new Map<string, string[]>();
@@ -523,7 +529,7 @@ export function installHostBridge(pi: ExtensionAPI, options: HostOptions) {
     const checkedPaths = [...new Set([...(cwd !== undefined ? [cwd] : []), ...(workspace !== undefined ? [workspace] : []), ...grantPaths(requested)])];
     // While the user has stopped the session, a child that asks for more network than the session has is refused
     // without a dialog: the child would start off anyway, so the answer would decide nothing.
-    if (networkBeyond && options.halted?.())
+    if (networkBeyond && isStopped(controlNow()))
       throw new Refused(`The session is stopped with /hiraishi off, so a child asking for network mode ${wantedNetwork} is refused without a dialog. Ask the user to turn the session on with /hiraishi on, then ask again.`);
     if (networkBeyond || cwdOutside) {
       if (!ctx.hasUI) {
@@ -560,11 +566,11 @@ export function installHostBridge(pi: ExtensionAPI, options: HostOptions) {
     let issued: { socket: string; token: string } | undefined;
     try {
       if (used.has('{grants}') && (starting || used.has('{hiraishi}'))) {
-        issued = await options.route?.issue(request.name ?? commandName, ctx);
+        issued = await options.route?.issue(request.name ?? commandName, ctx, onConnected);
         if (issued) issuedTokens.add(issued.token);
       }
       if (signal?.aborted) throw new Cancelled();
-      if ((options.stops?.() ?? 0) !== stopsAtRequest)
+      if (offSince(before, controlNow()))
         throw new Refused('An off was issued while the request was waiting; ask again.');
       // The request was made for the session as it was: a mode change while it waited, dialog or issue included,
       // means it now asks for something other than what was shown, so it goes back instead of starting the child.
@@ -641,14 +647,16 @@ export function installHostBridge(pi: ExtensionAPI, options: HostOptions) {
         const bin = canonicalPath(command.path);
         if (scope.writable.some(root => within(bin, canonicalPath(root)))) throw new Error(`Host command ${command.name} resolves inside a writable grant: ${bin}`);
         const timeout = Math.min(p.timeoutSeconds ?? operation.timeoutSeconds ?? 120, operation.timeoutSeconds ?? 3600);
-        const tracked = started.get(command.name) ?? new Set<string>();
         const usesName = used.has('{name}');
         const { argv, issued } = await substitute(operation.argv, p, operation, command.name, scope, timeout, signal, ctx, () => {
+          const tracked = trackedChildren(command.name);
           if (usesName && command.starts && operation.name !== command.starts && (!p.name || !tracked.has(p.name)))
             throw new Error(`Unknown child ${p.name}. This bridge only controls children it started.`);
           if (usesName && command.starts === operation.name && p.name && tracked.has(p.name))
             throw new Error(`A child named ${p.name} already exists for ${command.name}.`);
-        }, command.starts === operation.name);
+        }, command.starts === operation.name, () => {
+          if (usesName && command.starts === operation.name && p.name) trackedChildren(command.name).add(p.name);
+        });
         let outcome: { output: string; failed: boolean; aborted?: boolean };
         try {
           outcome = await spawn(bin, argv, timeout, '/', command.env, signal);
@@ -656,18 +664,15 @@ export function installHostBridge(pi: ExtensionAPI, options: HostOptions) {
           if (issued) options.route?.revoke(issued.token);
           throw error;
         }
-        // Revoke a start that failed before connecting; a child already running keeps its route for the parent's off.
-        if (issued && (outcome.failed || outcome.aborted)) options.route?.revoke(issued.token);
+        // A failed or cancelled launch keeps its token because startup may have begun even when the outcome is uncertain, so a late child can still connect.
+        if (issued && (outcome.failed || outcome.aborted)) options.route?.retain(issued.token);
         // A use of a registered operation is recorded with how it ended; a program that does not exist shows as failed.
         records?.grant('host-command', `${command.name} ${operation.name}`, { usesName, status: outcome.aborted ? 'cancelled' : outcome.failed ? 'failed' : 'complete' });
         // Redact before clipping: a child's output can echo its argv, token included, from any operation.
         const text = redact(outcome.output || `${command.name} ${operation.name} finished without output.`);
         if (outcome.aborted) return result('cancelled', 'Host command cancelled.');
         if (outcome.failed) return result('failed', clip(text));
-        if (usesName && command.starts === operation.name && p.name) {
-          tracked.add(p.name);
-          started.set(command.name, tracked);
-        }
+        if (usesName && command.starts === operation.name && p.name) trackedChildren(command.name).add(p.name);
         return result('complete', clip(text));
       } catch (error) {
         const message = redact(error instanceof Cancelled ? 'Host command cancelled.' : String((error as Error).message)).slice(0, 4000);
