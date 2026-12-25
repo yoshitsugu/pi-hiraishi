@@ -5,7 +5,7 @@ import {
   createReadToolDefinition, createWriteToolDefinition, createEditToolDefinition, createBashToolDefinition, getAgentDir,
   type ExtensionAPI, type ExtensionContext, type ExtensionToolContext, type ToolDefinition,
 } from '@earendil-works/pi-coding-agent';
-import { canonicalPath, ceilingOf, ceilingViolations, configuredNetwork, isNetworkMode, loadConfig, mergeGrants, NETWORK_DENIAL_GUIDANCE, ObsoleteSettingError, parseGrants, restrictGrants, startedByCaller, within, type Config, type FileConfig, type NetworkMode, type ParentRoute } from './policy.ts';
+import { canonicalPath, ceilingOf, ceilingViolations, configuredNetwork, isNetworkMode, loadConfig, mergeGrants, NETWORK_DENIAL_GUIDANCE, ObsoleteSettingError, parseGrants, restrictGrants, isLoadedFrom, startedByCaller, within, type Config, type FileConfig, type NetworkMode, type ParentRoute } from './policy.ts';
 import { SandboxSession } from './session.ts';
 import { attachRefusalNotes, createOperations } from './tools.ts';
 import { installSubagent } from './subagent.ts';
@@ -22,6 +22,11 @@ import { connectRoute, RouteServer, type RouteConnection, type RouteState } from
 
 // The session log is where the judgment record lives, so a log the sandbox could rewrite has to end the session.
 class SessionLogError extends Error {}
+
+// Marks the log of a session that ran with --hiraishi-grants. Neither the command pi gives a terminal to resume a session nor
+// `pi --session` carries the flag, and without it the session would run with the configuration's permissions.
+const GRANTS_ENTRY = 'hiraishi-started-with-grants';
+const isGrantsMark = (entry: { type: string; customType?: string }) => entry.type === 'custom' && entry.customType === GRANTS_ENTRY;
 
 /**
  * Run one tool body and attach the refusals that belonged to no single command. A file tool has nowhere to print them
@@ -94,10 +99,10 @@ export default function hiraishi(pi: ExtensionAPI) {
   let routeStatus: 'connected' | 'disconnected' | undefined;
   const parentOffRecovery = () => routeStatus === 'connected'
     ? '親のセッションが off の間は、/hiraishi on とモード名は断られます。親が on になるまで待ってください。'
-    : '親との経路につながっていないので、この作業者では戻せません。戻すには pi を再起動してください。';
+    : '親との経路につながっていないので、この作業者では戻せません。戻すには、親からこの作業者を起動し直してください。';
   // The parent typed human input that it has not recorded yet. The text itself never travels on the route.
   let parentPending = false;
-  const parentPendingWarning = 'Hiraishi: 親で打たれた文が届かないまま、経路が切れました。監査役だけの許可では実行しません。親がまだ動いていれば、この作業者で /new か /reload をするとつなぎ直せます。つながらなければ、この作業者を起動し直してください。';
+  const parentPendingWarning = 'Hiraishi: 親で打たれた文が届かないまま、経路が切れました。監査役だけの許可では実行しません。親がまだ動いていれば、この作業者で /new か /reload をするとつなぎ直せます。つながらなければ、親からこの作業者を起動し直してください。';
   // The last parent off count issued here. An instructions-only state with the same count is not another off.
   let parentOffStops = -1;
   // Set once the session has ended: no new route server is created for a child started from a finished session.
@@ -149,7 +154,7 @@ export default function hiraishi(pi: ExtensionAPI) {
   const schemas = new Map<string, object>();
   const owns = (name: string) => {
     const info = pi.getAllTools().find(tool => tool.name === name);
-    return !!info && info.parameters === schemas.get(name) && info.sourceInfo.path === sourcePath;
+    return !!info && info.parameters === schemas.get(name) && isLoadedFrom(info.sourceInfo.path, sourcePath);
   };
   const currentSession = (ctx: ExtensionContext) => {
     if (!session || session.status !== 'ready') throw new Error(session ? `Hiraishi sandbox ${session.status}: ${session.failureReason}` : error);
@@ -281,7 +286,7 @@ export default function hiraishi(pi: ExtensionAPI) {
     let choice: string | undefined;
     try {
       choice = await ctx.ui.select(`Hiraishi permission request exceeds the session ceiling (maxNetworkMode: ${baseline.maxNetworkMode})\nRequested: ${requested}\nViolations:\n${listed}`,
-        ['Allow requested permissions', 'Start with baseline permissions', 'Refuse to start']);
+        ['Allow requested permissions', 'Start with baseline permissions', 'Refuse to start'], { blockedKind: 'permission' });
     } finally {
       // The dialog is recorded once, answered or not.
       records.dialog('session-grants', choice ?? 'none', Date.now() - asked);
@@ -447,6 +452,9 @@ export default function hiraishi(pi: ExtensionAPI) {
     }
     return stop(reason !== undefined && reason !== 'quit');
   });
+  const hasGrantsMark = (ctx: ExtensionContext) => sessionLog !== undefined && ctx.sessionManager.getEntries().some(isGrantsMark);
+  // A flag that is not JSON is a typing mistake: it must not mark an ordinary session for good.
+  const flagMarks = () => { if (!callerStarted()) return false; try { JSON.parse(pi.getFlag('hiraishi-grants') as string); return true; } catch { return false; } };
   const start = async (ctx: ExtensionContext) => {
     takeStartOff();
     acceptStartOff = false;
@@ -468,8 +476,6 @@ export default function hiraishi(pi: ExtensionAPI) {
       if (session) throw new Error('A Hiraishi session is already active');
       // Every CLI flag is read here: pi registers the extension's flags after the factory returns, and the command line
       // values arrive with the session.
-      const baseline = loadConfig(configPath);
-      hostBaseline = baseline;
       // The record is attached before anything else can ask the user or decide anything, so those decisions are in it.
       // A context without the session-log API is a session without a log: nothing to write to and nothing to protect.
       sessionLog = typeof ctx.sessionManager?.getSessionFile === 'function' ? ctx.sessionManager.getSessionFile() : undefined;
@@ -486,6 +492,11 @@ export default function hiraishi(pi: ExtensionAPI) {
           throw recordError;
         }
       });
+      // Before anything that can fail: a session whose start fails keeps its conversation, and can be resumed.
+      if (!callerStarted() && hasGrantsMark(ctx)) throw new Error('This session ran with --hiraishi-grants and was opened without the flag, so its tools stay unavailable instead of running without what the flag set. Start pi with the flag again, start the work again from the parent session if it had one, or use /new or /resume for a session of your own');
+      if (flagMarks() && sessionLog !== undefined && !hasGrantsMark(ctx)) pi.appendEntry(GRANTS_ENTRY, {});
+      const baseline = loadConfig(configPath);
+      hostBaseline = baseline;
       // A session a caller started (host command children) carries its grants on the command line. That is the one
       // signal that survives into the child process; in-process children are made with `delegated` already set.
       const delegated = callerStarted();
@@ -541,7 +552,7 @@ export default function hiraishi(pi: ExtensionAPI) {
             parentOffStops = remembered.stops;
             applyOff(ctx, 'parent');
             records.grant('network-mode', 'off', { command: 'off', via: 'parent', stopped: 0 });
-            notice = 'Hiraishi: 親との経路につなげませんでした。親が off だったため、このセッションも off で起動します。戻すには pi を再起動してください。';
+            notice = 'Hiraishi: 親との経路につなげませんでした。親が off だったため、このセッションも off で起動します。戻すには、親からこの作業者を起動し直してください。';
           }
           routeWarning(ctx, notice);
           if (remembered?.pending) routeWarning(ctx, parentPendingWarning);
@@ -566,7 +577,7 @@ export default function hiraishi(pi: ExtensionAPI) {
       error = String((e as Error).message);
       notify(ctx, `Hiraishi unavailable: ${error}`, 'error');
       if (refused && !ctx.hasUI) {
-        // Only a refused permission request ends the process; other startup failures keep the session with tools unavailable.
+        // Print and JSON modes ignore this: pi answers the prompt with the tools unavailable.
         ctx.shutdown();
         return;
       }
@@ -612,7 +623,17 @@ export default function hiraishi(pi: ExtensionAPI) {
   };
   pi.on('message_start', (event, ctx) => { if (event.message.role === 'assistant') flushInstructions(ctx, false); });
   pi.on('agent_end', (_event, ctx) => flushInstructions(ctx, !ctx.hasPendingMessages()));
-  pi.on('session_start', (_event, ctx) => start(ctx));
+  pi.on('session_start', (_event, ctx) => {
+    // Resolves the path pi reports while it still leads here, before an update can move it.
+    for (const name of schemas.keys()) owns(name);
+    return start(ctx);
+  });
+  // /fork and /clone copy one branch, which may lack the mark, into a session that would start with tools.
+  pi.on('session_before_fork', (_event, ctx) => {
+    if (flagMarks() || !hasGrantsMark(ctx)) return;
+    ctx.ui.notify('Hiraishi: this session ran with --hiraishi-grants, so it cannot be copied without a valid flag. Start pi with the flag again, or use /new or /resume', 'error');
+    return { cancel: true };
+  });
   pi.on('session_tree', (_event, ctx) => {
     capture.forget();
     change({ type: 'moved' }, ctx);
@@ -820,7 +841,7 @@ export default function hiraishi(pi: ExtensionAPI) {
     const restore = session ? shownRestoreMode() : undefined;
     ctx.ui.notify(restore
       ? 'Hiraishi: 親のセッションは on になりました。このセッションは off のままです。/hiraishi on で元のモードに戻せます。'
-      : 'Hiraishi: 親のセッションは on になりました。このセッションは off のままです。戻るモードがないため、戻すにはこの作業者を起動し直してください。', 'info');
+      : 'Hiraishi: 親のセッションは on になりました。このセッションは off のままです。戻るモードがないため、戻すには、親からこの作業者を起動し直してください。', 'info');
   };
   // A closed connection changes nothing: the session keeps the state it had when the connection closed, and a
   // prohibition that was in force stays in force.

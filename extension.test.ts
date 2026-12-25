@@ -1,6 +1,9 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from 'node:fs';
+import { dirname } from 'node:path';
+import { parseArgs } from './node_modules/@earendil-works/pi-coding-agent/dist/cli/args.js';
+import { getProgramResumeCommand } from './node_modules/@earendil-works/pi-coding-agent/dist/modes/interactive/interactive-mode.js';
 import hiraishi, { executed, noteRefusal } from './hiraishi.ts';
 import { Records } from './records.ts';
 import { onBranch, recordedInProcess } from './instructions.ts';
@@ -34,6 +37,25 @@ function harness(flags: Record<string, string | boolean> = {}, session: { file?:
   hiraishi(pi);
   return { handlers, tools, commands, notices, ctx, flagDefs, flagValues, counters, entries, branch, failing };
 }
+test('a terminal resume command keeps extension resources but not Hiraishi grants', () => {
+  const root = mkdtempSync('/tmp/hiraishi-resume-command-');
+  try {
+    const file = `${root}/session.jsonl`;
+    writeFileSync(file, '');
+    const parsed = parseArgs(['-e', './hiraishi.ts', '--hiraishi-grants', '{"networkMode":"off"}']);
+    const manager = {
+      isPersisted: () => true, getSessionFile: () => file, getCustomSessionDir: () => undefined,
+      getSessionDir: () => dirname(file), getSessionId: () => 'session', getCwd: () => process.cwd(),
+    } as any;
+    const command = getProgramResumeCommand(manager, parsed.resumeFlags);
+    assert(command);
+    assert.deepEqual(parsed.resumeFlags, ['-e', './hiraishi.ts']);
+    assert(command.argv.includes('-e'));
+    assert(!command.argv.includes('--hiraishi-grants'));
+    assert(!command.argv.some(argument => argument.includes('networkMode')));
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
 test('a file tool result takes the refusals that belonged to no command, and a failed call keeps them in its error', async () => {
   const body = { content: [{ type: 'text' as const, text: 'file body' }], details: { status: 'ok' } };
   const noted = await executed('read', async () => body, () => '[Hiraishi: refused]');
@@ -59,7 +81,9 @@ test('extension replaces all basic tools and exposes network changes only as a h
   assert(!h.tools.has('hiraishi_review'));
   assert(!h.tools.has('hiraishi-network'));
   for(const event of ['session_shutdown','session_start','session_tree','user_bash']) assert(h.handlers.has(event));
-  for(const event of ['session_before_switch','session_before_fork','session_before_tree']) assert(!h.handlers.has(event));
+  for(const event of ['session_before_switch','session_before_tree']) assert(!h.handlers.has(event));
+  assert.equal(h.handlers.get('session_before_fork')({},h.ctx),undefined);
+  assert.deepEqual(h.notices,[]);
 });
 test('missing session blocks custom tools and direct basic tool calls, including user shell', async () => {
   const h=harness();
@@ -84,12 +108,13 @@ test('CLI grants add to the baseline, respect maxNetworkMode, and ask only when 
   const old=process.env.HIRAISHI_CONFIG;process.env.HIRAISHI_CONFIG=`${root}/config`;
   writeFileSync(process.env.HIRAISHI_CONFIG,JSON.stringify({ networkMode: 'off', maxNetworkMode: 'http-get', readOnly: [`${root}/docs`] }));
   const asked: string[] = [];
+  const kinds: (string | undefined)[] = [];
   try {
     const h0=harness();assert(h0.flagDefs.has('hiraishi-grants'));
     let h=harness({ 'hiraishi-grants': JSON.stringify({ networkMode: 'http-all' }) });
-    h.ctx.hasUI=true;h.ctx.ui.select=async (title:string)=>{asked.push(title);return 'Refuse to start';};
+    h.ctx.hasUI=true;h.ctx.ui.select=async (title:string,_choices:string[],options?:{blockedKind?:string})=>{asked.push(title);kinds.push(options?.blockedKind);return 'Refuse to start';};
     await h.handlers.get('session_start')({},h.ctx);
-    assert.equal(asked.length,1);assert.match(asked[0]!,/session ceiling/);assert.match(asked[0]!,/http-all exceeds the session ceiling http-get/);
+    assert.equal(asked.length,1);assert.deepEqual(kinds,['permission']);assert.match(asked[0]!,/session ceiling/);assert.match(asked[0]!,/http-all exceeds the session ceiling http-get/);
     assert(h.notices.some(s=>s.includes('refused')));
     assert.equal(h.counters.shutdowns,0);
     await h.handlers.get('session_shutdown')();

@@ -5,6 +5,7 @@ import { installHostBridge, runBash, RUN_OUTPUT_BYTES, HOST_TOOL, renderApproval
 import { canonicalPath, INHERITED_DEFINITION_LIMIT, INHERITED_LIST_LIMIT, mergeGrants, parseGrants, validateConfig, type Config, type HostCommand, type NetworkMode } from './policy.ts';
 import { Records } from './records.ts';
 import type { ExtensionAPI, ExtensionToolContext } from '@earendil-works/pi-coding-agent';
+import { throughPi } from './pipeline-fixture.ts';
 import { newest, type InstructionSet } from './instructions.ts';
 import { initialControl, type Control } from './control.ts';
 
@@ -25,7 +26,7 @@ const commands: HostCommand[] = [
 ];
 
 interface Harness {
-  calls: { bin: string; args: string[]; timeout: number; env?: string[] }[]; ctx: ExtensionToolContext;
+  calls: { bin: string; args: string[]; timeout: number; env?: string[] }[]; ctx: ExtensionToolContext; definition: any;
   setFailed(value: boolean): void; setAborted(value: boolean): void; setSessionMode(mode: NetworkMode): void; reset(): void;
   run(input: Record<string, unknown>, signal?: AbortSignal): Promise<{ details: { status: string }; content: { text: string }[] }>;
   runOperation: ReturnType<typeof installHostBridge>['runOperation'];
@@ -79,6 +80,7 @@ function harness(configured: HostCommand[], roots: string[], options: { baseline
   return {
     calls,
     ctx,
+    definition: tools.get(HOST_TOOL),
     setFailed: (value: boolean) => { failed = value; },
     setAborted: (value: boolean) => { abortedAfterStart = value; },
     setSessionMode: (mode: NetworkMode) => { sessionMode = mode; },
@@ -1462,6 +1464,56 @@ test('a request without a body is refused as an input error, not as an exception
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
 
+test('hiraishi_host refuses meaning-changing conversions before execution', async t => {
+  const { root, roots, baseline } = setup();
+  try {
+    const cases: { name: string; input: unknown; error: string }[] = [
+      { name: 'a fractional integer number', input: { command: 'hc', operation: 'read', name: 'fix', lines: 1.5 }, error: 'Invalid lines: expected an integer' },
+      { name: 'a fractional integer string', input: { command: 'hc', operation: 'read', name: 'fix', lines: '1.5' }, error: 'Invalid lines: expected an integer' },
+      { name: 'a fractional timeout', input: { command: 'hc', operation: 'list', timeoutSeconds: 1.5 }, error: 'Invalid timeoutSeconds: expected an integer' },
+      { name: 'an empty string for a number', input: { command: 'hc', operation: 'read', name: 'fix', lines: '' }, error: 'Invalid lines: expected an integer' },
+      { name: 'a word for a number', input: { command: 'hc', operation: 'read', name: 'fix', lines: 'true' }, error: 'Invalid lines: expected an integer' },
+      { name: 'a boolean for a number', input: { command: 'hc', operation: 'read', name: 'fix', lines: false }, error: 'Invalid lines: expected an integer' },
+      { name: 'null in a required field', input: { command: null, operation: 'list' }, error: 'Invalid command: expected a string, not null' },
+    ];
+    for (const item of cases) await t.test(item.name, async () => {
+      const h = harness(commands, roots, { baseline });
+      const outcome = await throughPi(h.definition, h.ctx, item.input);
+      assert.equal(outcome.isError, true, JSON.stringify(outcome));
+      assert.ok(outcome.result.content[0].text.includes(item.error), outcome.result.content[0].text);
+      assert.equal(h.calls.length, 0, 'the host binary is not called');
+    });
+    await t.test('broken JSON keeps the pi validation error', async () => {
+      const h = harness(commands, roots, { baseline });
+      const outcome = await throughPi(h.definition, h.ctx, {}, 'Unexpected token } in JSON');
+      assert.equal(outcome.isError, true);
+      assert.equal(outcome.result.content[0].text, 'Invalid arguments for tool "hiraishi_host": Unexpected token } in JSON');
+      assert.equal(h.calls.length, 0);
+    });
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test('hiraishi_host runs a start and a read with the values pi converted', async () => {
+  const { root, roots, baseline } = setup();
+  try {
+    const direct = harness(commands, roots, { baseline });
+    const piped = harness(commands, roots, { baseline });
+    const child = { command: 'hc', operation: 'run', name: '123', cwd: `${root}/workspace`, task: 'Fix the test', grants: JSON.stringify({ networkMode: 'http-get' }) };
+    const steps = [
+      { typed: child, sent: { ...child, name: 123, lines: null, timeoutSeconds: null } },
+      { typed: { command: 'hc', operation: 'read', name: '123', lines: 40 }, sent: { command: 'hc', operation: 'read', name: 123, lines: '40', cwd: null, timeoutSeconds: null } },
+    ];
+    for (const { typed, sent } of steps) {
+      const expected = await direct.run(typed);
+      const outcome = await throughPi(piped.definition, piped.ctx, sent);
+      assert.equal(outcome.result.details.status, 'complete', JSON.stringify(outcome));
+      assert.deepEqual(outcome.result.content, expected.content);
+    }
+    assert.equal(piped.calls.length, 2);
+    assert.deepEqual(piped.calls, direct.calls);
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
 // The runner of host operations, with real bash: what the reviewed script sees, and what it leaves behind.
 const scriptRoot = () => mkdtempSync('/tmp/hiraishi-run-');
 const runIn = (cwd: string, script: string, env: Record<string, string> = {}, timeout = 10, signal = new AbortController().signal) =>
@@ -1503,10 +1555,10 @@ test('a run returns the end of a long output and is stopped at its limit with wh
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
 
-// Gone, or a zombie that only waits for whoever adopted it to reap it: either way it runs nothing any more. A zombie still
+// Gone, or a zombie (Z) being reaped (X) by whoever adopted it: either way it runs nothing any more. A zombie still
 // answers kill(pid, 0), so this reads /proc, and the tests that use it run on Linux only, as the sandbox does.
 async function gone(pid: number) {
-  const running = () => { try { return !/^State:\s+Z/m.test(readFileSync(`/proc/${pid}/status`, 'utf8')); } catch { return false; } };
+  const running = () => { try { return !/^State:\s+[ZX]/m.test(readFileSync(`/proc/${pid}/status`, 'utf8')); } catch { return false; } };
   for (let i = 0; i < 60 && running(); i++) await new Promise(resolve => setTimeout(resolve, 50));
   return !running();
 }
@@ -1650,7 +1702,10 @@ test('the route stays out of the approval dialog, in both the summary and the de
   const { root, roots, baseline } = setup();
   const token = 't'.repeat(64);
   const titles: string[] = [];
-  const ctx = { hasUI: true, ui: { select: async (title: string) => { titles.push(title); return titles.length === 1 ? '詳細' : '拒否'; } } } as unknown as ExtensionToolContext;
+  const kinds: (string | undefined)[] = [];
+  const ctx = { hasUI: true, ui: { select: async (title: string, _choices: string[], options?: { blockedKind?: string }) => {
+    titles.push(title); kinds.push(options?.blockedKind); return titles.length === 1 ? '詳細' : '拒否';
+  } } } as unknown as ExtensionToolContext;
   try {
     const h = harness(commands, roots, {
       baseline, sessionMode: 'off', ctx,
@@ -1660,6 +1715,7 @@ test('the route stays out of the approval dialog, in both the summary and the de
     const outcome = await h.run({ command: 'hc', operation: 'run', name: 'fix', cwd: `${root}/workspace`, task: 't', grants: JSON.stringify({ networkMode: 'http-get' }) });
     assert.equal(outcome.details.status, 'blocked');
     assert.equal(titles.length, 2, 'the summary and the details were both shown');
+    assert.deepEqual(kinds, ['permission', 'permission']);
     for (const title of titles) {
       assert.equal(title.includes(token), false, 'the token is not in the dialog');
       assert.equal(title.includes('/tmp/hiraishi-route-test/route.sock'), false, 'the socket is not in the dialog');

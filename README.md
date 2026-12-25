@@ -14,7 +14,7 @@ Filesystem and HTTP isolation for pi, powered by [Anthropic Sandbox Runtime](htt
 
 ## Install
 
-Requires Linux (x86-64 or ARM64), Node.js 22.19+, pi 1.4.x, bubblewrap, socat and ripgrep, with working user namespaces. SRT is pinned to 0.0.81.
+Requires Linux (x86-64 or ARM64), Node.js 22.19+, pi 1.11.x, bubblewrap, socat and ripgrep, with working user namespaces. SRT is pinned to 0.0.81.
 
 ```sh
 pi install git:github.com/yoshitsugu/pi-hiraishi
@@ -62,7 +62,7 @@ Apply changes with a new session or `/reload`. After updating Hiraishi, also `/r
 
 ## Tools
 
-`read`, `write`, `edit`, `bash` and the `!` / `!!` commands run in the same sandbox.
+`read`, `write`, `edit`, `bash` and the `!` / `!!` commands run in the same sandbox. `read` and `edit` use the file name exactly as written: pi's search for similar spellings (accents, quotes, Unicode spaces) does not apply, because the sandbox cannot always tell a missing file from a hidden one.
 Custom tools that are not adapted are refused.
 
 - Files are limited to 32 MiB.

@@ -2,8 +2,9 @@ import { execFile, spawn as spawnProcess } from 'node:child_process';
 import { statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { isAbsolute } from 'node:path';
+import { checkArgumentShapes, type ArgumentSchema } from './argument-shapes.ts';
 import type { ExtensionAPI, ExtensionToolContext, ToolInfo } from '@earendil-works/pi-coding-agent';
-import { canonicalPath, ceilingViolations, exceedsNetworkCeiling, inheritedRefusals, INHERITED_DEFINITION_LIMIT, INHERITED_LIST_LIMIT, narrowerMode, networkRank, parseGrants, within, type Ceiling, type Config, type Grants, type HostCommand, type HostOperation, type NetworkMode } from './policy.ts';
+import { canonicalPath, ceilingViolations, exceedsNetworkCeiling, inheritedRefusals, INHERITED_DEFINITION_LIMIT, INHERITED_LIST_LIMIT, narrowerMode, networkRank, parseGrants, isLoadedFrom, within, type Ceiling, type Config, type Grants, type HostCommand, type HostOperation, type NetworkMode } from './policy.ts';
 import type { Records } from './records.ts';
 import { INSTRUCTIONS_BUDGET, newest, type InstructionSet } from './instructions.ts';
 import { initialControl, isStopped, offSince, type Control } from './control.ts';
@@ -72,7 +73,7 @@ const parameters = {
     lines: { type: 'integer', minimum: 0, maximum: 2000, description: 'Value for {lines}.' },
     timeoutSeconds: { type: 'integer', minimum: 1, maximum: 300, description: 'Wall-clock limit for the call; also substitutes {timeout}.' },
   },
-};
+} satisfies ArgumentSchema;
 const result = (status: string, text: string) => ({ content: [{ type: 'text' as const, text }], details: { status } });
 const clip = (text: string) => text.length > outputLimit ? text.slice(0, outputLimit) + '\n[Output truncated at 32,000 characters.]' : text;
 const unique = (paths: string[]) => [...new Set(paths.map(canonicalPath))];
@@ -284,7 +285,7 @@ export function renderApprovalDetail(input: ApprovalInput): string[] {
 }
 
 const askApproval = async (ctx: ExtensionToolContext, input: ApprovalInput, signal?: AbortSignal): Promise<string | undefined> => {
-  const options = signal ? { signal } : undefined;
+  const options = { ...(signal ? { signal } : {}), blockedKind: 'permission' as const };
   for (;;) {
     const choice = await ctx.ui.select(renderApproval(input).join('\n'), approvalChoices(input), options);
     if (choice !== '詳細') return choice;
@@ -407,7 +408,7 @@ export function installHostBridge(pi: ExtensionAPI, options: HostOptions) {
     return out;
   };
   const owns = (info: ToolInfo | undefined) => !!info && info.name === HOST_TOOL &&
-    info.parameters === parameters && info.sourceInfo.path === options.hiraishiPath && info.sourceInfo.source !== 'builtin';
+    info.parameters === parameters && isLoadedFrom(info.sourceInfo.path, options.hiraishiPath) && info.sourceInfo.source !== 'builtin';
 
   // The child reads its own config baseline, so every delegated grant is intersected with it and rewritten as an exact
   // set. That keeps the child inside this session even when the caller used replace, and it never widens the ceiling.
@@ -627,7 +628,7 @@ export function installHostBridge(pi: ExtensionAPI, options: HostOptions) {
   const stopRuns = () => { for (const controller of runs) controller.abort(); };
 
   pi.registerTool({
-    name: HOST_TOOL, label: 'Host command', parameters, executionMode: 'sequential',
+    name: HOST_TOOL, label: 'Host command', parameters, prepareArguments: (input: unknown) => checkArgumentShapes(input, parameters) as any, executionMode: 'sequential',
     description: 'Run a host command that the Hiraishi configuration explicitly allows, with fixed argv templates. Each operation maps typed arguments onto placeholders such as {name}, {cwd} or {grants}; the model cannot choose the binary, add flags or use a shell, and task text cannot start with - or @. {cwd} is the child workspace and its default read/write root. Every child grant is rewritten against this session ceiling before the child starts. When nothing is configured this tool reports that no host commands are available.',
     promptGuidelines: ['Use hiraishi_host only for the operations the configuration lists; bash cannot reach host-only tools from inside the sandbox. Pass cwd per task so each child gets its own workspace; it must be writable in this session or covered by the configured write ceiling. Point cwd at a subdirectory to narrow a child. Keep grants within the session ceiling. Only commands marked delegable in the configuration are passed to a child; do not put hostCommands in grants. Add denyRead to grants to hide specific paths from that child, including paths inside its workspace; it is unioned with the session denies. Avoid hiding files the child needs. Read results back with the configured read operation.'],
     reachesTools: () => [],

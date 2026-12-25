@@ -30,6 +30,18 @@ Fields of the JSON:
 
 - Interactive sessions ask the user: allow as requested, start with the baseline, or refuse.
 - "Start with the baseline" drops only what the request adds. Restrictions still apply: added `denyRead`, `noHostCommands`, `hostCommands` and `replace` narrowing, and a lowered ceiling.
-- Without an interactive UI, a refused or malformed request ends the process and prints the reason to stderr. Other startup failures print the reason to stderr too, and leave the session running with tools unavailable.
+- Without an interactive UI, a refused or malformed request, like any other startup failure, prints the reason to stderr and leaves the tools unavailable. Pi's print and JSON modes still answer the prompt, and their exit code does not show it, so a script must check stderr.
 
 Grant paths are canonicalized when loaded and merged. Moving a symlink over an approved path makes the next sandbox start fail. The resolved permissions become the ceiling for `/hiraishi` (alias `/hiraishi-network`), subagents and host commands.
+
+## Resuming a session
+
+Nothing that reopens a session carries `--hiraishi-grants`: not the resume command pi tells some terminals, not the one it prints when it exits, and not `pi --session` or `pi --continue`. Without the flag, the session would lose what the flag set: the permissions it added, the restrictions it placed (so the session could do more than before), and the route to the parent. Text typed into it would also count as your own instruction.
+
+Hiraishi therefore marks the log of a session opened with a non-empty `--hiraishi-grants`, even if that start then failed; only a value that is not JSON leaves no mark. When that session, or a copy made with `pi --fork`, starts without the flag, its tools stay unavailable, `/fork` and `/clone` are refused, and pi shows why.
+
+- To continue it, start pi with the flag again and the grants you intend. `'{}'` gives the configuration's permissions, but the session still counts as started by a caller: what you type is not recorded as your instruction, and a host operation run that needs a person is refused.
+- To work as yourself, use `/new`, or open another session with `/resume`, in a pi started without the flag. In a pi started with it, both belong to the caller too.
+- A session that another Hiraishi session started does not get its route back from grants you write yourself. Start the work again from the parent.
+- The mark stays. A session of your own that you open from a pi started with the flag is marked too.
+- Sessions that ran before this check, or with `--no-session`, carry no mark. A branch written out with `/export` may lack it.
