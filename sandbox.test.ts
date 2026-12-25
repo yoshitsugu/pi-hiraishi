@@ -1,13 +1,14 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { chmodSync, mkdtempSync, mkdirSync, readFileSync, statSync, writeFileSync, symlinkSync, rmSync, existsSync } from 'node:fs';
+import { chmodSync, mkdtempSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSync, symlinkSync, rmSync, existsSync } from 'node:fs';
 import { once } from 'node:events';
 import { join } from 'node:path';
 import { createServer } from 'node:net';
 import { SandboxManager } from '@anthropic-ai/sandbox-runtime';
 import { ceilingOf, loadConfig, mergeGrants, parseGrants, validateConfig, type NetworkMode } from './policy.ts';
 import { SandboxSession } from './session.ts';
+import { Records } from './records.ts';
 import { INSTRUCTION_ENTRY, recordedInProcess } from './instructions.ts';
 import { createOperations } from './tools.ts';
 import { SubagentSandboxes } from './subagent-sandbox.ts';
@@ -335,41 +336,86 @@ integration('explicit read grants, write grants, credential denies, and SRT priv
   }finally{await f.cleanup();}
 });
 integration('pi adapters execute through SRT, refuse replacements, and reset permissions on session navigation', async () => {
-  const root=mkdtempSync('/tmp/hiraishi-adapter-');mkdirSync(`${root}/project`);
-  const old=process.env.HIRAISHI_CONFIG;process.env.HIRAISHI_CONFIG=`${root}/config`;
-  writeFileSync(`${root}/config`,JSON.stringify({...(socatPath?{socatPath}:{}),networkMode:'off'}));
-  const {default:extension}=await import('./hiraishi.ts');
-  const handlers=new Map<string,any>(),tools=new Map<string,any>(),commands=new Map<string,any>();const statuses:string[]=[];const notices:string[]=[];
-  const pi={on:(name:string,fn:unknown)=>handlers.set(name,fn),registerTool:(t:any)=>tools.set(t.name,{...t,sourceInfo:{source:'extension',path:new URL('./hiraishi.ts',import.meta.url).pathname}}),getAllTools:()=>[...tools.values()],registerCommand:(name:string,c:any)=>commands.set(name,c),registerFlag(){},getFlag:()=>undefined};
-  const ctx:any={cwd:`${root}/project`,ui:{setStatus:(_key:string,text:string)=>statuses.push(text),notify:(text:string)=>notices.push(text)}};
+  const originalStart = SandboxSession.prototype.start;
+  const instances: SandboxSession[] = [];
+  let startupGate: Promise<void> | undefined;
+  let releaseStartup: () => void = () => {};
+  SandboxSession.prototype.start = async function (mode?: NetworkMode) {
+    instances.push(this);
+    const starting = originalStart.call(this, mode);
+    if (startupGate) await startupGate;
+    return starting;
+  };
+  const originalChange = SandboxSession.prototype.changeMode;
+  let switchGate: Promise<void> | undefined;
+  let releaseSwitch: () => void = () => {};
+  let switchHeld = false;
+  SandboxSession.prototype.changeMode = async function (mode: NetworkMode) {
+    const changing = originalChange.call(this, mode);
+    if (switchGate) { switchHeld = true; await switchGate; }
+    return changing;
+  };
+  let f = await extensionFixture({ networkMode: 'off' });
   try {
-    extension(pi as any);await handlers.get('session_start')({},ctx);
-    assert(statuses.at(-1)?.includes('off'),notices.join('\n'));
-    assert.equal(handlers.get('tool_call')({toolName:'write'},ctx),undefined);
-    assert(handlers.get('tool_call')({toolName:'external-custom'},ctx).block);
-    await tools.get('write').execute('w',{path:'sample',content:'through SRT'},undefined,undefined,ctx);
-    assert.equal(readFileSync(`${root}/project/sample`,'utf8'),'through SRT');
-    await commands.get('hiraishi-network').handler('http-get',ctx);assert(statuses.at(-1)?.includes('http-get'),notices.join('\n'));
-    const original=tools.get('read');tools.set('read',{...original,parameters:{...original.parameters}});
-    assert(handlers.get('tool_call')({toolName:'read'},ctx).block);
-    await assert.rejects(original.execute('r',{path:'sample'},undefined,undefined,ctx),/replaced/);
-    tools.set('read',original);
-    await handlers.get('session_before_tree')({},ctx);
-    assert(handlers.get('tool_call')({toolName:'read'},ctx).block);
-    await handlers.get('session_tree')({},ctx);assert(statuses.at(-1)?.includes('off'),notices.join('\n'));
-    const changing=commands.get('hiraishi-network').handler('http-all',ctx);
-    const stopping=handlers.get('session_before_switch')({},ctx);
-    const restarting=handlers.get('session_start')({},ctx);
-    await Promise.all([changing,stopping,restarting]);
-    assert(statuses.at(-1)?.includes('off'),notices.join('\n'));
-    assert(!notices.some(s=>s.includes('already active')),notices.join('\n'));
-    const starting=handlers.get('session_start')({},ctx);
-    await handlers.get('session_shutdown')();await starting;
-    assert(handlers.get('tool_call')({toolName:'read'},ctx).block);
-    await handlers.get('session_start')({},ctx);
-    let out='';const shell=handlers.get('user_bash')({},ctx);
-    const result=await shell.operations.exec('cat sample',ctx.cwd,{onData:(data:Buffer)=>{out+=data},timeout:5});assert.equal(result.exitCode,0,out);assert.equal(out,'through SRT');
-  }finally{await handlers.get('session_shutdown')?.();if(old===undefined)delete process.env.HIRAISHI_CONFIG;else process.env.HIRAISHI_CONFIG=old;rmSync(root,{recursive:true,force:true});}
+    assert(f.statuses.at(-1)?.includes('off'), f.notices.join('\n'));
+    assert.equal(f.handlers.get('tool_call')({ toolName: 'write' }, f.ctx), undefined);
+    assert(f.handlers.get('tool_call')({ toolName: 'external-custom' }, f.ctx).block);
+    await f.nested.execute('w', 'write', { path: 'sample', content: 'through SRT' });
+    assert.equal(readFileSync(`${f.root}/project/sample`, 'utf8'), 'through SRT');
+    await f.commands.get('hiraishi-network').handler('http-get', f.ctx);
+    assert(f.statuses.at(-1)?.includes('http-get'), f.notices.join('\n'));
+    const original = f.definitions.get('read');
+    f.definitions.set('read', { ...original, parameters: { ...original.parameters } });
+    assert(f.handlers.get('tool_call')({ toolName: 'read' }, f.ctx).block);
+    await assert.rejects(original.execute('r', { path: 'sample' }, undefined, undefined, f.ctx), /replaced/);
+    f.definitions.set('read', original);
+    assert.equal(f.handlers.get('tool_call')({ toolName: 'read' }, f.ctx), undefined);
+    await f.handlers.get('session_tree')({}, f.ctx);
+    assert(f.statuses.at(-1)?.includes('off'), f.notices.join('\n'));
+    assert.equal(f.handlers.get('tool_call')({ toolName: 'read' }, f.ctx), undefined);
+    const previous = f;
+    const previousActive = instances.at(-1)!;
+    switchHeld = false;
+    switchGate = new Promise<void>(resolve => { releaseSwitch = resolve; });
+    const changing = f.commands.get('hiraishi-network').handler('http-all', f.ctx);
+    await waitFor(() => switchHeld, 'the old instance switch to begin');
+    f = await recreateExtension(f);
+    releaseSwitch();
+    switchGate = undefined;
+    await changing;
+    assert(f.statuses.at(-1)?.includes('off'), f.notices.join('\n'));
+    assert.equal([...previous.notices, ...f.notices].some(text => text.includes('already active')), false);
+    assert.notEqual(previousActive.status, 'ready', 'the old instance does not leave its sandbox open after the switch');
+    assert.equal((previousActive as any).runner, undefined);
+    assert(previous.handlers.get('tool_call')({ toolName: 'read' }, previous.ctx).block, 'the old instance refuses tool calls');
+    f = await recreateExtension(f);
+    let out = '';
+    const shell = f.handlers.get('user_bash')({}, f.ctx);
+    const result = await shell.operations.exec('cat sample', f.ctx.cwd, { onData: (data: Buffer) => { out += data; }, timeout: 5 });
+    assert.equal(result.exitCode, 0, out);
+    assert.equal(out, 'through SRT');
+    f = await recreateExtension(f, 'new', undefined, false);
+    const instanceCount = instances.length;
+    startupGate = new Promise<void>(resolve => { releaseStartup = resolve; });
+    const starting = f.handlers.get('session_start')({}, f.ctx) as Promise<void>;
+    await waitFor(() => instances.length > instanceCount, 'the old instance startup to begin');
+    const startingActive = instances.at(-1)!;
+    await shutdown(f, 'new');
+    releaseStartup();
+    await starting;
+    startupGate = undefined;
+    assert.notEqual(startingActive.status, 'ready', 'a shutdown during startup leaves no sandbox open');
+    assert.equal((startingActive as any).runner, undefined);
+    assert(f.handlers.get('tool_call')({ toolName: 'read' }, f.ctx).block, 'the ended startup refuses tool calls');
+  } finally {
+    releaseStartup();
+    releaseSwitch();
+    startupGate = undefined;
+    switchGate = undefined;
+    SandboxSession.prototype.start = originalStart;
+    SandboxSession.prototype.changeMode = originalChange;
+    await f.cleanup();
+  }
 });
 integration('runner failures reject pending operations, including failures during a permission transition', async () => {
   const f=await fixture();
@@ -669,67 +715,125 @@ integration('pi nested tool pipeline routes registered adapters to child sandbox
 
 // The judgment record is only worth having if a refusal in a real sandbox reaches it. The extension is started with a
 // real session and a tool pipeline like the one pi uses, and the entries it appends are read.
-async function extensionFixture(config: Record<string, unknown>, flags: Record<string, string> = {}, options: { hasUI?: boolean; selectAnswer?: string } = {}) {
-  const root = mkdtempSync('/tmp/hiraishi-record-');mkdirSync(`${root}/project`);mkdirSync(`${root}/logs`);
+type FixtureEnvironment = {
+  originalError: typeof console.error;
+  previous: string | undefined;
+  previousAgentDir: string | undefined;
+  restored?: boolean;
+};
+type FixtureOptions = {
+  hasUI?: boolean; selectAnswer?: string; errors?: string[]; autoStart?: boolean;
+  root?: string; configText?: string; environment?: FixtureEnvironment;
+};
+
+async function extensionFixture(config: Record<string, unknown>, flags: Record<string, string> = {}, options: FixtureOptions = {}) {
+  const { root: reusedRoot, configText, environment: sharedEnvironment, ...fixtureOptions } = options;
+  const root = reusedRoot ?? mkdtempSync('/tmp/hiraishi-record-');
+  mkdirSync(`${root}/project`, { recursive: true });mkdirSync(`${root}/logs`, { recursive: true });
+  const environment = sharedEnvironment ?? {
+    originalError: console.error,
+    previous: process.env.HIRAISHI_CONFIG,
+    previousAgentDir: process.env.PI_CODING_AGENT_DIR,
+  };
   const configPath = `${root}/config`;
-  writeFileSync(configPath, JSON.stringify({ ...(socatPath ? { socatPath } : {}), ...config }));
-  const previous = process.env.HIRAISHI_CONFIG;process.env.HIRAISHI_CONFIG = configPath;
-  // The dictionary of host operations lives under pi's agent directory: a fixture's own keeps the developer's out of the screen.
-  // The session's agentDir follows it. The policy still protects ~/.pi/agent, but not an agent directory that the person
-  // running the tests set in PI_CODING_AGENT_DIR themselves.
-  const previousAgentDir = process.env.PI_CODING_AGENT_DIR;process.env.PI_CODING_AGENT_DIR = `${root}/agent`;
-  const { default: extension } = await import('./hiraishi.ts');
-  const { wrapToolDefinition } = await import('./node_modules/@earendil-works/pi-coding-agent/dist/core/tools/tool-definition-wrapper.js');
-  const { NestedToolCallRunner } = await import('./node_modules/@earendil-works/pi-coding-agent/dist/core/nested-tool-calls.js');
-  const { runToolCall } = await import('@earendil-works/pi-agent-core');
-  const handlers = new Map<string, any>();const definitions = new Map<string, any>();const entries: any[] = [];const branch: any[] = [];const recorded: any[] = [];const commands = new Map<string, any>();const notices: string[] = [];
-  const source = new URL('./hiraishi.ts', import.meta.url).pathname;
-  const pi = {
-    on: (name: string, handler: unknown) => handlers.set(name, handler),
-    registerTool: (tool: any) => definitions.set(tool.name, { ...tool, sourceInfo: { source: 'extension', path: source } }),
-    getAllTools: () => [...definitions.values()],
-    registerCommand: (name: string, command: unknown) => commands.set(name, command), registerFlag() {}, getFlag: (name: string) => flags[name],
-    appendEntry: (type: string, data: unknown) => { entries.push({ type, data }); const entry = { type: 'custom', customType: type, data }; branch.push(entry); recorded.push(entry); },
+  const restore = () => {
+    if (environment.restored) return;
+    environment.restored = true;
+    console.error = environment.originalError;
+    if (environment.previous === undefined) delete process.env.HIRAISHI_CONFIG; else process.env.HIRAISHI_CONFIG = environment.previous;
+    if (environment.previousAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR; else process.env.PI_CODING_AGENT_DIR = environment.previousAgentDir;
   };
-  const responses: any[] = [];
-  const completions: any[] = [];
-  const auditorAnswers: any[] = [];
-  const selects: { title: string; choices: string[] }[] = [];
-  const model = { id: 'fixture', provider: 'fixture', api: 'fixture', input: ['text'] };
-  const assistant = (content: unknown[]) => ({ role: 'assistant', content, api: 'fixture', provider: 'fixture', model: 'fixture', stopReason: 'toolUse', timestamp: Date.now() }) as any;
-  const ctx: any = {
-    cwd: `${root}/project`,
-    ui: { setStatus() {}, notify: (text: string) => notices.push(text), ...(options.hasUI ? { select: async (title: string, choices: string[]) => { selects.push({ title, choices }); return options.selectAnswer ?? '拒否'; } } : {}) },
-    ...(options.hasUI ? { hasUI: true } : {}),
-    sessionManager: { getSessionFile: () => `${root}/logs/session.jsonl`, getSessionDir: () => `${root}/logs`, getBranch: () => branch, getEntries: () => recorded },
-    mode: 'print', hasPendingMessages: () => false,
-    model,
-    modelRegistry: {
-      find: () => model,
-      complete: async (_model: unknown, context: unknown) => { completions.push(structuredClone(context)); return responses.shift() ?? assistant([{ type: 'text', text: 'done' }]); },
-      // The auditor answers from a fixed shape; the integration test never calls a real model.
-      streamSimple: () => ({ result: async () => auditorAnswers.shift() ?? ({ role: 'assistant', content: [{ type: 'text', text: JSON.stringify({ decision: 'allow', findings: [] }) }], stopReason: 'stop', timestamp: 0 }) }),
-    },
-  };
-  extension(pi as any);
-  const tools: ReturnType<typeof wrapToolDefinition>[] = [...definitions.values()].map(definition => wrapToolDefinition(definition, (id: string, signal?: AbortSignal) => ({
-    ...ctx, tools, signal, executeTool: (name: string, args: unknown, options: any) => nested.execute(id, name, args, options),
-  })));
-  const nested = new NestedToolCallRunner({
-    getTools: () => tools, isSequential: () => true, emit: async () => {},
-    runToolCall: (toolCall: any, _parent: unknown, signal: AbortSignal | undefined, onUpdate: any) => runToolCall(toolCall, {
-      tools, signal, onUpdate, assistantMessage: assistant([]), context: { messages: [], tools },
-      beforeToolCall: ({ toolCall: call }: any) => handlers.get('tool_call')({ toolName: call.name, toolCallId: call.id, input: call.arguments }, ctx),
-    }),
-  });
-  await handlers.get('session_start')({}, ctx);
-  return { root, configPath, handlers, entries, branch, commands, notices, ctx, responses, completions, auditorAnswers, selects, assistant, nested, cleanup: async () => {
-    await handlers.get('session_shutdown')?.();
+  try {
+    if (fixtureOptions.errors) console.error = (...args: unknown[]) => { fixtureOptions.errors!.push(args.join(' ')); };
+    writeFileSync(configPath, configText ?? JSON.stringify({ ...(socatPath ? { socatPath } : {}), ...config }));
+    process.env.HIRAISHI_CONFIG = configPath;
+    // Keep the fixture's agent directory separate so the test never reads the developer's real dictionary.
+    process.env.PI_CODING_AGENT_DIR = `${root}/agent`;
+    const { default: extension } = await import('./hiraishi.ts');
+    const { wrapToolDefinition } = await import('./node_modules/@earendil-works/pi-coding-agent/dist/core/tools/tool-definition-wrapper.js');
+    const { NestedToolCallRunner } = await import('./node_modules/@earendil-works/pi-coding-agent/dist/core/nested-tool-calls.js');
+    const { runToolCall } = await import('@earendil-works/pi-agent-core');
+    const handlers = new Map<string, any>();const definitions = new Map<string, any>();const entries: any[] = [];const branch: any[] = [];const recorded: any[] = [];const commands = new Map<string, any>();const notices: string[] = [];const statuses: string[] = [];
+    const source = new URL('./hiraishi.ts', import.meta.url).pathname;
+    const pi = {
+      on: (name: string, handler: unknown) => handlers.set(name, handler),
+      registerTool: (tool: any) => definitions.set(tool.name, { ...tool, sourceInfo: { source: 'extension', path: source } }),
+      getAllTools: () => [...definitions.values()],
+      registerCommand: (name: string, command: unknown) => commands.set(name, command), registerFlag() {}, getFlag: (name: string) => flags[name],
+      appendEntry: (type: string, data: unknown) => { entries.push({ type, data }); const entry = { type: 'custom', customType: type, data }; branch.push(entry); recorded.push(entry); },
+    };
+    const responses: any[] = [];
+    const completions: any[] = [];
+    const auditorAnswers: any[] = [];
+    const selects: { title: string; choices: string[] }[] = [];
+    const model = { id: 'fixture', provider: 'fixture', api: 'fixture', input: ['text'] };
+    const assistant = (content: unknown[]) => ({ role: 'assistant', content, api: 'fixture', provider: 'fixture', model: 'fixture', stopReason: 'toolUse', timestamp: Date.now() }) as any;
+    const ctx: any = {
+      cwd: `${root}/project`,
+      ui: { setStatus: (_key: string, text: string) => statuses.push(text), notify: (text: string) => notices.push(text), ...(fixtureOptions.hasUI ? { select: async (title: string, choices: string[]) => { selects.push({ title, choices }); return fixtureOptions.selectAnswer ?? '拒否'; } } : {}) },
+      ...(fixtureOptions.hasUI ? { hasUI: true } : {}),
+      sessionManager: { getSessionFile: () => `${root}/logs/session.jsonl`, getSessionDir: () => `${root}/logs`, getBranch: () => branch, getEntries: () => recorded },
+      mode: 'print', hasPendingMessages: () => false,
+      model,
+      modelRegistry: {
+        find: () => model,
+        complete: async (_model: unknown, context: unknown) => { completions.push(structuredClone(context)); return responses.shift() ?? assistant([{ type: 'text', text: 'done' }]); },
+        streamSimple: () => ({ result: async () => auditorAnswers.shift() ?? ({ role: 'assistant', content: [{ type: 'text', text: JSON.stringify({ decision: 'allow', findings: [] }) }], stopReason: 'stop', timestamp: 0 }) }),
+      },
+    };
+    extension(pi as any);
+    const tools: ReturnType<typeof wrapToolDefinition>[] = [...definitions.values()].map(definition => wrapToolDefinition(definition, (id: string, signal?: AbortSignal) => ({
+      ...ctx, tools, signal, executeTool: (name: string, args: unknown, options: any) => nested.execute(id, name, args, options),
+    })));
+    const nested = new NestedToolCallRunner({
+      getTools: () => tools, isSequential: () => true, emit: async () => {},
+      runToolCall: (toolCall: any, _parent: unknown, signal: AbortSignal | undefined, onUpdate: any) => runToolCall(toolCall, {
+        tools, signal, onUpdate, assistantMessage: assistant([]), context: { messages: [], tools },
+        beforeToolCall: ({ toolCall: call }: any) => handlers.get('tool_call')({ toolName: call.name, toolCallId: call.id, input: call.arguments }, ctx),
+      }),
+    });
+    if (fixtureOptions.autoStart ?? true) await handlers.get('session_start')({}, ctx);
+    let cleaned = false;
+    return { root, configPath, handlers, definitions, entries, branch, commands, notices, statuses, ctx, responses, completions, auditorAnswers, selects, assistant, nested, flags, options: fixtureOptions, environment, cleanup: async () => {
+      if (cleaned) return;
+      cleaned = true;
+      try { await handlers.get('session_shutdown')?.(); }
+      finally { restore();rmSync(root, { recursive: true, force: true }); }
+    } };
+  } catch (error) {
+    restore();
+    rmSync(root, { recursive: true, force: true });
+    throw error;
+  }
+}
+
+const recreateExtension = async (f: Awaited<ReturnType<typeof extensionFixture>>, reason = 'new', between?: () => void | Promise<void>, autoStart = f.options.autoStart) => {
+  await f.handlers.get('session_shutdown')?.({ type: 'session_shutdown', reason }, f.ctx);
+  await between?.();
+  const configText = readFileSync(f.configPath, 'utf8');
+  return extensionFixture({}, f.flags, { ...f.options, autoStart, root: f.root, configText, environment: f.environment });
+};
+
+integration('a failed fixture preparation restores the environment and removes its temporary directory', async () => {
+  const originalError = console.error;
+  const previous = process.env.HIRAISHI_CONFIG;
+  const previousAgentDir = process.env.PI_CODING_AGENT_DIR;
+  const circular: Record<string, unknown> = {};
+  circular.self = circular;
+  const root = mkdtempSync('/tmp/hiraishi-record-');
+  try {
+    await assert.rejects(extensionFixture(circular, {}, { errors: [], root }), /circular/i);
+    assert.equal(console.error, originalError, 'the preparation failure did not leave the capturing function installed');
+    assert.equal(process.env.HIRAISHI_CONFIG, previous);
+    assert.equal(process.env.PI_CODING_AGENT_DIR, previousAgentDir);
+    assert.equal(existsSync(root), false, 'the failed preparation removed the directory it was given');
+  } finally {
+    console.error = originalError;
     if (previous === undefined) delete process.env.HIRAISHI_CONFIG; else process.env.HIRAISHI_CONFIG = previous;
     if (previousAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR; else process.env.PI_CODING_AGENT_DIR = previousAgentDir;
     rmSync(root, { recursive: true, force: true });
-  } };
-}
+  }
+});
 
 // Records are found by what they say, not by where they sit in the list: a later entry (a call that was refused because
 // of an earlier one) must not change how an earlier refusal is read.
@@ -839,8 +943,8 @@ integration('returning to the allowlist restores a grant across a runner rebuild
 });
 
 // The human command is the one place a session is stopped and restored: `/hiraishi` shows this session only, off stops
-// the allow list and the grants in force, and on restores the mode the last off left rather than a fixed default.
-integration('/hiraishi shows the session, off stops everything, and on restores the mode the last off left', async () => {
+// the allow list and the grants in force, and on restores the last selected mode, or the configured mode if none was selected.
+integration('/hiraishi shows the session, off stops everything, and on restores the last selected mode or the configured mode', async () => {
   const f = await extensionFixture({});
   try {
     // The screen, and the older name, which runs the same command: the mode, the auditor's quota and no grant yet.
@@ -863,7 +967,7 @@ integration('/hiraishi shows the session, off stops everything, and on restores 
     // Off is the user's stop, so a host operation does not start either; on lifts it.
     const runOff = await f.nested.execute('call-run-off', 'hiraishi_request', { effect: 'run say-hello', reason: 'r', args: {} });
     assert.equal((runOff.result.details as any).reason, 'mode-off', JSON.stringify(runOff.result));
-    // Choosing off again does not overwrite what the first off remembered, and the older name turns it back on.
+    // A second off does not change the mode on returns to, and the older name turns it back on.
     await f.commands.get('hiraishi').handler('off', f.ctx);
     await f.commands.get('hiraishi-network').handler('on', f.ctx);
     admitted(await nestedFetch(f.nested, 'call-on', 'anywhere.invalid'), 'on restored http-get, which admits any public host');
@@ -909,7 +1013,7 @@ integration('an off issued while an earlier on is still switching waits its turn
   } finally { await f.cleanup(); }
 });
 
-// An on issued while an earlier off is still switching queues behind it: it sees the mode the off left, restores it
+// An on issued while an earlier off is still switching queues behind it: it takes the mode to return to, restores it
 // and lifts the stop, so host operations run again.
 integration('an on issued while an earlier off is still switching restores the mode and lets host operations run', async () => {
   const f = await extensionFixture({ networkMode: 'http-get' });
@@ -936,6 +1040,29 @@ integration('two ons issued together run one after the other and the second chan
     const run = await f.nested.execute('call-run-after-two-ons', 'hiraishi_request', { effect: 'run say-hello', reason: 'r', args: {} });
     assert.notEqual((run.result.details as any).reason, 'mode-off', JSON.stringify(run.result));
   } finally { await f.cleanup(); }
+});
+
+integration('the same mode name stops no children and rebuilds no runner', async () => {
+  const f = await extensionFixture({ networkMode: 'allowlist' });
+  const originalChange = SandboxSession.prototype.changeMode;
+  const originalStop = SubagentSandboxes.prototype.stop;
+  const changes: NetworkMode[] = [];
+  let stopCalls = 0;
+  SandboxSession.prototype.changeMode = async mode => { changes.push(mode); };
+  SubagentSandboxes.prototype.stop = async () => { stopCalls++; return { stopped: 0 }; };
+  try {
+    await f.commands.get('hiraishi').handler('allowlist', f.ctx);
+    assert.deepEqual(changes, [], 'the same mode name does not rebuild the runner');
+    assert.equal(stopCalls, 0, 'the same mode name stops no children');
+    assert.equal(f.notices.some(text => text.includes('Changing network mode stops')), false, f.notices.join('\n'));
+    const record = f.entries.map(entry => entry.data).find(data => data.kind === 'grant' && data.grant === 'network-mode');
+    assert.equal(record?.target, 'allowlist');
+    assert.notEqual(record?.detail?.failed, true);
+  } finally {
+    SandboxSession.prototype.changeMode = originalChange;
+    SubagentSandboxes.prototype.stop = originalStop;
+    await f.cleanup();
+  }
 });
 
 integration('on says the session ceiling leaves nothing to restore, instead of a switch that would be refused', async () => {
@@ -978,15 +1105,15 @@ integration('off stops a child that is running while the session is already off'
   } finally { await f.cleanup(); }
 });
 
-// The memory of the last off belongs to one session. A session that starts from a configuration that begins off has
+// The selected mode belongs to one session. A session that starts from a configuration that begins off has
 // nothing to restore, so on falls back to the allow list rather than to the mode the previous session was in.
-integration('a new session does not inherit the mode the last off left', async () => {
-  const f = await extensionFixture({ networkMode: 'http-get' });
+integration('a new session does not inherit the last selected mode', async () => {
+  let f = await extensionFixture({ networkMode: 'http-get' });
   try {
+    await f.commands.get('hiraishi').handler('http-get', f.ctx);
     await f.commands.get('hiraishi').handler('off', f.ctx);
-    await f.handlers.get('session_before_switch')({}, f.ctx);
-    writeFileSync(f.configPath, JSON.stringify({ ...(socatPath ? { socatPath } : {}), networkMode: 'off' }));
-    await f.handlers.get('session_start')({}, f.ctx);
+    f = await recreateExtension(f, 'new', () =>
+      writeFileSync(f.configPath, JSON.stringify({ ...(socatPath ? { socatPath } : {}), networkMode: 'off' })));
     await f.commands.get('hiraishi').handler('on', f.ctx);
     // http-get would admit this destination; the allow list the fallback restored does not.
     refusedBecause(await nestedFetch(f.nested, 'call-new-session', 'new.invalid'), 'on fell back to the allow list of the new session');
@@ -1401,20 +1528,20 @@ const issueRoute = async (server: RouteServer, name = 'fix') => {
   assert(address, 'the route was created');
   return address;
 };
-const connectedWorkerFixture = async () => {
+const connectedWorkerFixture = async (onState: (state: RouteState) => void = () => {}, options: { errors?: string[] } = {}) => {
   const dir = mkdtempSync('/tmp/hiraishi-tree-notice-');
   const capture = `${dir}/argv.txt`;
   const script = `${dir}/capture.sh`;
   writeFileSync(script, `#!/bin/sh\nprintf '%s\\n' "$@" > ${capture}\n`);
   chmodSync(script, 0o755);
   const hostCommands = [{ name: 'hc', path: script, starts: 'run', operations: [{ name: 'run', argv: ['run', '--name', '{name}', '--cwd', '{cwd}', 'pi', '-e', '{hiraishi}', '--hiraishi-grants', '{grants}', '{task}'] }] }];
-  const f = await extensionFixture({ networkMode: 'http-get', maxNetworkMode: 'http-all', hostCommands });
+  const f = await extensionFixture({ networkMode: 'http-get', maxNetworkMode: 'http-all', hostCommands }, {}, options);
   try {
     const started = await f.nested.execute('call-start', 'hiraishi_host', { command: 'hc', operation: 'run', name: 'fix', cwd: f.ctx.cwd, task: 't' });
     assert.equal((started.result.details as any).status, 'complete', JSON.stringify(started.result));
     const argv = readFileSync(capture, 'utf8').split('\n');
     const route = JSON.parse(argv[argv.indexOf('--hiraishi-grants') + 1]!).parent.route;
-    const opened = await connectRoute(route, { onState: () => {}, onDisconnect: () => {} });
+    const opened = await connectRoute(route, { onState, onDisconnect: () => {} });
     assert(opened, 'the child connected');
     return { f, dir, opened };
   } catch (error) {
@@ -1423,8 +1550,403 @@ const connectedWorkerFixture = async () => {
     throw error;
   }
 };
+// Pi calls this hook here; Hiraishi registers no handler because the switch can still be cancelled.
+const beforeTree = async (f: Awaited<ReturnType<typeof extensionFixture>>) => {
+  await f.handlers.get('session_before_tree')?.({}, f.ctx);
+};
+// Pi calls this hook here; Hiraishi registers no handler because the switch can still be cancelled.
+const beforeSwitch = async (f: Awaited<ReturnType<typeof extensionFixture>>, fork = false) => {
+  await f.handlers.get(fork ? 'session_before_fork' : 'session_before_switch')?.({}, f.ctx);
+};
+const shutdown = async (f: Awaited<ReturnType<typeof extensionFixture>>, reason = 'new') => {
+  await f.handlers.get('session_shutdown')?.({ type: 'session_shutdown', reason }, f.ctx);
+};
 const viaParentOff = (f: { entries: { data: any }[] }) =>
   f.entries.map(entry => entry.data).filter(data => data.kind === 'grant' && data.grant === 'network-mode' && data.detail?.via === 'parent');
+const offRecords = (f: { entries: { data: any }[] }) =>
+  f.entries.map(entry => entry.data).filter(data => data.kind === 'grant' && data.grant === 'network-mode' && data.target === 'off' && data.detail?.command === 'off');
+
+integration('an off after a switch shutdown is handed to the recreated extension', async () => {
+  const key = Symbol.for('pi-hiraishi.start-off.v1');
+  delete (globalThis as any)[key];
+  let f = await extensionFixture({ networkMode: 'http-get', maxNetworkMode: 'http-all' });
+  const originalStart = SandboxSession.prototype.start;
+  const modes: (NetworkMode | undefined)[] = [];
+  SandboxSession.prototype.start = async function (mode?: NetworkMode) {
+    modes.push(mode);
+    return originalStart.call(this, mode);
+  };
+  try {
+    const root = f.root;
+    f = await recreateExtension(f, 'new', () => f.commands.get('hiraishi').handler('off', f.ctx));
+    assert.equal(f.root, root, 'the recreation keeps the workspace');
+    assert.deepEqual(modes, ['off'], 'the next extension starts off');
+    const notice = 'Hiraishi: off にしました。off のまま始まります。';
+    await waitFor(() => f.notices.filter(text => text === notice).length === 1, 'the handed-off off notice');
+    assert.equal(offRecords(f).length, 1);
+    assert.deepEqual(offRecords(f)[0]?.detail, { command: 'off', stopped: 0 });
+    assert.match(f.statuses.at(-1)!, /network:off/);
+    await f.commands.get('hiraishi').handler('on', f.ctx);
+    await expectModeAfterCommand(f, 'http-get');
+  } finally {
+    SandboxSession.prototype.start = originalStart;
+    delete (globalThis as any)[key];
+    await f.cleanup();
+  }
+});
+
+integration('repeated offs after a switch shutdown are handed off as a count with one record each', async () => {
+  const key = Symbol.for('pi-hiraishi.start-off.v1');
+  delete (globalThis as any)[key];
+  let f = await extensionFixture({ networkMode: 'http-get', maxNetworkMode: 'http-all' });
+  let held: unknown;
+  try {
+    f = await recreateExtension(f, 'new', async () => {
+      await f.commands.get('hiraishi').handler('off', f.ctx);
+      await f.commands.get('hiraishi').handler('off', f.ctx);
+      held = (globalThis as any)[key];
+    });
+    assert.equal(held, 2, 'the global holder stores a count, not via objects');
+    assert.equal(offRecords(f).length, 2);
+    assert.deepEqual(offRecords(f).map(record => record.detail), [
+      { command: 'off', stopped: 0 }, { command: 'off', stopped: 0 },
+    ]);
+    const notice = 'Hiraishi: off にしました。off のまま始まります。';
+    await waitFor(() => f.notices.filter(text => text === notice).length === 1, 'the single startup notice');
+  } finally {
+    delete (globalThis as any)[key];
+    await f.cleanup();
+  }
+});
+
+integration('a shutdown writes one unfinished record for an off still processing', async () => {
+  const f = await extensionFixture({ networkMode: 'http-get', maxNetworkMode: 'http-all' });
+  const original = SandboxSession.prototype.changeMode;
+  let held = false;
+  let release: () => void = () => {};
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  let off: Promise<any> | undefined;
+  SandboxSession.prototype.changeMode = async function (mode: NetworkMode) {
+    if (mode === 'off' && !held) { held = true; await gate; }
+    return original.call(this, mode);
+  };
+  try {
+    off = f.commands.get('hiraishi').handler('off', f.ctx);
+    await waitFor(() => held, 'the off switch to hold');
+    await shutdown(f, 'new');
+    assert.equal(offRecords(f).length, 1);
+    assert.equal(offRecords(f)[0]?.detail?.unfinished, true);
+    release();
+    await off;
+    assert.equal(offRecords(f).length, 1, 'the finished old command does not write a second record');
+  } finally {
+    release();
+    await off?.catch(() => {});
+    SandboxSession.prototype.changeMode = original;
+    await f.cleanup();
+  }
+});
+
+integration('a shutdown writes one unfinished record for an off waiting in line', async () => {
+  const f = await extensionFixture({ networkMode: 'http-get', maxNetworkMode: 'http-all' });
+  const original = SandboxSession.prototype.changeMode;
+  let held = false;
+  let release: () => void = () => {};
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  const pending: Promise<any>[] = [];
+  SandboxSession.prototype.changeMode = async function (mode: NetworkMode) {
+    if (mode === 'http-all' && !held) { held = true; await gate; }
+    return original.call(this, mode);
+  };
+  try {
+    pending.push(f.commands.get('hiraishi').handler('http-all', f.ctx));
+    await waitFor(() => held, 'the earlier switch to hold');
+    pending.push(f.commands.get('hiraishi').handler('off', f.ctx));
+    await shutdown(f, 'new');
+    assert.equal(offRecords(f).length, 1);
+    assert.equal(offRecords(f)[0]?.detail?.unfinished, true);
+    release();
+    await Promise.all(pending);
+    assert.equal(offRecords(f).length, 1);
+  } finally {
+    release();
+    await Promise.allSettled(pending);
+    SandboxSession.prototype.changeMode = original;
+    await f.cleanup();
+  }
+});
+
+integration('a second shutdown during startup writes one unfinished record for a handed-off off', async () => {
+  const key = Symbol.for('pi-hiraishi.start-off.v1');
+  delete (globalThis as any)[key];
+  let f = await extensionFixture({ networkMode: 'http-get', maxNetworkMode: 'http-all' });
+  const original = SandboxSession.prototype.start;
+  let held = false;
+  let release: () => void = () => {};
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  let starting: Promise<any> | undefined;
+  SandboxSession.prototype.start = async function (mode?: NetworkMode) {
+    held = true;
+    const starting = original.call(this, mode);
+    await gate;
+    return starting;
+  };
+  try {
+    f = await recreateExtension(f, 'new', () => f.commands.get('hiraishi').handler('off', f.ctx), false);
+    starting = f.handlers.get('session_start')({}, f.ctx) as Promise<void>;
+    await waitFor(() => held, 'the handed-off startup to hold');
+    await shutdown(f, 'new');
+    assert.equal(offRecords(f).length, 1);
+    assert.equal(offRecords(f)[0]?.detail?.unfinished, true);
+    release();
+    await starting;
+    assert.equal(offRecords(f).length, 1);
+  } finally {
+    release();
+    await starting?.catch(() => {});
+    SandboxSession.prototype.start = original;
+    delete (globalThis as any)[key];
+    await f.cleanup();
+  }
+});
+
+integration('an on issued after a handed-off off is not refused as a later off', async () => {
+  const key = Symbol.for('pi-hiraishi.start-off.v1');
+  delete (globalThis as any)[key];
+  let f = await extensionFixture({ networkMode: 'http-get', maxNetworkMode: 'http-all' });
+  try {
+    f = await recreateExtension(f, 'new', () => f.commands.get('hiraishi').handler('off', f.ctx), false);
+    const on = f.commands.get('hiraishi').handler('on', f.ctx);
+    await f.handlers.get('session_start')({}, f.ctx);
+    await on;
+    await expectModeAfterCommand(f, 'http-get');
+    assert.equal(f.notices.some(text => text.includes('an off was issued after this on')), false, f.notices.join('\n'));
+    assert.equal(offRecords(f).length, 1);
+  } finally {
+    delete (globalThis as any)[key];
+    await f.cleanup();
+  }
+});
+
+integration('an on during startup suppresses the handed-off off notice', async () => {
+  const key = Symbol.for('pi-hiraishi.start-off.v1');
+  delete (globalThis as any)[key];
+  let f = await extensionFixture({ networkMode: 'http-get', maxNetworkMode: 'http-all' });
+  try {
+    f = await recreateExtension(f, 'new', () => f.commands.get('hiraishi').handler('off', f.ctx), false);
+    const starting = f.handlers.get('session_start')({}, f.ctx) as Promise<void>;
+    const on = f.commands.get('hiraishi').handler('on', f.ctx);
+    await Promise.all([starting, on]);
+    await new Promise(resolve => setTimeout(resolve, 0));
+    assert.equal(f.notices.filter(text => text.includes('off のまま始まります')).length, 0, f.notices.join('\n'));
+    await expectModeAfterCommand(f, 'http-get');
+  } finally {
+    delete (globalThis as any)[key];
+    await f.cleanup();
+  }
+});
+
+integration('a handed-off off and a pre-start off show only one startup notice', async () => {
+  const key = Symbol.for('pi-hiraishi.start-off.v1');
+  delete (globalThis as any)[key];
+  let f = await extensionFixture({ networkMode: 'http-get', maxNetworkMode: 'http-all' });
+  try {
+    f = await recreateExtension(f, 'new', () => f.commands.get('hiraishi').handler('off', f.ctx), false);
+    await f.commands.get('hiraishi').handler('off', f.ctx);
+    await f.handlers.get('session_start')({}, f.ctx);
+    await new Promise(resolve => setTimeout(resolve, 0));
+    assert.equal(f.notices.filter(text => text.includes('off のまま始まります')).length, 1, f.notices.join('\n'));
+    assert.equal(offRecords(f).length, 2, 'both offs are recorded');
+  } finally {
+    delete (globalThis as any)[key];
+    await f.cleanup();
+  }
+});
+
+integration('tree uses the loaded configuration without reading the file or asking startup grants', async () => {
+  const flags: Record<string, string> = {};
+  const f = await extensionFixture({ networkMode: 'http-get', maxNetworkMode: 'http-get' }, flags, { hasUI: true });
+  const originalStart = SandboxSession.prototype.start;
+  const originalConfig = readFileSync(f.configPath, 'utf8');
+  const modes: (NetworkMode | undefined)[] = [];
+  SandboxSession.prototype.start = async function (mode?: NetworkMode) {
+    modes.push(mode);
+    return originalStart.call(this, mode);
+  };
+  try {
+    writeFileSync(f.configPath, '{');
+    await f.handlers.get('session_tree')({}, f.ctx);
+    assert.deepEqual(modes, ['http-get'], 'the broken file is not read during tree');
+    writeFileSync(f.configPath, originalConfig);
+    flags['hiraishi-grants'] = JSON.stringify({ networkMode: 'http-all' });
+    await f.handlers.get('session_tree')({}, f.ctx);
+    assert.deepEqual(modes, ['http-get', 'http-get']);
+    assert.equal(f.selects.length, 0, 'tree asks no startup permission dialog');
+    const sessions = f.entries.map(entry => entry.data).filter(data => data.kind === 'session');
+    assert.equal(sessions.filter(data => data.phase === 'start').length, 3);
+    assert.equal(sessions.filter(data => data.phase === 'end').length, 2);
+  } finally {
+    writeFileSync(f.configPath, originalConfig);
+    delete flags['hiraishi-grants'];
+    SandboxSession.prototype.start = originalStart;
+    await f.cleanup();
+  }
+});
+
+integration('a worker tree keeps its parent route connected', async () => {
+  const server = new RouteServer();
+  const address = await issueRoute(server);
+  const f = await extensionFixture({ networkMode: 'http-get', maxNetworkMode: 'http-all' }, { 'hiraishi-grants': routeGrants(address) });
+  const connects = () => f.entries.filter(entry => entry.data.kind === 'grant' && entry.data.grant === 'route-connect' && entry.data.target === 'parent').length;
+  const initialConnects = connects();
+  try {
+    await f.handlers.get('session_tree')({}, f.ctx);
+    assert.equal(connects(), initialConnects, 'tree does not reconnect the parent route');
+    server.setState({ off: false, stops: 0, pending: false, instructions: { items: [{ text: 'after tree', at: '2026-12-25T00:00:00.000Z' }], omitted: 0 } });
+    await waitFor(async () => {
+      await f.commands.get('hiraishi').handler('', f.ctx);
+      return f.notices.at(-1)!.includes('利用者の指示: 1 件(親から受け取ったもの)');
+    }, 'the preserved parent route to deliver a new state');
+  } finally { server.close(); await f.cleanup(); }
+});
+
+integration('tree does not recreate an unavailable sandbox but still stops children', async () => {
+  const originalStart = SandboxSession.prototype.start;
+  let active: SandboxSession | undefined;
+  let starts = 0;
+  SandboxSession.prototype.start = async function (mode?: NetworkMode) {
+    starts++;
+    active = this;
+    return originalStart.call(this, mode);
+  };
+  let f: Awaited<ReturnType<typeof extensionFixture>>;
+  try { f = await extensionFixture({ networkMode: 'http-get' }); }
+  finally { SandboxSession.prototype.start = originalStart; }
+  const originalChildrenStop = SubagentSandboxes.prototype.stop;
+  const originalStop = SandboxSession.prototype.stop;
+  let childStops = 0;
+  let sandboxStops = 0;
+  SubagentSandboxes.prototype.stop = async function () {
+    childStops++;
+    return originalChildrenStop.call(this);
+  };
+  SandboxSession.prototype.stop = async function () {
+    sandboxStops++;
+    return originalStop.call(this);
+  };
+  const endRecords = () => f.entries.map(entry => entry.data).filter(data => data.kind === 'session' && data.phase === 'end');
+  try {
+    assert(active);
+    (active as any).state = 'failed';
+    (active as any).failure = 'synthetic unavailable sandbox';
+    await f.handlers.get('session_tree')({}, f.ctx);
+    assert.equal(starts, 1, 'tree does not start a replacement');
+    assert.equal(childStops, 1, 'the unavailable sandbox does not skip child stopping');
+    await new Promise(resolve => setTimeout(resolve, 10));
+    assert(f.notices.some(text => text.includes('synthetic unavailable sandbox')), f.notices.join('\n'));
+    await f.commands.get('hiraishi').handler('', f.ctx);
+    const screenNotice = f.notices.at(-1)!;
+    await f.commands.get('hiraishi').handler('off', f.ctx);
+    const offNotice = f.notices.at(-1)!;
+    assert.match(screenNotice, /synthetic unavailable sandbox/, offNotice);
+    assert.match(offNotice, /synthetic unavailable sandbox/, screenNotice);
+    assert.equal(sandboxStops, 0, 'tree does not replace the original failure with a stop failure');
+    assert.equal(endRecords().length, 0, 'a tree that cannot replace the sandbox writes no end');
+    await shutdown(f, 'new');
+    assert.equal(endRecords().length, 1, 'the later shutdown writes the one paired end');
+  } finally {
+    SubagentSandboxes.prototype.stop = originalChildrenStop;
+    SandboxSession.prototype.stop = originalStop;
+    await f.cleanup();
+  }
+});
+
+integration('an off during tree waits for the move and the new sandbox starts off', async () => {
+  const f = await extensionFixture({ networkMode: 'http-get', maxNetworkMode: 'http-all' });
+  const originalStop = SubagentSandboxes.prototype.stop;
+  const originalStart = SandboxSession.prototype.start;
+  const modes: (NetworkMode | undefined)[] = [];
+  let waiting = false;
+  let release: () => void = () => {};
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  SubagentSandboxes.prototype.stop = async function () {
+    waiting = true;
+    await gate;
+    return originalStop.call(this);
+  };
+  SandboxSession.prototype.start = async function (mode?: NetworkMode) {
+    modes.push(mode);
+    return originalStart.call(this, mode);
+  };
+  let tree: Promise<any> | undefined;
+  let off: Promise<any> | undefined;
+  try {
+    tree = f.handlers.get('session_tree')({}, f.ctx);
+    await waitFor(() => waiting, 'the tree child stop');
+    let settled = false;
+    off = f.commands.get('hiraishi').handler('off', f.ctx);
+    void off!.then(() => { settled = true; }, () => { settled = true; });
+    await new Promise(resolve => setTimeout(resolve, 20));
+    assert.equal(settled, false, 'the off command waits for the queued tree');
+    release();
+    await Promise.all([tree, off]);
+    assert.deepEqual(modes, ['off']);
+    assert.equal(offRecords(f).length, 1);
+  } finally {
+    release();
+    await Promise.allSettled([tree, off]);
+    SubagentSandboxes.prototype.stop = originalStop;
+    SandboxSession.prototype.start = originalStart;
+    await f.cleanup();
+  }
+});
+
+integration('tree closes the old sandbox before a slow child stop and continues after its failure', async () => {
+  const errors: string[] = [];
+  const f = await extensionFixture({ networkMode: 'http-get', maxNetworkMode: 'http-all' }, {}, { errors });
+  const originalStop = SandboxSession.prototype.stop;
+  const originalChildrenStop = SubagentSandboxes.prototype.stop;
+  const originalStart = SandboxSession.prototype.start;
+  const order: string[] = [];
+  const modes: (NetworkMode | undefined)[] = [];
+  let release: () => void = () => {};
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  SandboxSession.prototype.stop = async function () {
+    order.push('sandbox');
+    return originalStop.call(this);
+  };
+  SubagentSandboxes.prototype.stop = async function () {
+    order.push('children');
+    await gate;
+    return { stopped: 0, failure: new Error('synthetic tree child stop') };
+  };
+  SandboxSession.prototype.start = async function (mode?: NetworkMode) {
+    modes.push(mode);
+    return originalStart.call(this, mode);
+  };
+  let tree: Promise<any> | undefined;
+  try {
+    tree = f.handlers.get('session_tree')({}, f.ctx);
+    await waitFor(() => order.length === 2, 'both stops to start');
+    assert.deepEqual(order, ['sandbox', 'children']);
+    release();
+    await tree;
+    assert.deepEqual(modes, ['http-get'], 'the child failure does not prevent the replacement');
+    const notice = 'Hiraishi: stopping a child sandbox failed: synthetic tree child stop';
+    assert.equal(f.notices.includes(notice), false, 'the handler returns before the deferred notice');
+    await waitFor(() => f.notices.includes(notice), 'the deferred child-stop notice');
+    await new Promise(resolve => setTimeout(resolve, 20));
+    assert.equal(f.notices.filter(text => text === notice).length, 1, 'the timer shows the child-stop failure once');
+    assert.equal(errors.filter(text => text === notice).length, 1, 'without a UI the failure also reaches standard error');
+  } finally {
+    release();
+    await tree?.catch(() => {});
+    SandboxSession.prototype.stop = originalStop;
+    SubagentSandboxes.prototype.stop = originalChildrenStop;
+    SandboxSession.prototype.start = originalStart;
+    await f.cleanup();
+  }
+});
 
 integration('a sandbox cannot connect to a route socket even in a readable place', async () => {
   const f = await fixture();
@@ -1454,14 +1976,14 @@ integration('a parent off stops the child network and its running host operation
     await f.commands.get('hiraishi').handler('', f.ctx);
     assert.match(f.notices.at(-1)!, /親との経路: 接続中/);
     // An instruction arrives, an operation is defined, and a run is going when the parent turns off.
-    server.setState({ off: false, stops: 0, instructions: { items: [{ text: 'slow-op を実行して', at: '2026-12-25T00:00:00.000Z' }], omitted: 0 } });
+    server.setState({ pending: false, off: false, stops: 0, instructions: { items: [{ text: 'slow-op を実行して', at: '2026-12-25T00:00:00.000Z' }], omitted: 0 } });
     await waitFor(async () => { await f.commands.get('hiraishi').handler('', f.ctx); return /利用者の指示: 1 件\(親から受け取ったもの\)/.test(f.notices.at(-1)!); }, 'the instruction to arrive');
     await f.nested.execute('call-define', 'hiraishi_request', { effect: 'define slow-op', reason: 'greet', definition: { description: 'Sleep.', script: 'touch started-marker; sleep 30' } });
     f.auditorAnswers.push({ role: 'assistant', content: [{ type: 'text', text: JSON.stringify({ decision: 'allow', instruction: 'slow-op を実行して', findings: [] }) }], stopReason: 'stop', timestamp: 0 });
     const running = f.nested.execute('call-run', 'hiraishi_request', { effect: 'run slow-op', reason: 'r', args: {} });
     await waitFor(() => existsSync(`${f.root}/project/started-marker`), 'the run to start');
     // The parent turns off.
-    server.setState({ off: true, stops: 1, instructions: { items: [{ text: 'slow-op を実行して', at: '2026-12-25T00:00:00.000Z' }], omitted: 0 } });
+    server.setState({ pending: false, off: true, stops: 1, instructions: { items: [{ text: 'slow-op を実行して', at: '2026-12-25T00:00:00.000Z' }], omitted: 0 } });
     await waitFor(() => viaParentOff(f).length === 1, 'the parent off to be processed');
     // The run that was going was stopped.
     const stopped = await running;
@@ -1482,11 +2004,11 @@ integration('a parent off stops the child network and its running host operation
     assert.equal(f.notices.slice(beforeOff).some(text => /親のセッションが off/.test(text)), false, 'the child off is not refused');
     assert(f.entries.some(entry => entry.data.kind === 'grant' && entry.data.grant === 'network-mode' && entry.data.detail?.command === 'off' && !entry.data.detail?.via), 'the child off was processed');
     // The parent turns on: only the prohibition lifts. The child stays off and says so.
-    server.setState({ off: false, stops: 0, instructions: { items: [{ text: 'slow-op を実行して', at: '2026-12-25T00:00:00.000Z' }], omitted: 0 } });
+    server.setState({ pending: false, off: false, stops: 0, instructions: { items: [{ text: 'slow-op を実行して', at: '2026-12-25T00:00:00.000Z' }], omitted: 0 } });
     await waitFor(() => f.notices.some(text => text.includes('このセッションは off のまま')), 'the parent on notice');
     await f.commands.get('hiraishi').handler('', f.ctx);
     assert.match(f.notices.at(-1)!, /^hiraishi: 通信 off /m);
-    // The child's user returns with on: the mode the off left comes back.
+    // The child's user returns with on: the configured mode comes back, not the mode name that was refused.
     await f.commands.get('hiraishi').handler('on', f.ctx);
     await f.commands.get('hiraishi').handler('', f.ctx);
     assert.match(f.notices.at(-1)!, /^hiraishi: 通信 http-get /m);
@@ -1508,7 +2030,7 @@ integration('a parent off stops the subagents the child started', async () => {
     const subagent = f.nested.execute('call-sub', 'hiraishi_subagent', { task: 'work', permissions: { networkMode: 'http-get', reason: 'r' } });
     await waitFor(() => f.entries.some(entry => entry.data.kind === 'grant' && entry.data.grant === 'subagent'), 'the subagent to start');
     // The parent turns off: the subagent sandbox is stopped and the record counts it.
-    server.setState({ off: true, stops: 1, instructions: noInstructions });
+    server.setState({ pending: false, off: true, stops: 1, instructions: noInstructions });
     await waitFor(() => viaParentOff(f).length === 1, 'the parent off to be processed');
     assert.equal(viaParentOff(f)[0]!.detail.stopped, 1, 'the off counted the subagent it stopped');
     release();
@@ -1518,7 +2040,7 @@ integration('a parent off stops the subagents the child started', async () => {
 
 integration('a child that starts while the parent is off never opens the network', async () => {
   const server = new RouteServer();
-  server.setState({ off: true, stops: 1, instructions: noInstructions });
+  server.setState({ pending: false, off: true, stops: 1, instructions: noInstructions });
   const address = await issueRoute(server);
   const f = await extensionFixture({ networkMode: 'http-get' }, { 'hiraishi-grants': routeGrants(address) });
   try {
@@ -1533,7 +2055,7 @@ integration('a child that starts while the parent is off never opens the network
     await f.commands.get('hiraishi').handler('on', f.ctx);
     assert.match(f.notices.at(-1)!, /親のセッションが off/);
     // The parent on lets the child's user restore the mode the child would have started with.
-    server.setState({ off: false, stops: 0, instructions: noInstructions });
+    server.setState({ pending: false, off: false, stops: 0, instructions: noInstructions });
     await waitFor(() => f.notices.some(text => text.includes('このセッションは off のまま')), 'the parent on notice');
     await f.commands.get('hiraishi').handler('on', f.ctx);
     admitted(await nestedFetch(f.nested, 'call-fetch2', 'anywhere.invalid'), 'the child user restored http-get');
@@ -1547,19 +2069,19 @@ integration('mode commands run in the order they arrive, whether typed in the ch
   try {
     // Typed on, then a parent off while the switch is still going: the off queues behind it and ends the child off.
     const on = f.commands.get('hiraishi').handler('on', f.ctx);
-    server.setState({ off: true, stops: 1, instructions: noInstructions });
+    server.setState({ pending: false, off: true, stops: 1, instructions: noInstructions });
     await on;
     await waitFor(() => viaParentOff(f).length === 1, 'the parent off');
     await f.commands.get('hiraishi').handler('', f.ctx);
     assert.match(f.notices.at(-1)!, /^hiraishi: 通信 off /m);
     // The parent on lifts only the prohibition; typed off then on ends on, in the order typed.
-    server.setState({ off: false, stops: 0, instructions: noInstructions });
+    server.setState({ pending: false, off: false, stops: 0, instructions: noInstructions });
     await waitFor(() => f.notices.some(text => text.includes('このセッションは off のまま')), 'the parent on notice');
     const off = f.commands.get('hiraishi').handler('off', f.ctx);
     const on2 = f.commands.get('hiraishi').handler('on', f.ctx);
     await Promise.all([off, on2]);
     await f.commands.get('hiraishi').handler('', f.ctx);
-    assert.match(f.notices.at(-1)!, /^hiraishi: 通信 allowlist /m, 'the on typed second restores the mode the off left');
+    assert.match(f.notices.at(-1)!, /^hiraishi: 通信 allowlist /m, 'the on typed second falls back to the allow list, since the configuration starts off');
   } finally { server.close(); await f.cleanup(); }
 });
 
@@ -1571,7 +2093,7 @@ integration('instructions the parent records reach the child and judge its runs 
     await f.commands.get('hiraishi').handler('', f.ctx);
     assert.match(f.notices.at(-1)!, /利用者の指示: 0 件\(親から受け取ったもの\)/);
     // The parent records an instruction; the child receives it whole and the screen says so.
-    server.setState({ off: false, stops: 0, instructions: { items: [{ text: 'slow-op を実行して', at: '2026-12-25T00:00:00.000Z' }], omitted: 0 } });
+    server.setState({ pending: false, off: false, stops: 0, instructions: { items: [{ text: 'slow-op を実行して', at: '2026-12-25T00:00:00.000Z' }], omitted: 0 } });
     await waitFor(async () => { await f.commands.get('hiraishi').handler('', f.ctx); return /利用者の指示: 1 件\(親から受け取ったもの\)/.test(f.notices.at(-1)!); }, 'the instruction to arrive');
     // A run the instruction asks for runs without a dialog, and the result quotes the instruction it relied on.
     await f.nested.execute('call-define', 'hiraishi_request', { effect: 'define slow-op', reason: 'greet', definition: { description: 'Say ran.', script: 'echo ran' } });
@@ -1594,11 +2116,12 @@ integration('a child whose route closes keeps the state it had, and the prohibit
   const address = await issueRoute(server);
   const f = await extensionFixture({ networkMode: 'http-get' }, { 'hiraishi-grants': routeGrants(address) });
   try {
-    server.setState({ off: true, stops: 1, instructions: noInstructions });
+    server.setState({ pending: false, off: true, stops: 1, instructions: noInstructions });
     await waitFor(() => viaParentOff(f).length === 1, 'the parent off');
     // The route ends while the parent is off: the child keeps the state it had, prohibition included.
     server.close();
     await waitFor(async () => { await f.commands.get('hiraishi').handler('', f.ctx); return /親との経路: 切断/.test(f.notices.at(-1)!); }, 'the disconnect to show');
+    assert.equal(f.notices.some(text => text.includes('親で打たれた文が届かないまま')), false, 'a disconnect without pending input gives no pending notice');
     await f.commands.get('hiraishi').handler('on', f.ctx);
     assert.match(f.notices.at(-1)!, /再起動/, 'the prohibition stays after the disconnect, and says the route is cut');
     await f.commands.get('hiraishi').handler('', f.ctx);
@@ -1755,6 +2278,12 @@ integration('a route that cannot be created lets the child start without one, wi
     assert.equal(errors.filter(text => text.includes('子への経路を作れませんでした')).length, 1, 'a parent without a UI also gets the warning on stderr');
     const absent = f.entries.map(entry => entry.data).filter(data => data.kind === 'grant' && data.grant === 'route-absent');
     assert.deepEqual(absent.map(data => data.target), ['fix', 'fix2'], 'each child without a route is recorded by name');
+    if (previous === undefined) delete process.env.TMPDIR; else process.env.TMPDIR = previous;
+    await f.handlers.get('session_tree')({}, f.ctx);
+    process.env.TMPDIR = longTmp;
+    const third = await f.nested.execute('call-start-3', 'hiraishi_host', { command: 'hc', operation: 'run', name: 'fix3', cwd: f.ctx.cwd, task: 't' });
+    assert.equal((third.result.details as any).status, 'complete', JSON.stringify(third.result));
+    assert.equal(f.notices.filter(text => text.includes('子への経路を作れませんでした')).length, 2, 'the replacement session warns once again');
   } finally {
     console.error = originalError;
     if (previous === undefined) delete process.env.TMPDIR; else process.env.TMPDIR = previous;
@@ -1812,6 +2341,7 @@ integration('an off issued while an on waits in a ceiling-off session keeps host
 integration('a child whose sandbox fails to start after connecting closes its route', async () => {
   const server = new RouteServer();
   const address = await issueRoute(server);
+  server.setState({ pending: true, off: false, stops: 0, instructions: noInstructions });
   // A writable directory whose .git is a symlink: the launch-time protected-path walk refuses it, after the route connected.
   const trap = mkdtempSync('/tmp/hiraishi-fix6-');
   mkdirSync(`${trap}/writable`);
@@ -1823,6 +2353,9 @@ integration('a child whose sandbox fails to start after connecting closes its ro
       // The child really connected before the sandbox start failed: the connect is recorded, and the parent saw it.
       assert(f.entries.some(entry => entry.data.kind === 'grant' && entry.data.grant === 'route-connect'), 'the child connected before it failed');
       await waitFor(() => server.children().length === 1 && !workerConnected(server.children()[0]!), 'the failed child to disconnect', 5000);
+      await new Promise(resolve => setTimeout(resolve, 20));
+      assert.equal(f.entries.some(entry => entry.data.kind === 'grant' && entry.data.grant === 'route-disconnect'), false, 'the child own startup failure is not a parent route disconnect');
+      assert.equal(f.notices.some(text => text.includes('親で打たれた文が届かないまま、経路が切れました')), false, 'the child own startup failure emits no disconnect warning');
     } finally { await f.cleanup(); }
   } finally { server.close(); rmSync(trap, { recursive: true, force: true }); }
 });
@@ -1858,26 +2391,30 @@ integration('a child started while the parent is off is told off first, and the 
   } finally { await f.cleanup(); rmSync(dir, { recursive: true, force: true }); }
 });
 
-// Restart the fixture's session the way /new does, holding the sandbox start so the test can act while the startup
-// is in flight. `during` runs while the startup holds; `beforeRelease` waits for receipt before the start is released,
-// and what `during` returns is awaited after the startup settles, so commands it issued have run by then.
-const restartHeld = async (f: Awaited<ReturnType<typeof extensionFixture>>, server: RouteServer, during: () => void | Promise<void>, beforeRelease?: () => void | Promise<void>) => {
+// Recreate the extension as /new does, then hold its first sandbox start so the test can act while startup is in flight.
+const restartHeld = async (f: Awaited<ReturnType<typeof extensionFixture>>, server: RouteServer,
+  during: (f: Awaited<ReturnType<typeof extensionFixture>>) => void | Promise<void>,
+  beforeRelease?: (f: Awaited<ReturnType<typeof extensionFixture>>) => void | Promise<void>) => {
   let hit = false;
   let release: () => void = () => {};
   const gate = new Promise<void>(resolve => { release = resolve; });
   const original = SandboxSession.prototype.start;
   SandboxSession.prototype.start = async function (mode?: NetworkMode) { hit = true; await gate; return original.call(this, mode); };
+  let next: Awaited<ReturnType<typeof extensionFixture>> | undefined;
   try {
-    await f.handlers.get('session_before_switch')({}, f.ctx);
-    // Wait for the parent server to see the old connection close, so the reconnect is accepted.
-    await waitFor(() => server.children().every(child => !workerConnected(child)), 'the old connection to close');
-    const starting = f.handlers.get('session_start')({}, f.ctx) as Promise<void>;
+    next = await recreateExtension(f, 'new', () =>
+      waitFor(() => server.children().every(child => !workerConnected(child)), 'the old connection to close'), false);
+    const starting = next.handlers.get('session_start')({}, next.ctx) as Promise<void>;
     await waitFor(() => hit, 'the startup to hold at the sandbox start');
-    const pending = during();
-    await beforeRelease?.();
+    const pending = during(next);
+    await beforeRelease?.(next);
     release();
     await starting;
     await pending;
+    return next;
+  } catch (error) {
+    await next?.cleanup();
+    throw error;
   } finally {
     SandboxSession.prototype.start = original;
     release();
@@ -1888,10 +2425,10 @@ const restartHeld = async (f: Awaited<ReturnType<typeof extensionFixture>>, serv
 integration('a parent off during startup is processed after it and ends the child off', async () => {
   const server = new RouteServer();
   const address = await issueRoute(server);
-  const f = await extensionFixture({ networkMode: 'http-get' }, { 'hiraishi-grants': routeGrants(address) });
+  let f = await extensionFixture({ networkMode: 'http-get' }, { 'hiraishi-grants': routeGrants(address) });
   try {
-    await restartHeld(f, server, () => { server.setState({ off: true, stops: 1, instructions: noInstructions }); }, () =>
-      waitFor(() => f.entries.filter(entry => entry.data.kind === 'grant' && entry.data.grant === 'route-off-received').length === 1, 'the parent off to be received'));
+    f = await restartHeld(f, server, () => { server.setState({ pending: false, off: true, stops: 1, instructions: noInstructions }); }, next =>
+      waitFor(() => next.entries.filter(entry => entry.data.kind === 'grant' && entry.data.grant === 'route-off-received').length === 1, 'the parent off to be received'));
     assert.equal(viaParentOff(f).length, 1, 'the off was fully processed before session_start returned');
     await f.commands.get('hiraishi').handler('', f.ctx);
     assert.match(f.notices.at(-1)!, /^hiraishi: 通信 off /m, 'the child ends off');
@@ -1905,9 +2442,9 @@ integration('a parent off during startup is processed after it and ends the chil
 integration('a typed off during startup is processed after it and ends the child off', async () => {
   const server = new RouteServer();
   const address = await issueRoute(server);
-  const f = await extensionFixture({ networkMode: 'http-get' }, { 'hiraishi-grants': routeGrants(address) });
+  let f = await extensionFixture({ networkMode: 'http-get' }, { 'hiraishi-grants': routeGrants(address) });
   try {
-    await restartHeld(f, server, () => f.commands.get('hiraishi').handler('off', f.ctx));
+    f = await restartHeld(f, server, next => next.commands.get('hiraishi').handler('off', next.ctx));
     await f.commands.get('hiraishi').handler('', f.ctx);
     assert.match(f.notices.at(-1)!, /^hiraishi: 通信 off /m, 'the child ends off');
     assert.equal(f.notices.some(text => /changing/.test(text)), false, `no "sandbox changing" failure: ${f.notices.join('\n')}`);
@@ -1921,14 +2458,14 @@ integration('a typed off during startup is processed after it and ends the child
 integration('a parent off then on during startup still processes the off and leaves the child off', async () => {
   const server = new RouteServer();
   const address = await issueRoute(server);
-  const f = await extensionFixture({ networkMode: 'http-get' }, { 'hiraishi-grants': routeGrants(address) });
+  let f = await extensionFixture({ networkMode: 'http-get' }, { 'hiraishi-grants': routeGrants(address) });
   try {
-    await restartHeld(f, server, () => {
-      server.setState({ off: true, stops: 1, instructions: noInstructions });
-    }, async () => {
-      await waitFor(() => f.entries.filter(entry => entry.data.kind === 'grant' && entry.data.grant === 'route-off-received').length === 1, 'the parent off to be received');
-      server.setState({ off: false, stops: 1, instructions: noInstructions });
-      await waitFor(() => f.notices.some(text => text.includes('このセッションは off のまま')), 'the parent on to be received');
+    f = await restartHeld(f, server, () => {
+      server.setState({ pending: false, off: true, stops: 1, instructions: noInstructions });
+    }, async next => {
+      await waitFor(() => next.entries.filter(entry => entry.data.kind === 'grant' && entry.data.grant === 'route-off-received').length === 1, 'the parent off to be received');
+      server.setState({ pending: false, off: false, stops: 1, instructions: noInstructions });
+      await waitFor(() => next.notices.some(text => text.includes('このセッションは off のまま')), 'the parent on to be received');
     });
     assert.equal(viaParentOff(f).length, 1, 'the off record was already complete when session_start returned');
     await f.commands.get('hiraishi').handler('', f.ctx);
@@ -1940,16 +2477,16 @@ integration('a parent off then on during startup still processes the off and lea
 integration('a parent off that arrives while an on waits in line refuses it without opening the communication', async () => {
   const server = new RouteServer();
   const address = await issueRoute(server);
-  const f = await extensionFixture({ networkMode: 'off', maxNetworkMode: 'http-get' }, { 'hiraishi-grants': routeGrants(address) });
+  let f = await extensionFixture({ networkMode: 'off', maxNetworkMode: 'http-get' }, { 'hiraishi-grants': routeGrants(address) });
   const changed: NetworkMode[] = [];
   const original = SandboxSession.prototype.changeMode;
   SandboxSession.prototype.changeMode = function (mode: NetworkMode) { changed.push(mode); return original.call(this, mode); };
   try {
-    await restartHeld(f, server, () => {
+    f = await restartHeld(f, server, next => {
       // The on is issued first and waits behind the startup; the parent off arrives after it.
-      void f.commands.get('hiraishi').handler('on', f.ctx);
-      server.setState({ off: true, stops: 1, instructions: noInstructions });
-    }, () => waitFor(() => f.entries.filter(entry => entry.data.kind === 'grant' && entry.data.grant === 'route-off-received').length === 1, 'the parent off to be received'));
+      void next.commands.get('hiraishi').handler('on', next.ctx);
+      server.setState({ pending: false, off: true, stops: 1, instructions: noInstructions });
+    }, next => waitFor(() => next.entries.filter(entry => entry.data.kind === 'grant' && entry.data.grant === 'route-off-received').length === 1, 'the parent off to be received'));
     await waitFor(() => viaParentOff(f).length === 1, 'the parent off record');
     assert.deepEqual(changed, [], `neither the refused on nor an already-off parent off changed the mode: ${changed}`);
     const onRecord = f.entries.map(entry => entry.data).find(data => data.kind === 'grant' && data.grant === 'network-mode' && data.detail?.command === 'on');
@@ -1967,7 +2504,7 @@ integration('while the parent is off, a subagent asking for wider network is ref
   const address = await issueRoute(server);
   const f = await extensionFixture({ networkMode: 'http-get' }, { 'hiraishi-grants': routeGrants(address) }, { hasUI: true, selectAnswer: 'Allow requested permissions' });
   try {
-    server.setState({ off: true, stops: 1, instructions: noInstructions });
+    server.setState({ pending: false, off: true, stops: 1, instructions: noInstructions });
     await waitFor(() => viaParentOff(f).length === 1, 'the parent off');
     const outcome = await f.nested.execute('call-sub', 'hiraishi_subagent', { task: 'work', mode: 'work', permissions: { networkMode: 'http-get', reason: 'r' } });
     assert.equal(f.selects.length, 0, `no dialog was opened: ${JSON.stringify(f.selects)}`);
@@ -1975,7 +2512,7 @@ integration('while the parent is off, a subagent asking for wider network is ref
     assert.equal((outcome.result.details as any).denial?.target, 'network');
     assert.match((outcome.result.content[0] as { text: string }).text, /parent session is off/);
     // The user's own off is not this check: with the parent on, the same request goes to the dialog as before.
-    server.setState({ off: false, stops: 0, instructions: noInstructions });
+    server.setState({ pending: false, off: false, stops: 0, instructions: noInstructions });
     await waitFor(() => f.notices.some(text => text.includes('このセッションは off のまま')), 'the parent on');
     await f.commands.get('hiraishi').handler('on', f.ctx);
     await f.nested.execute('call-sub2', 'hiraishi_subagent', { task: 'work', mode: 'work', permissions: { networkMode: 'http-all', reason: 'r' } });
@@ -1988,24 +2525,26 @@ integration('while the parent is off, a subagent asking for wider network is ref
 integration('a parent off heard before the route cut still starts the child off after /new', async () => {
   const server = new RouteServer();
   const address = await issueRoute(server);
-  const f = await extensionFixture({ networkMode: 'http-get' }, { 'hiraishi-grants': routeGrants(address) });
+  const errors: string[] = [];
+  let f = await extensionFixture({ networkMode: 'http-get' }, { 'hiraishi-grants': routeGrants(address) }, { errors });
   try {
-    server.setState({ off: true, stops: 1, instructions: noInstructions });
+    server.setState({ pending: false, off: true, stops: 1, instructions: noInstructions });
     await waitFor(() => viaParentOff(f).length === 1, 'the parent off');
     // The parent goes away while off: the route is cut.
     server.close();
     await waitFor(() => f.entries.some(entry => entry.data.kind === 'grant' && entry.data.grant === 'route-disconnect'), 'the disconnect');
     // The child's /new: the extension is re-created and cannot reconnect. The off last heard on this token holds.
-    await f.handlers.get('session_before_switch')({}, f.ctx);
-    await f.handlers.get('session_start')({}, f.ctx);
+    f = await recreateExtension(f);
     await f.commands.get('hiraishi').handler('', f.ctx);
     assert.match(f.notices.at(-1)!, /^hiraishi: 通信 off /m, 'the child starts off after /new');
     assert.match(f.notices.at(-1)!, /親との経路: なし/);
     assert.doesNotMatch(f.notices.at(-1)!, /戻す/, 'a child whose parent is off is not offered the on line');
     assert(f.entries.some(entry => entry.data.kind === 'grant' && entry.data.grant === 'route-absent'), 'the absent route is recorded');
+    assert.deepEqual(errors, ['Hiraishi: 親との経路につなげませんでした。親が off だったため、このセッションも off で起動します。戻すには pi を再起動してください。']);
     await f.commands.get('hiraishi').handler('on', f.ctx);
     assert.match(f.notices.at(-1)!, /再起動/, 'on is refused with the restart reason, not a wait');
     assert(JSON.stringify(f.entries).includes('parent-off'), 'the refusal is recorded');
+    assert.deepEqual(errors.slice(1), [f.notices.at(-1)], 'without a UI the refusal also reaches standard error');
   } finally { server.close(); await f.cleanup(); }
 });
 
@@ -2031,7 +2570,7 @@ integration('a session that ends while the route issue waits does not start the 
     const starting = f.nested.execute('call-start', 'hiraishi_host', { command: 'hc', operation: 'run', name: 'fix', cwd: f.ctx.cwd, task: 't' });
     await waitFor(() => waiting, 'the issue to wait');
     // The session ends while the issue waits: the route server is closed underneath it.
-    await f.handlers.get('session_before_switch')({}, f.ctx);
+    await shutdown(f);
     release();
     const outcome = await starting;
     assert.equal((outcome.result.details as any).status, 'blocked', JSON.stringify(outcome.result).slice(0, 400));
@@ -2047,13 +2586,15 @@ integration('a session that ends while the route issue waits does not start the 
 
 // A parent session switch with a connected worker tells the user once, and the old route cannot be reconnected.
 integration('a session switch with connected workers tells the user once, and the old route cannot be reconnected', async () => {
+  const errors: string[] = [];
   const dir = mkdtempSync('/tmp/hiraishi-parent-switch-');
   const capture = `${dir}/argv.txt`;
   const script = `${dir}/capture.sh`;
   writeFileSync(script, `#!/bin/sh\nprintf '%s\\n' "$@" > ${capture}\n`);
   chmodSync(script, 0o755);
   const hostCommands = [{ name: 'hc', path: script, starts: 'run', operations: [{ name: 'run', argv: ['run', '--name', '{name}', '--cwd', '{cwd}', 'pi', '-e', '{hiraishi}', '--hiraishi-grants', '{grants}', '{task}'] }] }];
-  const f = await extensionFixture({ networkMode: 'http-get', maxNetworkMode: 'http-all', hostCommands });
+  let f = await extensionFixture({ networkMode: 'http-get', maxNetworkMode: 'http-all', hostCommands }, {}, { errors });
+  const warning = 'Hiraishi: 1 人の作業者との経路が切れました。以後の off と指示は届きません。';
   try {
     const started = await f.nested.execute('call-start', 'hiraishi_host', { command: 'hc', operation: 'run', name: 'fix', cwd: f.ctx.cwd, task: 't' });
     assert.equal((started.result.details as any).status, 'complete', JSON.stringify(started.result));
@@ -2061,36 +2602,35 @@ integration('a session switch with connected workers tells the user once, and th
     const route = JSON.parse(argv[argv.indexOf('--hiraishi-grants') + 1]!).parent.route;
     const opened = await connectRoute(route, { onState: () => {}, onDisconnect: () => {} });
     assert(opened, 'the child connected');
-    // The parent's /new cuts the route but does not write into the old screen, which is about to be destroyed.
-    const beforeNew = f.notices.length;
-    await f.handlers.get('session_before_switch')({}, f.ctx);
-    assert.equal(f.notices.slice(beforeNew).some(text => text.includes('1 人の作業者との経路が切れました')), false, f.notices.join('\n'));
-    // The old route cannot be reconnected: the server's directory is gone with the session (/reload included).
-    assert.equal(existsSync(route.socket), false, 'the socket is gone with the session');
+    const previous = f;
+    const beforeNew = previous.notices.length;
+    f = await recreateExtension(f, 'new', () => {
+      assert.equal(previous.notices.slice(beforeNew).some(text => text.includes('1 人の作業者との経路が切れました')), false);
+      assert.equal(existsSync(route.socket), false, 'the socket is gone with the session');
+    });
     const again = await connectRoute(route, { onState: () => {}, onDisconnect: () => {} });
     assert.equal(again, undefined, 'the old address no longer connects');
-    // The next session_start schedules the deferred count once, and its screen lists no old worker.
-    await f.handlers.get('session_start')({}, f.ctx);
-    await waitFor(() => f.notices.slice(beforeNew).filter(text => text.includes('1 人の作業者との経路が切れました')).length === 1, 'the deferred count after session_start');
+    await waitFor(() => f.notices.filter(text => text.includes('1 人の作業者との経路が切れました')).length === 1, 'the deferred count after the new extension starts');
     await f.commands.get('hiraishi').handler('', f.ctx);
     assert.doesNotMatch(f.notices.at(-1)!, /作業者:/, 'the new session lists no worker');
-    // /reload ends the old extension with session_shutdown alone: the same notice, and the route still cannot reconnect.
     const second = await f.nested.execute('call-start-2', 'hiraishi_host', { command: 'hc', operation: 'run', name: 'fix2', cwd: f.ctx.cwd, task: 't' });
     assert.equal((second.result.details as any).status, 'complete', JSON.stringify(second.result));
     const argv2 = readFileSync(capture, 'utf8').split('\n');
     const route2 = JSON.parse(argv2[argv2.indexOf('--hiraishi-grants') + 1]!).parent.route;
     const opened2 = await connectRoute(route2, { onState: () => {}, onDisconnect: () => {} });
     assert(opened2, 'the second child connected');
-    const before = f.notices.length;
-    await f.handlers.get('session_shutdown')({ type: 'session_shutdown', reason: 'reload' }, f.ctx);
-    assert.equal(f.notices.slice(before).some(text => text.includes('1 人の作業者との経路が切れました')), false, 'the old shutdown hook writes nothing');
-    assert.equal(existsSync(route2.socket), false, 'the reload removed the server directory');
-    await f.handlers.get('session_start')({}, f.ctx);
-    await waitFor(() => f.notices.slice(before).filter(text => text.includes('1 人の作業者との経路が切れました')).length === 1, 'the reload path tells the user after the next start');
+    const beforeReload = f;
+    const noticeCount = beforeReload.notices.length;
+    f = await recreateExtension(f, 'reload', () => {
+      assert.equal(beforeReload.notices.slice(noticeCount).some(text => text.includes('1 人の作業者との経路が切れました')), false);
+      assert.equal(existsSync(route2.socket), false, 'the reload removed the server directory');
+    });
+    await waitFor(() => f.notices.filter(text => text.includes('1 人の作業者との経路が切れました')).length === 1, 'the reload notice after the recreated extension starts');
+    assert.deepEqual(errors, [warning, warning], 'the new and reload warnings both reach stderr with their content intact');
   } finally { await f.cleanup(); rmSync(dir, { recursive: true, force: true }); }
 });
 
-integration('an off while a subagent approval is open cancels it before the sandbox opens', async () => {
+integration('an off followed by a parent on while a subagent approval is open cancels it before the sandbox opens', async () => {
   const server = new RouteServer();
   const address = await issueRoute(server);
   const f = await extensionFixture({ networkMode: 'off', maxNetworkMode: 'http-get' }, { 'hiraishi-grants': routeGrants(address) }, { hasUI: true, selectAnswer: 'Allow requested permissions' });
@@ -2105,9 +2645,11 @@ integration('an off while a subagent approval is open cancels it before the sand
   try {
     const pending = f.nested.execute('call-sub', 'hiraishi_subagent', { task: 'work', permissions: { networkMode: 'http-get', reason: 'r' } });
     await waitFor(() => f.selects.length === 1, 'the subagent approval to open');
-    server.setState({ off: true, stops: 1, instructions: noInstructions });
-    // Let the off finish before answering, as in the report: the old snapshot still looked current at that point.
+    server.setState({ pending: false, off: true, stops: 1, instructions: noInstructions });
+    // Let the off and the parent on finish before answering: the count still invalidates the old snapshot.
     await waitFor(() => viaParentOff(f).length === 1, 'the parent off to finish');
+    server.setState({ pending: false, off: false, stops: 1, instructions: noInstructions });
+    await waitFor(() => f.notices.some(text => text.includes('親のセッションは on になりました')), 'the parent on to finish');
     release();
     const outcome = await pending;
     assert.equal((outcome.result.details as any).status, 'cancelled', JSON.stringify(outcome.result).slice(0, 400));
@@ -2150,15 +2692,15 @@ integration('a repeated parent off stops new work, but an instructions-only stat
   let release: () => void = () => {};
   let subagent: Promise<any> | undefined;
   try {
-    server.setState({ off: true, stops: 1, instructions: noInstructions });
+    server.setState({ pending: false, off: true, stops: 1, instructions: noInstructions });
     await waitFor(() => viaParentOff(f).length === 1, 'the first parent off');
     f.responses.push(new Promise(resolve => { release = () => resolve(f.assistant([{ type: 'text', text: 'done' }])); }));
     subagent = f.nested.execute('call-sub', 'hiraishi_subagent', { task: 'work', permissions: { networkMode: 'off', reason: 'r' } });
     await waitFor(() => f.entries.some(entry => entry.data.kind === 'grant' && entry.data.grant === 'subagent'), 'the network-free subagent to start');
-    server.setState({ off: true, stops: 2, instructions: noInstructions });
+    server.setState({ pending: false, off: true, stops: 2, instructions: noInstructions });
     await waitFor(() => viaParentOff(f).length === 2, 'the repeated parent off', 2000);
     assert.equal(viaParentOff(f)[1]!.detail.stopped, 1, 'the second off stopped the child started after the first');
-    server.setState({ off: true, stops: 2, instructions: { items: [{ text: '新しい指示', at: '2026-12-25T00:00:00.000Z' }], omitted: 0 } });
+    server.setState({ pending: false, off: true, stops: 2, instructions: { items: [{ text: '新しい指示', at: '2026-12-25T00:00:00.000Z' }], omitted: 0 } });
     await waitFor(async () => {
       await f.commands.get('hiraishi').handler('', f.ctx);
       return /利用者の指示: 1 件\(親から受け取ったもの\)/.test(f.notices.at(-1)!);
@@ -2182,19 +2724,27 @@ integration('host children and subagents started while off is stopping see off a
   const hostCommands = [{ name: 'hc', path: script, starts: 'run', operations: [{ name: 'run', argv: ['run', '--name', '{name}', '--cwd', '{cwd}', 'pi', '-e', '{hiraishi}', '--hiraishi-grants', '{grants}', '{task}'] }] }];
   const f = await extensionFixture({ networkMode: 'http-get', maxNetworkMode: 'http-all', hostCommands });
   const originalStop = SubagentSandboxes.prototype.stop;
+  const originalChange = SandboxSession.prototype.changeMode;
   let waiting = false;
+  let changeWaiting = false;
   let gateNext = true;
   let release: () => void = () => {};
+  let releaseChange: () => void = () => {};
   let off: Promise<any> | undefined;
   let subagent: Promise<any> | undefined;
   const gate = new Promise<void>(resolve => { release = resolve; });
+  const changeGate = new Promise<void>(resolve => { releaseChange = resolve; });
   SubagentSandboxes.prototype.stop = async function () {
     if (gateNext) { gateNext = false; waiting = true; await gate; }
     return originalStop.call(this);
   };
+  SandboxSession.prototype.changeMode = async function (mode: NetworkMode) {
+    if (mode === 'off' && !changeWaiting) { changeWaiting = true; await changeGate; }
+    return originalChange.call(this, mode);
+  };
   try {
     off = f.commands.get('hiraishi').handler('off', f.ctx);
-    await waitFor(() => waiting, 'the off to wait for children.stop');
+    await waitFor(() => waiting && changeWaiting, 'the off to wait for children.stop and changeMode');
     const started = await f.nested.execute('call-start', 'hiraishi_host', { command: 'hc', operation: 'run', name: 'fix', cwd: f.ctx.cwd, task: 't' });
     assert.equal((started.result.details as any).status, 'complete', JSON.stringify(started.result));
     const argv = readFileSync(capture, 'utf8').split('\n');
@@ -2206,11 +2756,14 @@ integration('host children and subagents started while off is stopping see off a
     const subagentStart = f.entries.map(entry => entry.data).filter(data => data.kind === 'grant' && data.grant === 'subagent').at(-1);
     assert.equal(subagentStart?.detail?.networkMode, 'off', 'the subagent ceiling also hides the old mode');
     release();
+    releaseChange();
     await off;
     await subagent.catch(() => {});
   } finally {
     release();
+    releaseChange();
     SubagentSandboxes.prototype.stop = originalStop;
+    SandboxSession.prototype.changeMode = originalChange;
     await off?.catch(() => {});
     await subagent?.catch(() => {});
     await f.cleanup();
@@ -2222,9 +2775,10 @@ integration('the last received instructions replace the argv instructions after 
   const server = new RouteServer();
   const address = await issueRoute(server);
   const argvInstructions = { items: [{ text: 'argv の指示', at: '2026-12-25T00:00:00.000Z' }], omitted: 0 };
-  const f = await extensionFixture({ networkMode: 'http-get' }, { 'hiraishi-grants': routeGrants(address, { instructions: argvInstructions }) });
+  const errors: string[] = [];
+  let f = await extensionFixture({ networkMode: 'http-get' }, { 'hiraishi-grants': routeGrants(address, { instructions: argvInstructions }) }, { errors });
   try {
-    server.setState({ off: false, stops: 0, instructions: { items: [
+    server.setState({ pending: false, off: false, stops: 0, instructions: { items: [
       { text: '最初の新しい指示', at: '2026-12-25T00:00:00.000Z' },
       { text: '次の新しい指示', at: '2026-12-25T00:00:01.000Z' },
     ], omitted: 0 } });
@@ -2234,10 +2788,10 @@ integration('the last received instructions replace the argv instructions after 
     }, 'the two received instructions');
     server.close();
     await waitFor(() => f.entries.some(entry => entry.data.kind === 'grant' && entry.data.grant === 'route-disconnect'), 'the disconnect');
-    await f.handlers.get('session_before_switch')({}, f.ctx);
-    await f.handlers.get('session_start')({}, f.ctx);
+    f = await recreateExtension(f);
     await f.commands.get('hiraishi').handler('', f.ctx);
     assert.match(f.notices.at(-1)!, /利用者の指示: 2 件\(親から受け取ったもの\)/, 'the remembered state wins over the one argv instruction');
+    assert.deepEqual(errors, ['Hiraishi: 親との経路につなげませんでした。経路なしで起動します。親の off と後から打たれた指示は届きません。']);
   } finally { server.close(); await f.cleanup(); }
 });
 
@@ -2292,13 +2846,14 @@ integration('a child without a UI tells route connection failure on stderr and n
 });
 
 integration('the deferred worker notice is shown even when the next startup fails', async () => {
+  const errors: string[] = [];
   const dir = mkdtempSync('/tmp/hiraishi-parent-failed-start-');
   const capture = `${dir}/argv.txt`;
   const script = `${dir}/capture.sh`;
   writeFileSync(script, `#!/bin/sh\nprintf '%s\\n' "$@" > ${capture}\n`);
   chmodSync(script, 0o755);
   const hostCommands = [{ name: 'hc', path: script, starts: 'run', operations: [{ name: 'run', argv: ['run', '--name', '{name}', '--cwd', '{cwd}', 'pi', '-e', '{hiraishi}', '--hiraishi-grants', '{grants}', '{task}'] }] }];
-  const f = await extensionFixture({ networkMode: 'http-get', maxNetworkMode: 'http-all', hostCommands });
+  let f = await extensionFixture({ networkMode: 'http-get', maxNetworkMode: 'http-all', hostCommands }, {}, { errors });
   const originalConfig = readFileSync(f.configPath, 'utf8');
   try {
     const started = await f.nested.execute('call-start', 'hiraishi_host', { command: 'hc', operation: 'run', name: 'fix', cwd: f.ctx.cwd, task: 't' });
@@ -2308,17 +2863,18 @@ integration('the deferred worker notice is shown even when the next startup fail
     const opened = await connectRoute(route, { onState: () => {}, onDisconnect: () => {} });
     assert(opened);
     const before = f.notices.length;
-    await f.handlers.get('session_before_switch')({}, f.ctx);
-    assert.equal(f.notices.slice(before).some(text => text.includes('経路が切れました')), false);
-    writeFileSync(f.configPath, '{');
-    await f.handlers.get('session_start')({}, f.ctx);
+    f = await recreateExtension(f, 'new', () => {
+      assert.equal(f.notices.slice(before).some(text => text.includes('経路が切れました')), false);
+      writeFileSync(f.configPath, '{');
+    });
     writeFileSync(f.configPath, originalConfig);
     assert(f.notices.some(text => text.includes('Hiraishi unavailable')), 'the next startup failed');
-    await waitFor(() => f.notices.slice(before).filter(text => text.includes('1 人の作業者との経路が切れました')).length === 1, 'the deferred notice after the failed start');
+    await waitFor(() => f.notices.filter(text => text.includes('1 人の作業者との経路が切れました')).length === 1, 'the deferred notice after the failed start');
+    assert.deepEqual(errors.map(text => text.startsWith('Hiraishi unavailable: ') ? 'unavailable' : text), ['unavailable', 'Hiraishi: 1 人の作業者との経路が切れました。以後の off と指示は届きません。']);
   } finally { writeFileSync(f.configPath, originalConfig); await f.cleanup(); rmSync(dir, { recursive: true, force: true }); }
 });
 
-integration('a quit leaves no deferred worker notice for a later start', async () => {
+integration('quit clears deferred worker and start-off state', async () => {
   const dir = mkdtempSync('/tmp/hiraishi-parent-quit-');
   const capture = `${dir}/argv.txt`;
   const script = `${dir}/capture.sh`;
@@ -2326,18 +2882,49 @@ integration('a quit leaves no deferred worker notice for a later start', async (
   chmodSync(script, 0o755);
   const hostCommands = [{ name: 'hc', path: script, starts: 'run', operations: [{ name: 'run', argv: ['run', '--name', '{name}', '--cwd', '{cwd}', 'pi', '-e', '{hiraishi}', '--hiraishi-grants', '{grants}', '{task}'] }] }];
   const f = await extensionFixture({ networkMode: 'http-get', maxNetworkMode: 'http-all', hostCommands });
+  const routeKey = Symbol.for('pi-hiraishi.route-workers-notice.v1');
+  const offKey = Symbol.for('pi-hiraishi.start-off.v1');
   try {
     await f.nested.execute('call-start', 'hiraishi_host', { command: 'hc', operation: 'run', name: 'fix', cwd: f.ctx.cwd, task: 't' });
     const argv = readFileSync(capture, 'utf8').split('\n');
     const route = JSON.parse(argv[argv.indexOf('--hiraishi-grants') + 1]!).parent.route;
     const opened = await connectRoute(route, { onState: () => {}, onDisconnect: () => {} });
     assert(opened);
+    (globalThis as any)[routeKey] = 1;
+    (globalThis as any)[offKey] = 1;
     const before = f.notices.length;
-    await f.handlers.get('session_before_switch')({}, f.ctx);
     await f.handlers.get('session_shutdown')({ type: 'session_shutdown', reason: 'quit' }, f.ctx);
-    await f.handlers.get('session_start')({}, f.ctx);
+    assert.equal((globalThis as any)[routeKey], undefined);
+    assert.equal((globalThis as any)[offKey], undefined);
+    assert.equal(existsSync(route.socket), false);
     assert.equal(f.notices.slice(before).filter(text => text.includes('経路が切れました')).length, 0, f.notices.join('\n'));
-  } finally { await f.cleanup(); rmSync(dir, { recursive: true, force: true }); }
+  } finally {
+    delete (globalThis as any)[routeKey];
+    delete (globalThis as any)[offKey];
+    await f.cleanup();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+integration('an off after quit or a reasonless shutdown does not pass to the next extension', async () => {
+  const offKey = Symbol.for('pi-hiraishi.start-off.v1');
+  for (const reason of ['quit', undefined] as const) {
+    delete (globalThis as any)[offKey];
+    let f = await extensionFixture({ networkMode: 'http-get', maxNetworkMode: 'http-all' });
+    try {
+      await f.handlers.get('session_shutdown')({ type: 'session_shutdown', reason }, f.ctx);
+      await f.commands.get('hiraishi').handler('off', f.ctx);
+      assert.equal((globalThis as any)[offKey], undefined, 'the finished extension accepts no handoff');
+      const configText = readFileSync(f.configPath, 'utf8');
+      f = await extensionFixture({}, f.flags, { ...f.options, root: f.root, configText, environment: f.environment });
+      await expectModeAfterCommand(f, 'http-get');
+      assert.equal(offRecords(f).length, 0);
+      assert.equal(f.notices.some(text => text.includes('off のまま始まります')), false, f.notices.join('\n'));
+    } finally {
+      delete (globalThis as any)[offKey];
+      await f.cleanup();
+    }
+  }
 });
 
 integration('worker rows distinguish unconnected, connected and disconnected, and the off clause needs halted', async () => {
@@ -2378,11 +2965,11 @@ integration('worker rows distinguish unconnected, connected and disconnected, an
 
 integration('a parent on with no mode to restore tells the child to start again', async () => {
   const server = new RouteServer();
-  server.setState({ off: true, stops: 1, instructions: noInstructions });
+  server.setState({ pending: false, off: true, stops: 1, instructions: noInstructions });
   const address = await issueRoute(server);
   const f = await extensionFixture({ networkMode: 'off', maxNetworkMode: 'off' }, { 'hiraishi-grants': routeGrants(address) });
   try {
-    server.setState({ off: false, stops: 1, instructions: noInstructions });
+    server.setState({ pending: false, off: false, stops: 1, instructions: noInstructions });
     await waitFor(() => f.notices.some(text => text.includes('このセッションは off のまま')), 'the parent on notice');
     const notice = f.notices.find(text => text.includes('このセッションは off のまま'))!;
     assert.match(notice, /起動し直してください/);
@@ -2397,7 +2984,7 @@ integration('an off stops operations and switches off when publishing fails, wit
   chmodSync(script, 0o755);
   const hostCommands = [{ name: 'hc', path: script, starts: 'run', operations: [{ name: 'run', argv: ['run', '--name', '{name}', '--cwd', '{cwd}', 'pi', '-e', '{hiraishi}', '--hiraishi-grants', '{grants}', '{task}'] }] }];
   const f = await extensionFixture({ networkMode: 'http-get', maxNetworkMode: 'http-all', hostCommands });
-  const originalSetState = RouteServer.prototype.setState;
+  const originalBranch = f.ctx.sessionManager.getBranch;
   const originalError = console.error;
   const errors: string[] = [];
   let running: Promise<any> | undefined;
@@ -2415,75 +3002,1970 @@ integration('an off stops operations and switches off when publishing fails, wit
     await waitFor(() => existsSync(`${f.root}/project/started-marker`), 'the host operation to start');
     let finished = false;
     void running.then(() => { finished = true; }, () => { finished = true; });
-    RouteServer.prototype.setState = () => { throw new Error('publish failed'); };
+    f.ctx.sessionManager.getBranch = () => { throw new Error('publish failed'); };
     console.error = (...args: unknown[]) => { errors.push(args.join(' ')); };
     await f.commands.get('hiraishi').handler('off', f.ctx);
     console.error = originalError;
     await waitFor(() => finished, 'the running operation to stop before the publish error', 5000);
     const stopped = await running;
     assert.equal((stopped.result.details as any).outcome, 'cancelled', JSON.stringify(stopped.result));
+    f.ctx.sessionManager.getBranch = originalBranch;
     await f.commands.get('hiraishi').handler('', f.ctx);
     assert.match(f.notices.at(-1)!, /^hiraishi: 通信 off /m, 'the mode switch still reaches off');
     assert.match(f.notices.at(-1)!, /ホストの操作も実行しない/);
-    const warnings = f.notices.filter(text => text.includes('作業者に off が届いていない可能性があります'));
+    const warnings = f.notices.filter(text => text.includes('経路の状態を作れませんでした'));
     assert.equal(warnings.length, 1, f.notices.join('\n'));
-    assert.equal(errors.filter(text => text.includes('作業者に off が届いていない可能性があります')).length, 1, 'the publish warning also reaches stderr without a UI');
+    const warning = 'Hiraishi: 経路の状態を作れませんでした。今の変更(off を含む)は作業者に届いていません。';
+    assert.equal(warnings[0], warning);
+    assert.deepEqual(errors.filter(text => text.includes('経路の状態を作れませんでした')), [warning], 'the same warning reaches stderr without a UI');
   } finally {
     console.error = originalError;
-    RouteServer.prototype.setState = originalSetState;
+    f.ctx.sessionManager.getBranch = originalBranch;
     await f.cleanup();
     await running?.catch(() => {});
     rmSync(dir, { recursive: true, force: true });
   }
 });
 
+integration('a failed route delivery drops that worker, warns by name once, and leaves the others usable', async () => {
+  const dir = mkdtempSync('/tmp/hiraishi-delivery-warning-');
+  const capture = `${dir}/argv.txt`;
+  const script = `${dir}/start.sh`;
+  writeFileSync(script, `#!/bin/sh\nprintf '%s\\n' "$@" > ${capture}.$3\n`);
+  chmodSync(script, 0o755);
+  const hostCommands = [{ name: 'hc', path: script, starts: 'run', operations: [{ name: 'run', argv: ['run', '--name', '{name}', '--cwd', '{cwd}', 'pi', '-e', '{hiraishi}', '--hiraishi-grants', '{grants}', '{task}'] }] }];
+  const errors: string[] = [];
+  const f = await extensionFixture({ networkMode: 'http-get', maxNetworkMode: 'http-all', hostCommands }, {}, { errors });
+  const originalIssue = RouteServer.prototype.issue;
+  let server: RouteServer | undefined;
+  let first: Awaited<ReturnType<typeof connectRoute>>;
+  let second: Awaited<ReturnType<typeof connectRoute>>;
+  let parent: any;
+  let originalWrite: any;
+  const start = (id: string, name: string) => f.nested.execute(id, 'hiraishi_host', { command: 'hc', operation: 'run', name, cwd: f.ctx.cwd, task: 't' });
+  const routeFor = (name: string) => {
+    const argv = readFileSync(`${capture}.${name}`, 'utf8').split('\n');
+    return JSON.parse(argv[argv.indexOf('--hiraishi-grants') + 1]!).parent.route;
+  };
+  try {
+    RouteServer.prototype.issue = async function (name: string, onConnected?: () => void) {
+      server = this;
+      return originalIssue.call(this, name, onConnected);
+    };
+    await start('call-delivery-a', 'a');
+    RouteServer.prototype.issue = originalIssue;
+    await start('call-delivery-b', 'b');
+    const firstStates: RouteState[] = [];
+    const secondStates: RouteState[] = [];
+    first = await connectRoute(routeFor('a'), { onState: state => firstStates.push(state), onDisconnect: () => {} });
+    second = await connectRoute(routeFor('b'), { onState: state => secondStates.push(state), onDisconnect: () => {} });
+    assert(first && second, 'both workers connected');
+    assert(server, 'the parent route server was captured');
+    const sockets = [...(server as any).connections.keys()] as any[];
+    assert.equal(sockets.length, 2);
+    parent = sockets[0];
+    originalWrite = parent.write;
+    parent.write = () => { throw new Error('synthetic route write failure'); };
+    await f.commands.get('hiraishi').handler('off', f.ctx);
+    await waitFor(() => secondStates.some(state => state.off), 'the healthy worker to receive off');
+    assert.equal(parent.destroyed, true, 'the failed connection is destroyed');
+    const third = await start('call-delivery-c', 'c');
+    assert.equal((third.result.details as any).status, 'complete', `${JSON.stringify(third.result)}: a delivery failure does not stop another child start`);
+    await f.commands.get('hiraishi').handler('off', f.ctx);
+    await waitFor(() => secondStates.filter(state => state.off).length === 2, 'the healthy worker to receive a later off too');
+    await new Promise(resolve => setImmediate(resolve));
+    const warning = 'Hiraishi: 作業者 a との接続が切れ、状態を送れませんでした。作業者がまだ動いているなら、その作業者が /new か /reload でつなぎ直すまで、off も後からの指示も届きません。止めるには、その作業者の画面で /hiraishi off を打つか、作業者を終了してください。';
+    const warnings = f.notices.filter(text => text.includes('作業者 a との接続が切れ、状態を送れませんでした'));
+    assert.deepEqual(warnings, [warning], 'the failed connection is named and warned about once');
+    assert.deepEqual(errors.filter(text => text.includes('作業者 a との接続が切れ、状態を送れませんでした')), [warning]);
+    assert.equal(f.entries.filter(entry => entry.data.kind === 'grant' && entry.data.grant === 'route-send-failed' && entry.data.target === 'a').length, 1);
+    assert.equal(firstStates.some(state => state.off), false, 'the destroyed connection receives no resend');
+    assert.equal(secondStates.filter(state => state.off).length, 2, 'the healthy connection keeps receiving new states');
+  } finally {
+    if (parent && originalWrite) parent.write = originalWrite;
+    RouteServer.prototype.issue = originalIssue;
+    first?.connection.close();
+    second?.connection.close();
+    await f.cleanup();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+integration('a real worker close during off warns and records the failed send once', async () => {
+  const errors: string[] = [];
+  const { f, dir, opened } = await connectedWorkerFixture(() => {}, { errors });
+  const warning = 'Hiraishi: 作業者 fix との接続が切れ、状態を送れませんでした。作業者がまだ動いているなら、その作業者が /new か /reload でつなぎ直すまで、off も後からの指示も届きません。止めるには、その作業者の画面で /hiraishi off を打つか、作業者を終了してください。';
+  try {
+    const before = f.notices.length;
+    opened.connection.close();
+    await f.commands.get('hiraishi').handler('off', f.ctx);
+    await waitFor(() => f.entries.some(entry => entry.data.kind === 'grant' && entry.data.grant === 'route-send-failed' && entry.data.target === 'fix'), 'the asynchronous send failure record', 2000);
+    await waitFor(() => f.notices.slice(before).includes(warning), 'the asynchronous send warning', 2000);
+    assert.equal(f.notices.slice(before).filter(text => text === warning).length, 1, 'the failure is not warned twice');
+    assert.equal(errors.filter(text => text === warning).length, 1, 'the same single warning reaches stderr');
+    assert.equal(f.entries.some(entry => entry.data.kind === 'grant' && entry.data.grant === 'route-off-sent' && entry.data.target === 'fix'), false, 'the failed off write is not recorded as sent');
+  } finally {
+    opened.connection.close();
+    await f.cleanup();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 integration('a tree worker notice is deferred until after the screen clear', async () => {
-  const { f, dir, opened } = await connectedWorkerFixture();
+  const errors: string[] = [];
+  const { f, dir, opened } = await connectedWorkerFixture(() => {}, { errors });
   try {
     const before = f.notices.length;
     const notice = () => f.notices.slice(before).filter(text => text.includes('1 人の作業者との経路が切れました'));
-    await f.handlers.get('session_before_tree')({}, f.ctx);
     await f.handlers.get('session_tree')({}, f.ctx);
     assert.equal(notice().length, 0, 'session_tree does not write into the screen pi is about to clear');
     f.notices.length = before;
     await waitFor(() => notice().length === 1, 'the deferred notice after the screen clear');
     await new Promise(resolve => setTimeout(resolve, 10));
     assert.equal(notice().length, 1, 'the saved notice is shown once');
+    assert.deepEqual(errors, ['Hiraishi: 1 人の作業者との経路が切れました。以後の off と指示は届きません。']);
   } finally { opened.connection.close(); await f.cleanup(); rmSync(dir, { recursive: true, force: true }); }
 });
 
-integration('a cancelled tree switch shows the saved worker notice on the next input', async () => {
-  const { f, dir, opened } = await connectedWorkerFixture();
+integration('a tree switch with no stop handler registered keeps the session and gives no worker notice', async () => {
+  const errors: string[] = [];
+  const { f, dir, opened } = await connectedWorkerFixture(() => {}, { errors });
   try {
     const before = f.notices.length;
     const notice = () => f.notices.slice(before).filter(text => text.includes('1 人の作業者との経路が切れました'));
-    await f.handlers.get('session_before_tree')({}, f.ctx);
+    await beforeTree(f);
     assert.equal(notice().length, 0);
     f.handlers.get('input')({ type: 'input', text: 'continue', source: 'interactive' }, f.ctx);
-    assert.equal(notice().length, 1, 'the input after the cancelled switch flushes the saved notice');
     f.handlers.get('input')({ type: 'input', text: 'again', source: 'interactive' }, f.ctx);
-    assert.equal(notice().length, 1, 'the notice is not repeated');
+    assert.equal(notice().length, 0, 'a cancelled summary never stopped the route');
+    const shell = f.handlers.get('user_bash')({}, f.ctx);
+    const result = await shell.operations.exec('printf live', f.ctx.cwd, { onData: () => {}, timeout: 5 });
+    assert.equal(result.exitCode, 0, 'the cancelled tree left the session live');
+    assert.deepEqual(errors, [], 'a cancelled tree emits no route warning on stderr');
   } finally { opened.connection.close(); await f.cleanup(); rmSync(dir, { recursive: true, force: true }); }
 });
 
-integration('an off typed during a tree switch starts the next session off', async () => {
-  const f = await extensionFixture({ networkMode: 'http-get', maxNetworkMode: 'http-all' });
+integration('a worker tree preserves parent off, refuses on, and lets the child on after parent on', async () => {
+  const server = new RouteServer();
+  const address = await issueRoute(server);
+  const f = await extensionFixture({ networkMode: 'http-get', maxNetworkMode: 'http-all' }, { 'hiraishi-grants': routeGrants(address) });
+  const connects = () => f.entries.filter(entry => entry.data.kind === 'grant' && entry.data.grant === 'route-connect' && entry.data.target === 'parent').length;
+  const initialConnects = connects();
   try {
-    await f.handlers.get('session_before_tree')({}, f.ctx);
-    await f.commands.get('hiraishi').handler('off', f.ctx);
+    server.setState({ off: true, stops: 1, pending: false, instructions: noInstructions });
+    await waitFor(() => viaParentOff(f).length === 1, 'the parent off');
+    const before = f.notices.length;
     await f.handlers.get('session_tree')({}, f.ctx);
-    const starts = f.entries.map(entry => entry.data).filter(data => data.kind === 'session' && data.phase === 'start');
-    assert.equal(starts.at(-1)?.mode, 'off', 'the off issued after stop is not cleared by the next start');
-    assert(f.entries.some(entry => entry.data.kind === 'grant' && entry.data.grant === 'network-mode' && entry.data.target === 'off' && entry.data.detail?.command === 'off' && entry.data.detail?.stopped === 0 && !entry.data.detail?.via), 'the startup off is recorded as a user off');
+    assert.equal(connects(), initialConnects, 'the parent route stays connected');
+    const notice = 'Hiraishi: off のまま移動しました。親のセッションが off の間は、/hiraishi on とモード名は断られます。親が on になるまで待ってください。';
+    await waitFor(() => f.notices.slice(before).includes(notice), 'the recovery notice after the tree');
+    assert.deepEqual(f.notices.slice(before).filter(text => text.includes('off のまま移動しました')), [notice]);
+    assert.equal(f.notices.slice(before).some(text => text.includes('戻すには /hiraishi on を打ってください')), false);
     await f.commands.get('hiraishi').handler('', f.ctx);
     assert.match(f.notices.at(-1)!, /^hiraishi: 通信 off /m);
-    const run = await f.nested.execute('call-run-tree-off', 'hiraishi_request', { effect: 'run say-hello', reason: 'r', args: {} });
-    assert.equal((run.result.details as any).reason, 'mode-off', JSON.stringify(run.result));
+    await f.commands.get('hiraishi').handler('on', f.ctx);
+    assert.match(f.notices.at(-1)!, /親のセッションが off/);
+    assert(f.entries.some(entry => entry.data.kind === 'denial' && JSON.stringify(entry.data).includes('parent-off')));
+    server.setState({ off: false, stops: 1, pending: false, instructions: noInstructions });
+    await waitFor(() => f.notices.some(text => text.includes('親のセッションは on になりました')), 'the parent on');
+    await f.commands.get('hiraishi').handler('', f.ctx);
+    assert.match(f.notices.at(-1)!, /^hiraishi: 通信 off /m, 'parent on does not reopen the worker');
+    const beforeSecondTree = f.notices.length;
+    await f.handlers.get('session_tree')({}, f.ctx);
+    assert.equal(connects(), initialConnects, 'the second tree also keeps the same route');
+    const secondNotice = 'Hiraishi: off のまま移動しました。戻すには /hiraishi on を打ってください。';
+    await waitFor(() => f.notices.slice(beforeSecondTree).includes(secondNotice), 'the recovery notice after the second tree');
+    assert.deepEqual(f.notices.slice(beforeSecondTree).filter(text => text.includes('off のまま移動しました')), [secondNotice]);
+    await f.commands.get('hiraishi').handler('', f.ctx);
+    assert.match(f.notices.at(-1)!, /^hiraishi: 通信 off /m, 'the second tree still leaves the worker off');
+    await f.commands.get('hiraishi').handler('on', f.ctx);
+    await f.commands.get('hiraishi').handler('', f.ctx);
+    assert.match(f.notices.at(-1)!, /^hiraishi: 通信 http-get /m, 'the child on restores its own mode');
+  } finally { server.close(); await f.cleanup(); }
+});
+
+integration('a worker own off and parent off together still leave the worker off after parent on and tree', async () => {
+  const server = new RouteServer();
+  const address = await issueRoute(server);
+  const f = await extensionFixture({ networkMode: 'http-get', maxNetworkMode: 'http-all' }, { 'hiraishi-grants': routeGrants(address) });
+  const connects = () => f.entries.filter(entry => entry.data.kind === 'grant' && entry.data.grant === 'route-connect' && entry.data.target === 'parent').length;
+  const initialConnects = connects();
+  try {
+    await f.commands.get('hiraishi').handler('off', f.ctx);
+    server.setState({ off: true, stops: 1, pending: false, instructions: noInstructions });
+    await waitFor(() => viaParentOff(f).length === 1, 'the parent off alongside the user off');
+    server.setState({ off: false, stops: 1, pending: false, instructions: noInstructions });
+    await waitFor(() => f.notices.some(text => text.includes('親のセッションは on になりました')), 'the parent on before the tree');
+    await f.handlers.get('session_tree')({}, f.ctx);
+    assert.equal(connects(), initialConnects, 'the parent route stays connected');
+    await f.commands.get('hiraishi').handler('', f.ctx);
+    assert.match(f.notices.at(-1)!, /^hiraishi: 通信 off /m, 'the worker own off survives parent on and tree');
+    await f.commands.get('hiraishi').handler('on', f.ctx);
+    await f.commands.get('hiraishi').handler('', f.ctx);
+    assert.match(f.notices.at(-1)!, /^hiraishi: 通信 http-get /m, 'the child on restores the mode after the tree');
+  } finally { server.close(); await f.cleanup(); }
+});
+
+const expectModeAfterCommand = async (f: Awaited<ReturnType<typeof extensionFixture>>, expected: NetworkMode) => {
+  await f.commands.get('hiraishi').handler('', f.ctx);
+  assert.match(f.notices.at(-1)!, new RegExp(`^hiraishi: 通信 ${expected} `, 'm'), f.notices.join('\n'));
+};
+
+integration('tree keeps only the narrower of the configured and last user-selected modes', async () => {
+  type Fixture = Awaited<ReturnType<typeof extensionFixture>>;
+  const scenarios: { name: string; configured: NetworkMode; run: (f: Fixture) => Promise<void> }[] = [
+    { name: 'narrowed tree', configured: 'http-all', run: async f => {
+      await f.commands.get('hiraishi').handler('allowlist', f.ctx);
+      await f.handlers.get('session_tree')({}, f.ctx);
+      await expectModeAfterCommand(f, 'allowlist');
+    } },
+    { name: 'narrowed off tree and on', configured: 'http-all', run: async f => {
+      await f.commands.get('hiraishi').handler('allowlist', f.ctx);
+      await f.commands.get('hiraishi').handler('off', f.ctx);
+      await f.handlers.get('session_tree')({}, f.ctx);
+      await f.commands.get('hiraishi').handler('on', f.ctx);
+      await expectModeAfterCommand(f, 'allowlist');
+    } },
+    { name: 'widened tree', configured: 'http-get', run: async f => {
+      await f.commands.get('hiraishi').handler('http-all', f.ctx);
+      await f.handlers.get('session_tree')({}, f.ctx);
+      await expectModeAfterCommand(f, 'http-get');
+    } },
+    { name: 'broken configuration is not read', configured: 'http-all', run: async f => {
+      await f.commands.get('hiraishi').handler('allowlist', f.ctx);
+      writeFileSync(f.configPath, '{');
+      await f.handlers.get('session_tree')({}, f.ctx);
+      await expectModeAfterCommand(f, 'allowlist');
+      assert.equal(f.notices.some(text => text.includes('Hiraishi unavailable')), false, f.notices.join('\n'));
+    } },
+  ];
+  const failures: string[] = [];
+  for (const scenario of scenarios) {
+    const f = await extensionFixture({ networkMode: scenario.configured, maxNetworkMode: 'http-all' });
+    const original = readFileSync(f.configPath, 'utf8');
+    try { await scenario.run(f); }
+    catch (error) { failures.push(`${scenario.name}: ${(error as Error).message}`); }
+    finally { writeFileSync(f.configPath, original); await f.cleanup(); }
+  }
+  assert.deepEqual(failures, [], 'all four mode transitions keep or restore the intended ceiling');
+});
+
+integration('on does not overwrite a narrowed mode remembered before an off', async () => {
+  const f = await extensionFixture({ networkMode: 'http-all', maxNetworkMode: 'http-all' });
+  try {
+    await Promise.all([
+      f.commands.get('hiraishi').handler('allowlist', f.ctx),
+      f.commands.get('hiraishi').handler('off', f.ctx),
+      f.commands.get('hiraishi').handler('on', f.ctx),
+    ]);
+    await f.handlers.get('session_tree')({}, f.ctx);
+    await expectModeAfterCommand(f, 'allowlist');
   } finally { await f.cleanup(); }
 });
 
+integration('off stops its own communication and children after the working directory changes', async () => {
+  const f = await extensionFixture({ networkMode: 'http-get' });
+  const originalStop = SubagentSandboxes.prototype.stop;
+  const originalCwd = f.ctx.cwd;
+  let stopCalls = 0;
+  SubagentSandboxes.prototype.stop = async () => { stopCalls++; return { stopped: 1 }; };
+  try {
+    f.ctx.cwd = f.root;
+    await f.commands.get('hiraishi').handler('off', f.ctx);
+    f.ctx.cwd = originalCwd;
+    assert.equal(stopCalls, 1, 'the child stop still runs');
+    await f.commands.get('hiraishi').handler('', f.ctx);
+    assert.match(f.notices.at(-1)!, /^hiraishi: 通信 off /m, f.notices.join('\n'));
+    const record = f.entries.map(entry => entry.data).filter(data => data.kind === 'grant' && data.grant === 'network-mode' && data.detail?.command === 'off').at(-1);
+    assert.equal(record?.detail?.stopped, 1);
+    assert.notEqual(record?.detail?.failed, true, 'the ready session switches itself off without a cwd failure');
+    assert.equal(f.notices.some(text => text.includes('Working directory changed')), false, f.notices.join('\n'));
+    refusedBecause(await nestedFetch(f.nested, 'call-off-cwd-changed', 'cwd-changed.invalid'), 'the session communication really is off');
+  } finally {
+    f.ctx.cwd = originalCwd;
+    SubagentSandboxes.prototype.stop = originalStop;
+    await f.cleanup();
+  }
+});
+
+integration('off stops children even when the current sandbox cannot be used', async () => {
+  const originalStart = SandboxSession.prototype.start;
+  let active: SandboxSession | undefined;
+  SandboxSession.prototype.start = async function (mode?: NetworkMode) {
+    active = this;
+    return originalStart.call(this, mode);
+  };
+  let f: Awaited<ReturnType<typeof extensionFixture>>;
+  try { f = await extensionFixture({ networkMode: 'http-get' }); }
+  finally { SandboxSession.prototype.start = originalStart; }
+  const originalStop = SubagentSandboxes.prototype.stop;
+  let stopCalls = 0;
+  SubagentSandboxes.prototype.stop = async () => { stopCalls++; return { stopped: 1 }; };
+  try {
+    assert(active, 'the started session was captured');
+    (active as any).state = 'failed';
+    (active as any).failure = 'synthetic session failure';
+    await f.commands.get('hiraishi').handler('off', f.ctx);
+    assert.equal(stopCalls, 1, 'the child stop starts despite current(ctx) throwing');
+    const record = f.entries.map(entry => entry.data).filter(data => data.kind === 'grant' && data.grant === 'network-mode' && data.detail?.command === 'off').at(-1);
+    assert.equal(record?.detail?.failed, true, 'the communication failure is still reported');
+    assert(f.notices.some(text => text.includes('synthetic session failure')), f.notices.join('\n'));
+    assert.equal(f.notices.some(text => text.includes('Working directory changed')), false, f.notices.join('\n'));
+  } finally {
+    SubagentSandboxes.prototype.stop = originalStop;
+    await f.cleanup();
+  }
+});
+
+integration('an off before the first session_start keeps the startup off and records it once', async () => {
+  const f = await extensionFixture({ networkMode: 'http-get' }, {}, { autoStart: false });
+  const originalStart = SandboxSession.prototype.start;
+  const modes: (NetworkMode | undefined)[] = [];
+  SandboxSession.prototype.start = async function (mode?: NetworkMode) {
+    modes.push(mode);
+    return originalStart.call(this, mode);
+  };
+  try {
+    await f.commands.get('hiraishi').handler('off', f.ctx);
+    await f.handlers.get('session_start')({}, f.ctx);
+    assert.deepEqual(modes, ['off'], 'the first startup never opens the configured mode');
+    const notice = 'Hiraishi: off にしました。off のまま始まります。';
+    assert.equal(f.notices.filter(text => text === notice).length, 1, f.notices.join('\n'));
+    assert.equal(offRecords(f).length, 1, 'the off issued before the record sink attached is written once at startup');
+    assert.deepEqual(offRecords(f)[0]?.detail, { command: 'off', stopped: 0 });
+    const run = await f.nested.execute('call-run-before-first-start', 'hiraishi_request', { effect: 'run say-hello', reason: 'r', args: {} });
+    assert.equal((run.result.details as any).reason, 'mode-off', 'the explicit stop remains in force after startup');
+    await f.commands.get('hiraishi').handler('on', f.ctx);
+    await f.commands.get('hiraishi').handler('', f.ctx);
+    assert.match(f.notices.at(-1)!, /^hiraishi: 通信 http-get /m, 'on restores the configured mode');
+  } finally {
+    SandboxSession.prototype.start = originalStart;
+    await f.cleanup();
+  }
+});
+
+integration('an off during a tree stop survives another tree and is recorded once', async () => {
+  const f = await extensionFixture({ networkMode: 'http-get', maxNetworkMode: 'http-all' });
+  const originalStop = SandboxSession.prototype.stop;
+  const originalStart = SandboxSession.prototype.start;
+  const modes: (NetworkMode | undefined)[] = [];
+  let held = false;
+  let releaseStop: () => void = () => {};
+  const stopGate = new Promise<void>(resolve => { releaseStop = resolve; });
+  SandboxSession.prototype.stop = async function () {
+    if (!held) { held = true; await stopGate; }
+    return originalStop.call(this);
+  };
+  SandboxSession.prototype.start = async function (mode?: NetworkMode) {
+    modes.push(mode);
+    return originalStart.call(this, mode);
+  };
+  let first: Promise<any> | undefined;
+  let second: Promise<any> | undefined;
+  let off: Promise<any> | undefined;
+  try {
+    first = f.handlers.get('session_tree')({}, f.ctx);
+    await waitFor(() => held, 'the first tree stop to wait');
+    off = f.commands.get('hiraishi').handler('off', f.ctx);
+    let settled = false;
+    void off!.then(() => { settled = true; }, () => { settled = true; });
+    second = f.handlers.get('session_tree')({}, f.ctx);
+    await new Promise(resolve => setTimeout(resolve, 20));
+    assert.equal(settled, false, 'the off waits for the first tree');
+    releaseStop();
+    await Promise.all([first, second, off]);
+    assert.deepEqual(modes, ['off', 'off'], 'both queued trees start off');
+    assert.equal(offRecords(f).length, 1, 'changing trees does not erase or duplicate the waiting off record');
+    assert.deepEqual(offRecords(f)[0]?.detail, { command: 'off', stopped: 0 });
+    const notice = 'Hiraishi: off にしました。off のまま始まります。';
+    assert.equal(f.notices.filter(text => text === notice).length, 0, f.notices.join('\n'));
+  } finally {
+    releaseStop();
+    await Promise.allSettled([first, second, off]);
+    SandboxSession.prototype.stop = originalStop;
+    SandboxSession.prototype.start = originalStart;
+    await f.cleanup();
+  }
+});
+
+integration('a tree queued behind an off starts off and keeps one off record', async () => {
+  const f = await extensionFixture({ networkMode: 'http-get', maxNetworkMode: 'http-all' });
+  const originalStop = SubagentSandboxes.prototype.stop;
+  const originalStart = SandboxSession.prototype.start;
+  const modes: (NetworkMode | undefined)[] = [];
+  let stopCalls = 0;
+  let releaseStop: () => void = () => {};
+  const stopGate = new Promise<void>(resolve => { releaseStop = resolve; });
+  SubagentSandboxes.prototype.stop = async function () {
+    stopCalls++;
+    if (stopCalls === 1) await stopGate;
+    return originalStop.call(this);
+  };
+  SandboxSession.prototype.start = async function (mode?: NetworkMode) {
+    modes.push(mode);
+    return originalStart.call(this, mode);
+  };
+  let off: Promise<any> | undefined;
+  let tree: Promise<any> | undefined;
+  try {
+    off = f.commands.get('hiraishi').handler('off', f.ctx);
+    await waitFor(() => stopCalls === 1, 'the off to wait for its children');
+    tree = f.handlers.get('session_tree')({}, f.ctx);
+    await new Promise(resolve => setTimeout(resolve, 20));
+    assert.equal(stopCalls, 1, 'the tree waits for the earlier off');
+    releaseStop();
+    await off;
+    assert.equal(offRecords(f).length, 1, 'the off writes its own record once');
+    await tree;
+    assert.deepEqual(modes, ['off']);
+    assert.equal(offRecords(f).length, 1, 'the tree adds no second off record');
+    assert.deepEqual(offRecords(f)[0]?.detail, { command: 'off', stopped: 0 });
+  } finally {
+    releaseStop();
+    await Promise.allSettled([off, tree]);
+    SubagentSandboxes.prototype.stop = originalStop;
+    SandboxSession.prototype.start = originalStart;
+    await f.cleanup();
+  }
+});
+
+integration('an ordinary off followed by a tree adds no startup off record', async () => {
+  const f = await extensionFixture({ networkMode: 'http-get', maxNetworkMode: 'http-all' });
+  try {
+    await f.commands.get('hiraishi').handler('off', f.ctx);
+    assert.equal(offRecords(f).length, 1);
+    await f.handlers.get('session_tree')({}, f.ctx);
+    assert.equal(offRecords(f).length, 1, 'the already recorded off is not written again at startup');
+    await f.commands.get('hiraishi').handler('', f.ctx);
+    assert.match(f.notices.at(-1)!, /^hiraishi: 通信 off /m);
+  } finally { await f.cleanup(); }
+});
+
+integration('a tree during startup replays the move before the configured mode is chosen', async () => {
+  const f = await extensionFixture({ networkMode: 'http-get', maxNetworkMode: 'http-all' }, {}, { autoStart: false });
+  const originalStart = SandboxSession.prototype.start;
+  const modes: (NetworkMode | undefined)[] = [];
+  SandboxSession.prototype.start = async function (mode?: NetworkMode) {
+    modes.push(mode);
+    return originalStart.call(this, mode);
+  };
+  let starting: Promise<any> | undefined;
+  let widening: Promise<any> | undefined;
+  let tree: Promise<any> | undefined;
+  try {
+    starting = f.handlers.get('session_start')({}, f.ctx) as Promise<void>;
+    widening = f.commands.get('hiraishi').handler('http-all', f.ctx);
+    tree = f.handlers.get('session_tree')({}, f.ctx);
+    assert.equal(f.entries.some(entry => entry.data.kind === 'settings'), false, 'the choice and move are issued before the settings are read');
+    await Promise.all([starting, widening, tree]);
+    assert.deepEqual(modes, ['http-get', 'http-get'], 'the early move narrows the early widening choice');
+    await expectModeAfterCommand(f, 'http-get');
+  } finally {
+    await Promise.allSettled([starting, widening, tree]);
+    SandboxSession.prototype.start = originalStart;
+    await f.cleanup();
+  }
+});
+
+integration('mode names and on before startup return immediately and still run in queue order', async () => {
+  const f = await extensionFixture({ networkMode: 'http-get', maxNetworkMode: 'http-all' }, {}, { autoStart: false });
+  const originalStart = SandboxSession.prototype.start;
+  let held = false;
+  let releaseStart: () => void = () => {};
+  const startGate = new Promise<void>(resolve => { releaseStart = resolve; });
+  let starting: Promise<any> | undefined;
+  let on: Promise<any> | undefined;
+  let mode: Promise<any> | undefined;
+  let returned = 0;
+  SandboxSession.prototype.start = async function (mode?: NetworkMode) {
+    held = true;
+    await startGate;
+    return originalStart.call(this, mode);
+  };
+  try {
+    on = f.commands.get('hiraishi').handler('on', f.ctx);
+    mode = f.commands.get('hiraishi').handler('http-all', f.ctx);
+    void on!.then(() => { returned++; });
+    void mode!.then(() => { returned++; });
+    starting = f.handlers.get('session_start')({}, f.ctx) as Promise<void>;
+    await waitFor(() => held, 'the initial startup to hold');
+    await new Promise(resolve => setTimeout(resolve, 20));
+    assert.equal(returned, 2, 'both commands return before startup finishes');
+    releaseStart();
+    await Promise.all([starting, on, mode]);
+    await expectModeAfterCommand(f, 'http-all');
+    const modes = f.entries.map(entry => entry.data).filter(data => data.kind === 'grant' && data.grant === 'network-mode');
+    assert.deepEqual(modes.map(data => data.detail?.command ?? null), ['on', null], 'the records keep the issued command order');
+    assert.equal(f.notices.some(text => text.includes('off にしました')), false, 'only off has the startup notice');
+  } finally {
+    releaseStart();
+    await Promise.allSettled([starting, on, mode]);
+    SandboxSession.prototype.start = originalStart;
+    await f.cleanup();
+  }
+});
+
+integration('a shutdown before startup releases waiting mode commands without starting a sandbox', async () => {
+  const f = await extensionFixture({ networkMode: 'http-get', maxNetworkMode: 'http-all' }, {}, { autoStart: false });
+  const originalStart = SandboxSession.prototype.start;
+  let startCalls = 0;
+  SandboxSession.prototype.start = async function (mode?: NetworkMode) {
+    startCalls++;
+    return originalStart.call(this, mode);
+  };
+  let on: Promise<any> | undefined;
+  let mode: Promise<any> | undefined;
+  try {
+    on = f.commands.get('hiraishi').handler('on', f.ctx);
+    mode = f.commands.get('hiraishi').handler('http-all', f.ctx);
+    await shutdown(f, 'new');
+    await Promise.all([on, mode]);
+    assert.equal(startCalls, 0, 'the released commands do not start a sandbox');
+    await f.commands.get('hiraishi').handler('on', f.ctx);
+    assert(f.notices.some(text => text.includes('Hiraishi session has ended')), f.notices.join('\n'));
+  } finally {
+    SandboxSession.prototype.start = originalStart;
+    await f.cleanup();
+  }
+});
+
+integration('a new session after an off starts in the configured mode without another off record', async () => {
+  let f = await extensionFixture({ networkMode: 'http-get', maxNetworkMode: 'http-all' });
+  try {
+    await f.commands.get('hiraishi').handler('off', f.ctx);
+    assert.equal(offRecords(f).length, 1);
+    f = await recreateExtension(f);
+    await f.commands.get('hiraishi').handler('', f.ctx);
+    assert.match(f.notices.at(-1)!, /^hiraishi: 通信 http-get /m, 'the previous session does not pass its off to the new one');
+    assert.equal(offRecords(f).length, 0, 'the new startup adds no off record');
+    const run = await f.nested.execute('call-run-after-previous-off', 'hiraishi_request', { effect: 'run say-hello', reason: 'r', args: {} });
+    assert.notEqual((run.result.details as any).reason, 'mode-off', 'the previous session does not pass its host-operation stop either');
+  } finally { await f.cleanup(); }
+});
+
+integration('an off during a tree stop starts the replacement off and is recorded once', async () => {
+  const f = await extensionFixture({ networkMode: 'allowlist', maxNetworkMode: 'allowlist' }, {}, { hasUI: true });
+  const originalStop = SandboxSession.prototype.stop;
+  let held = false;
+  let releaseStop: () => void = () => {};
+  const stopGate = new Promise<void>(resolve => { releaseStop = resolve; });
+  SandboxSession.prototype.stop = async function () {
+    if (!held) { held = true; await stopGate; }
+    return originalStop.call(this);
+  };
+  let tree: Promise<any> | undefined;
+  let off: Promise<any> | undefined;
+  try {
+    tree = f.handlers.get('session_tree')({}, f.ctx);
+    await waitFor(() => held, 'the tree stop to wait');
+    const before = f.notices.length;
+    off = f.commands.get('hiraishi').handler('off', f.ctx);
+    let settled = false;
+    void off!.then(() => { settled = true; }, () => { settled = true; });
+    await new Promise(resolve => setTimeout(resolve, 20));
+    assert.equal(settled, false, 'the off waits for the tree');
+    assert.equal(f.notices.slice(before).some(text => text.includes('Hiraishi session has ended')), false, f.notices.join('\n'));
+    releaseStop();
+    await Promise.all([tree, off]);
+    const start = f.entries.map(entry => entry.data).filter(data => data.kind === 'session' && data.phase === 'start').at(-1);
+    assert.equal(start?.mode, 'off', 'the destination starts with the off issued during the stop');
+    assert.equal(offRecords(f).length, 1, 'the off is recorded once');
+    assert.deepEqual(offRecords(f)[0]?.detail, { command: 'off', stopped: 0 });
+    const notice = 'Hiraishi: off のまま移動しました。戻すには /hiraishi on を打ってください。';
+    await waitFor(() => f.notices.slice(before).includes(notice), 'the recovery notice after the tree');
+    await f.commands.get('hiraishi').handler('on', f.ctx);
+    await expectModeAfterCommand(f, 'allowlist');
+  } finally {
+    releaseStop();
+    await Promise.allSettled([tree, off]);
+    SandboxSession.prototype.stop = originalStop;
+    await f.cleanup();
+  }
+});
+
+integration('an off during session_start startup is read before the sandbox mode is chosen', async () => {
+  const flags: Record<string, string> = {};
+  let f = await extensionFixture({ networkMode: 'allowlist', maxNetworkMode: 'allowlist' }, flags, { hasUI: true });
+  const originalStart = SandboxSession.prototype.start;
+  const modes: (NetworkMode | undefined)[] = [];
+  let releaseSelect: () => void = () => {};
+  const selectGate = new Promise<void>(resolve => { releaseSelect = resolve; });
+  let starting: Promise<any> | undefined;
+  let off: Promise<any> | undefined;
+  SandboxSession.prototype.start = async function (mode?: NetworkMode) {
+    modes.push(mode);
+    return originalStart.call(this, mode);
+  };
+  try {
+    f = await recreateExtension(f, 'new', () => { flags['hiraishi-grants'] = JSON.stringify({ networkMode: 'http-all' }); }, false);
+    const originalSelect = f.ctx.ui.select;
+    f.ctx.ui.select = async (title: string, choices: string[]) => {
+      f.selects.push({ title, choices });
+      await selectGate;
+      return 'Allow requested permissions';
+    };
+    starting = f.handlers.get('session_start')({}, f.ctx) as Promise<void>;
+    await waitFor(() => f.selects.length === 1, 'the startup grants dialog');
+    off = f.commands.get('hiraishi').handler('off', f.ctx);
+    releaseSelect();
+    await Promise.all([starting, off]);
+    assert.deepEqual(modes, ['off'], 'the startup never opens the configured mode before applying off');
+    const start = f.entries.map(entry => entry.data).filter(data => data.kind === 'session' && data.phase === 'start').at(-1);
+    assert.equal(start?.mode, 'off');
+    await f.commands.get('hiraishi').handler('on', f.ctx);
+    await expectModeAfterCommand(f, 'http-all');
+    f.ctx.ui.select = originalSelect;
+  } finally {
+    releaseSelect();
+    await Promise.allSettled([starting, off]);
+    SandboxSession.prototype.start = originalStart;
+    delete flags['hiraishi-grants'];
+    await f.cleanup();
+  }
+});
+
+integration('a tree startup failure waits for the deferred notice', async () => {
+  const f = await extensionFixture({ networkMode: 'http-get', maxNetworkMode: 'http-all' });
+  const originalStart = SandboxSession.prototype.start;
+  const originalTimeout = globalThis.setTimeout;
+  let captured: (() => void) | undefined;
+  try {
+    SandboxSession.prototype.start = async () => { throw new Error('synthetic startup failure'); };
+    globalThis.setTimeout = ((handler: (...args: unknown[]) => void, timeout?: number, ...args: unknown[]) => {
+      if (timeout === 0 && !captured) { captured = handler; return { unref() {} }; }
+      return originalTimeout(handler, timeout, ...args);
+    }) as typeof setTimeout;
+    const before = f.notices.length;
+    await f.handlers.get('session_tree')({}, f.ctx);
+    globalThis.setTimeout = originalTimeout;
+    assert.equal(f.notices.slice(before).some(text => text.includes('Hiraishi unavailable')), false, 'the old screen does not receive the failure notice');
+    assert.equal(typeof captured, 'function');
+    captured!();
+    assert.equal(f.notices.slice(before).filter(text => text.includes('Hiraishi unavailable: synthetic startup failure')).length, 1);
+  } finally {
+    globalThis.setTimeout = originalTimeout;
+    SandboxSession.prototype.start = originalStart;
+    await f.cleanup();
+  }
+});
+
+integration('a session that could not start reports it at startup and after tree, without recovering', async () => {
+  const errors: string[] = [];
+  let f = await extensionFixture({ networkMode: 'http-get', maxNetworkMode: 'http-all' }, {}, { errors });
+  const config = readFileSync(f.configPath, 'utf8');
+  const unavailable = () => errors.filter(text => text.startsWith('Hiraishi unavailable: '));
+  try {
+    f = await recreateExtension(f, 'new', () => writeFileSync(f.configPath, '{'));
+    assert.equal(unavailable().length, 1, 'without a UI the startup failure reaches standard error once');
+    writeFileSync(f.configPath, config);
+    const before = f.notices.length;
+    await f.handlers.get('session_tree')({}, f.ctx);
+    assert.equal(f.notices.length, before, 'the notice waits for the redraw after the hook');
+    await waitFor(() => unavailable().length === 2, 'the notice after tree');
+    assert.equal(unavailable()[1], unavailable()[0], 'tree repeats the startup reason');
+    const run = await f.nested.execute('call-after-failed-start', 'bash', { command: 'true' });
+    assert.equal(run.isError, true, 'tree does not recover the session');
+    assert.equal(unavailable()[0], `Hiraishi unavailable: ${(run.result.content[0] as { text: string }).text}`, 'the tool refuses with the startup reason');
+  } finally { writeFileSync(f.configPath, config); await f.cleanup(); }
+});
+
+integration('a non-tree startup failure keeps its immediate notice', async () => {
+  let f = await extensionFixture({ networkMode: 'http-get', maxNetworkMode: 'http-all' });
+  const originalStart = SandboxSession.prototype.start;
+  try {
+    f = await recreateExtension(f, 'new', undefined, false);
+    SandboxSession.prototype.start = async () => { throw new Error('synthetic startup failure'); };
+    const before = f.notices.length;
+    await f.handlers.get('session_start')({}, f.ctx);
+    assert.equal(f.notices.slice(before).filter(text => text.includes('Hiraishi unavailable: synthetic startup failure')).length, 1);
+  } finally {
+    SandboxSession.prototype.start = originalStart;
+    await f.cleanup();
+  }
+});
+
+integration('a failed startup does not show the handed-off off notice', async () => {
+  const key = Symbol.for('pi-hiraishi.start-off.v1');
+  delete (globalThis as any)[key];
+  let f = await extensionFixture({ networkMode: 'http-get', maxNetworkMode: 'http-all' });
+  const originalStart = SandboxSession.prototype.start;
+  const originalTimeout = globalThis.setTimeout;
+  let captured: (() => void) | undefined;
+  try {
+    f = await recreateExtension(f, 'new', () => f.commands.get('hiraishi').handler('off', f.ctx), false);
+    SandboxSession.prototype.start = async () => { throw new Error('synthetic startup failure'); };
+    globalThis.setTimeout = ((handler: (...args: unknown[]) => void, timeout?: number, ...args: unknown[]) => {
+      if (timeout === 0 && !captured) { captured = handler; return { unref() {} }; }
+      return originalTimeout(handler, timeout, ...args);
+    }) as typeof setTimeout;
+    const before = f.notices.length;
+    await f.handlers.get('session_start')({}, f.ctx);
+    globalThis.setTimeout = originalTimeout;
+    assert.equal(typeof captured, 'function');
+    captured!();
+    assert.equal(f.notices.slice(before).filter(text => text.includes('Hiraishi unavailable: synthetic startup failure')).length, 1);
+    assert.equal(f.notices.slice(before).some(text => text.includes('off のまま始まります')), false, f.notices.join('\n'));
+  } finally {
+    globalThis.setTimeout = originalTimeout;
+    SandboxSession.prototype.start = originalStart;
+    delete (globalThis as any)[key];
+    await f.cleanup();
+  }
+});
+
+integration('the deferred off-move notice is suppressed when on arrives before display', async () => {
+  const f = await extensionFixture({ networkMode: 'http-get', maxNetworkMode: 'http-all' });
+  const originalTimeout = globalThis.setTimeout;
+  let captured: (() => void) | undefined;
+  try {
+    await f.commands.get('hiraishi').handler('off', f.ctx);
+    globalThis.setTimeout = ((handler: (...args: unknown[]) => void, timeout?: number, ...args: unknown[]) => {
+      if (timeout === 0 && !captured) { captured = handler; return { unref() {} }; }
+      return originalTimeout(handler, timeout, ...args);
+    }) as typeof setTimeout;
+    await f.handlers.get('session_tree')({}, f.ctx);
+    globalThis.setTimeout = originalTimeout;
+    assert.equal(typeof captured, 'function');
+    const before = f.notices.length;
+    await f.commands.get('hiraishi').handler('on', f.ctx);
+    captured!();
+    assert.equal(f.notices.slice(before).some(text => text.includes('off のまま移動しました')), false, f.notices.join('\n'));
+    await f.commands.get('hiraishi').handler('off', f.ctx);
+    captured = undefined;
+    globalThis.setTimeout = ((handler: (...args: unknown[]) => void, timeout?: number, ...args: unknown[]) => {
+      if (timeout === 0 && !captured) { captured = handler; return { unref() {} }; }
+      return originalTimeout(handler, timeout, ...args);
+    }) as typeof setTimeout;
+    const controlBefore = f.notices.length;
+    await f.handlers.get('session_tree')({}, f.ctx);
+    globalThis.setTimeout = originalTimeout;
+    assert.equal(typeof captured, 'function');
+    captured!();
+    assert.deepEqual(f.notices.slice(controlBefore).filter(text => text.includes('off のまま移動しました')),
+      ['Hiraishi: off のまま移動しました。戻すには /hiraishi on を打ってください。'], 'the same captured timer shows the notice without the suppression condition');
+  } finally {
+    globalThis.setTimeout = originalTimeout;
+    await f.cleanup();
+  }
+});
+
+integration('the deferred off-move notice requires a running replacement', async () => {
+  let f = await extensionFixture({ networkMode: 'http-get', maxNetworkMode: 'http-all' });
+  const originalStart = SandboxSession.prototype.start;
+  const originalTimeout = globalThis.setTimeout;
+  let captured: (() => void) | undefined;
+  const captureTimer = () => {
+    globalThis.setTimeout = ((handler: (...args: unknown[]) => void, timeout?: number, ...args: unknown[]) => {
+      if (timeout === 0 && !captured) { captured = handler; return { unref() {} }; }
+      return originalTimeout(handler, timeout, ...args);
+    }) as typeof setTimeout;
+  };
+  try {
+    await f.commands.get('hiraishi').handler('off', f.ctx);
+    SandboxSession.prototype.start = async () => { throw new Error('synthetic startup failure'); };
+    captureTimer();
+    await f.handlers.get('session_tree')({}, f.ctx);
+    globalThis.setTimeout = originalTimeout;
+    assert.equal(typeof captured, 'function');
+    const before = f.notices.length;
+    captured!();
+    assert.equal(f.notices.slice(before).some(text => text.includes('off のまま移動しました')), false, f.notices.join('\n'));
+    assert.equal(f.notices.slice(before).filter(text => text.includes('Hiraishi unavailable: synthetic startup failure')).length, 1);
+    SandboxSession.prototype.start = originalStart;
+    f = await recreateExtension(f);
+    await f.commands.get('hiraishi').handler('off', f.ctx);
+    captured = undefined;
+    captureTimer();
+    const controlBefore = f.notices.length;
+    await f.handlers.get('session_tree')({}, f.ctx);
+    globalThis.setTimeout = originalTimeout;
+    assert.equal(typeof captured, 'function');
+    captured!();
+    assert.deepEqual(f.notices.slice(controlBefore).filter(text => text.includes('off のまま移動しました')),
+      ['Hiraishi: off のまま移動しました。戻すには /hiraishi on を打ってください。']);
+  } finally {
+    globalThis.setTimeout = originalTimeout;
+    SandboxSession.prototype.start = originalStart;
+    await f.cleanup();
+  }
+});
+
+integration('a parent off during tree preserves the narrowed on restore mode', async () => {
+  const server = new RouteServer();
+  const address = await issueRoute(server);
+  const f = await extensionFixture({ networkMode: 'http-all', maxNetworkMode: 'http-all' }, { 'hiraishi-grants': routeGrants(address) });
+  const connects = () => f.entries.filter(entry => entry.data.kind === 'grant' && entry.data.grant === 'route-connect' && entry.data.target === 'parent').length;
+  const initialConnects = connects();
+  try {
+    await f.commands.get('hiraishi').handler('allowlist', f.ctx);
+    server.setState({ off: true, stops: 1, pending: false, instructions: noInstructions });
+    await waitFor(() => viaParentOff(f).length === 1, 'the parent off');
+    await f.handlers.get('session_tree')({}, f.ctx);
+    assert.equal(connects(), initialConnects, 'the parent route stays connected');
+    server.setState({ off: false, stops: 1, pending: false, instructions: noInstructions });
+    await waitFor(() => f.notices.some(text => text.includes('親のセッションは on になりました')), 'the parent on');
+    await f.commands.get('hiraishi').handler('on', f.ctx);
+    await expectModeAfterCommand(f, 'allowlist');
+  } finally { server.close(); await f.cleanup(); }
+});
+
+const assertFailedSwitchKeepsStopped = async (command: 'http-all' | 'on', target: NetworkMode) => {
+  const states: RouteState[] = [];
+  const { f, dir, opened } = await connectedWorkerFixture(state => states.push(state));
+  const original = SandboxSession.prototype.changeMode;
+  const marker = `failed-${command}-ran`;
+  try {
+    const defined = await f.nested.execute(`call-define-failed-${command}`, 'hiraishi_request', { effect: `define failed-${command}-op`, reason: 'greet', definition: { description: 'Mark a run.', script: `touch ${marker}` } });
+    assert.equal((defined.result.details as any).status, 'granted', JSON.stringify(defined.result));
+    await f.commands.get('hiraishi').handler('off', f.ctx);
+    await waitFor(() => states.some(state => state.off), 'the off to reach the worker');
+    states.length = 0;
+    SandboxSession.prototype.changeMode = async function (mode: NetworkMode) {
+      if (mode === target) throw new Error(`synthetic ${command} failure`);
+      return original.call(this, mode);
+    };
+    await f.commands.get('hiraishi').handler(command, f.ctx);
+    assert(f.notices.some(text => text.includes(`synthetic ${command} failure`)), f.notices.join('\n'));
+    await new Promise(resolve => setTimeout(resolve, 50));
+    assert.equal(states.some(state => !state.off), false, 'a failed switch does not publish on to the worker');
+    const run = await f.nested.execute(`call-run-failed-${command}`, 'hiraishi_request', { effect: `run failed-${command}-op`, reason: 'r', args: {} });
+    assert.equal((run.result.details as any).reason, 'mode-off', JSON.stringify(run.result));
+    assert.equal(existsSync(`${f.root}/project/${marker}`), false, 'the host operation stays stopped');
+  } finally {
+    SandboxSession.prototype.changeMode = original;
+    opened.connection.close();
+    await f.cleanup();
+    rmSync(dir, { recursive: true, force: true });
+  }
+};
+
+integration('a failed mode name does not lift the stop or publish on to workers', async () => {
+  await assertFailedSwitchKeepsStopped('http-all', 'http-all');
+});
+
+integration('a failed on does not lift the stop or publish on to workers', async () => {
+  await assertFailedSwitchKeepsStopped('on', 'http-get');
+});
+
+integration('a tree refuses tools, requests and host commands with the old grants until its replacement is ready', async () => {
+  const hostCommands = [{ name: 'echo', path: '/bin/echo', operations: [{ name: 'run', argv: ['after-tree'] }] }];
+  const f = await extensionFixture({ networkMode: 'http-get', maxNetworkMode: 'http-all', hostCommands });
+  const original = SandboxSession.prototype.changeMode;
+  let held = false;
+  let release: () => void = () => {};
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  let switching: Promise<any> | undefined;
+  let tree: Promise<any> | undefined;
+  SandboxSession.prototype.changeMode = async function (mode: NetworkMode) {
+    if (mode === 'http-all' && !held) { held = true; await gate; }
+    return original.call(this, mode);
+  };
+  const read = (id: string) => f.definitions.get('read').execute(id, { path: 'sample' }, undefined, undefined, f.ctx);
+  const request = (id: string, host: string) => f.definitions.get('hiraishi_request').execute(id, { effect: `get ${host}`, reason: 'r' }, undefined, undefined, f.ctx);
+  const host = (id: string) => f.definitions.get(HOST_TOOL).execute(id, { command: 'echo', operation: 'run' }, undefined, undefined, f.ctx);
+  try {
+    writeFileSync(`${f.root}/project/sample`, 'readable');
+    switching = f.commands.get('hiraishi').handler('http-all', f.ctx);
+    await waitFor(() => held, 'the earlier switch to hold');
+    tree = f.handlers.get('session_tree')({}, f.ctx);
+    const toolError = await read('during-tree-read').then(() => undefined, (error: unknown) => error as Error);
+    const requestError = await request('during-tree-request', 'during-tree.invalid').then(() => undefined, (error: unknown) => error as Error);
+    const hostResult = await host('during-tree-host');
+    assert(toolError, 'the tool does not use the old session while the tree is waiting');
+    assert.match(toolError.message, /moving/);
+    assert(requestError, 'the request does not use the old session while the tree is waiting');
+    assert.match(requestError.message, /moving/);
+    assert.equal((hostResult.details as any).status, 'blocked', JSON.stringify(hostResult));
+    assert.match(JSON.stringify(hostResult), /moving/);
+    release();
+    await Promise.all([switching, tree]);
+    assert.notEqual((await read('after-tree-read')).isError, true);
+    assert.equal(((await request('after-tree-request', 'after-tree.invalid')).details as any).status, 'granted');
+    assert.equal(((await host('after-tree-host')).details as any).status, 'complete');
+    await expectModeAfterCommand(f, 'http-get');
+  } finally {
+    release();
+    await Promise.allSettled([switching, tree]);
+    SandboxSession.prototype.changeMode = original;
+    await f.cleanup();
+  }
+});
+
+integration('a tree during a widening switch keeps the configured narrower mode', async () => {
+  const f = await extensionFixture({ networkMode: 'http-get', maxNetworkMode: 'http-all' });
+  const original = SandboxSession.prototype.changeMode;
+  let held = false;
+  let release: () => void = () => {};
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  const pending: Promise<any>[] = [];
+  SandboxSession.prototype.changeMode = async function (mode: NetworkMode) {
+    if (mode === 'http-all' && !held) {
+      held = true;
+      (this as any).state = 'changing';
+      await gate;
+      (this as any).state = 'ready';
+    }
+    return original.call(this, mode);
+  };
+  try {
+    pending.push(f.commands.get('hiraishi').handler('http-all', f.ctx));
+    await waitFor(() => held, 'the widening switch to hold');
+    pending.push(f.handlers.get('session_tree')({}, f.ctx));
+    release();
+    await Promise.all(pending);
+    await expectModeAfterCommand(f, 'http-get');
+  } finally {
+    release();
+    await Promise.allSettled(pending);
+    SandboxSession.prototype.changeMode = original;
+    await f.cleanup();
+  }
+});
+
+integration('stop and tree flush records before writing their end', async () => {
+  const f = await extensionFixture({ networkMode: 'http-get', maxNetworkMode: 'http-all' });
+  const originalFlush = Records.prototype.flush;
+  const originalSession = Records.prototype.session;
+  const order: string[] = [];
+  Records.prototype.flush = function () {
+    order.push('flush');
+    return originalFlush.call(this);
+  };
+  Records.prototype.session = function (phase: 'start' | 'end', mode: NetworkMode, ceiling?: NetworkMode) {
+    order.push(phase);
+    return originalSession.call(this, phase, mode, ceiling);
+  };
+  try {
+    await f.handlers.get('session_tree')({}, f.ctx);
+    const end = order.lastIndexOf('end');
+    assert(end > 0, order.join(','));
+    assert.equal(order[end - 1], 'flush', order.join(','));
+    order.length = 0;
+    await shutdown(f, 'new');
+    const stoppedEnd = order.lastIndexOf('end');
+    assert(stoppedEnd > 0, order.join(','));
+    assert.equal(order[stoppedEnd - 1], 'flush', order.join(','));
+  } finally {
+    Records.prototype.flush = originalFlush;
+    Records.prototype.session = originalSession;
+    await f.cleanup();
+  }
+});
+
+integration('a narrowing switch that finishes after an off still supplies the tree restore mode', async () => {
+  const f = await extensionFixture({ networkMode: 'http-all', maxNetworkMode: 'http-all' });
+  const original = SandboxSession.prototype.changeMode;
+  let held = false;
+  let release: () => void = () => {};
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  const pending: Promise<any>[] = [];
+  SandboxSession.prototype.changeMode = async function (mode: NetworkMode) {
+    if (mode === 'allowlist' && !held) { held = true; await gate; }
+    return original.call(this, mode);
+  };
+  try {
+    pending.push(f.commands.get('hiraishi').handler('allowlist', f.ctx));
+    await waitFor(() => held, 'the narrowing switch to hold');
+    pending.push(f.commands.get('hiraishi').handler('off', f.ctx));
+    release();
+    await Promise.all(pending);
+    await f.handlers.get('session_tree')({}, f.ctx);
+    await f.commands.get('hiraishi').handler('on', f.ctx);
+    await expectModeAfterCommand(f, 'allowlist');
+  } finally {
+    release();
+    await Promise.allSettled(pending);
+    SandboxSession.prototype.changeMode = original;
+    await f.cleanup();
+  }
+});
+
+integration('a tree during a narrowing switch keeps the mode typed before the move', async () => {
+  const f = await extensionFixture({ networkMode: 'http-all', maxNetworkMode: 'http-all' });
+  const original = SandboxSession.prototype.changeMode;
+  let held = false;
+  let release: () => void = () => {};
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  const pending: Promise<any>[] = [];
+  SandboxSession.prototype.changeMode = async function (mode: NetworkMode) {
+    if (mode === 'allowlist' && !held) { held = true; await gate; }
+    return original.call(this, mode);
+  };
+  try {
+    pending.push(f.commands.get('hiraishi').handler('allowlist', f.ctx));
+    await waitFor(() => held, 'the narrowing switch to hold');
+    pending.push(f.handlers.get('session_tree')({}, f.ctx));
+    release();
+    await Promise.all(pending);
+    await expectModeAfterCommand(f, 'allowlist');
+  } finally {
+    release();
+    await Promise.allSettled(pending);
+    SandboxSession.prototype.changeMode = original;
+    await f.cleanup();
+  }
+});
+
+integration('a tree while a narrowing command waits in line keeps the typed mode', async () => {
+  const f = await extensionFixture({ networkMode: 'http-all', maxNetworkMode: 'http-all' });
+  const original = SandboxSession.prototype.changeMode;
+  let held = false;
+  let release: () => void = () => {};
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  const pending: Promise<any>[] = [];
+  SandboxSession.prototype.changeMode = async function (mode: NetworkMode) {
+    if (mode === 'http-get' && !held) { held = true; await gate; }
+    return original.call(this, mode);
+  };
+  try {
+    pending.push(f.commands.get('hiraishi').handler('http-get', f.ctx));
+    await waitFor(() => held, 'the first switch to hold');
+    pending.push(f.commands.get('hiraishi').handler('allowlist', f.ctx));
+    pending.push(f.handlers.get('session_tree')({}, f.ctx));
+    release();
+    await Promise.all(pending);
+    await expectModeAfterCommand(f, 'allowlist');
+  } finally {
+    release();
+    await Promise.allSettled(pending);
+    SandboxSession.prototype.changeMode = original;
+    await f.cleanup();
+  }
+});
+
+integration('a widening choice interrupted by off is restored by the next on', async () => {
+  const f = await extensionFixture({ networkMode: 'http-get', maxNetworkMode: 'http-all' });
+  const original = SandboxSession.prototype.changeMode;
+  let held = false;
+  let release: () => void = () => {};
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  const pending: Promise<any>[] = [];
+  SandboxSession.prototype.changeMode = async function (mode: NetworkMode) {
+    if (mode === 'http-all' && !held) { held = true; await gate; }
+    return original.call(this, mode);
+  };
+  try {
+    await f.commands.get('hiraishi').handler('allowlist', f.ctx);
+    pending.push(f.commands.get('hiraishi').handler('http-all', f.ctx));
+    await waitFor(() => held, 'the widening switch to hold');
+    pending.push(f.commands.get('hiraishi').handler('off', f.ctx));
+    release();
+    await Promise.all(pending);
+    await f.commands.get('hiraishi').handler('on', f.ctx);
+    await expectModeAfterCommand(f, 'http-all');
+  } finally {
+    release();
+    await Promise.allSettled(pending);
+    SandboxSession.prototype.changeMode = original;
+    await f.cleanup();
+  }
+});
+
+integration('a widening choice interrupted by off is narrowed by the next tree', async () => {
+  const f = await extensionFixture({ networkMode: 'http-get', maxNetworkMode: 'http-all' });
+  const original = SubagentSandboxes.prototype.stop;
+  let waiting = false;
+  let gateNext = true;
+  let release: () => void = () => {};
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  const pending: Promise<any>[] = [];
+  try {
+    await f.commands.get('hiraishi').handler('allowlist', f.ctx);
+    SubagentSandboxes.prototype.stop = async function () {
+      if (gateNext) { gateNext = false; waiting = true; await gate; }
+      return original.call(this);
+    };
+    pending.push(f.commands.get('hiraishi').handler('http-all', f.ctx));
+    await waitFor(() => waiting, 'the widening command to wait for child stopping');
+    pending.push(f.commands.get('hiraishi').handler('off', f.ctx));
+    release();
+    await Promise.all(pending);
+    await f.handlers.get('session_tree')({}, f.ctx);
+    await f.commands.get('hiraishi').handler('on', f.ctx);
+    await expectModeAfterCommand(f, 'http-get');
+  } finally {
+    release();
+    await Promise.allSettled(pending);
+    SubagentSandboxes.prototype.stop = original;
+    await f.cleanup();
+  }
+});
+
+integration('an old widening completion does not replace the last selected mode', async () => {
+  const f = await extensionFixture({ networkMode: 'http-all', maxNetworkMode: 'http-all' });
+  const original = SandboxSession.prototype.changeMode;
+  let oldHeld = false;
+  let offHeld = false;
+  let releaseOld: () => void = () => {};
+  let releaseOff: () => void = () => {};
+  const oldGate = new Promise<void>(resolve => { releaseOld = resolve; });
+  const offGate = new Promise<void>(resolve => { releaseOff = resolve; });
+  const pending: Promise<any>[] = [];
+  SandboxSession.prototype.changeMode = async function (mode: NetworkMode) {
+    if (mode === 'http-all' && !oldHeld) {
+      oldHeld = true;
+      (this as any).state = 'changing';
+      await oldGate;
+      (this as any).state = 'ready';
+    } else if (mode === 'off' && !offHeld) {
+      offHeld = true;
+      (this as any).state = 'changing';
+      await offGate;
+      (this as any).state = 'ready';
+    }
+    return original.call(this, mode);
+  };
+  try {
+    await f.commands.get('hiraishi').handler('allowlist', f.ctx);
+    pending.push(f.commands.get('hiraishi').handler('http-all', f.ctx));
+    await waitFor(() => oldHeld, 'the old widening switch to hold');
+    pending.push(f.commands.get('hiraishi').handler('off', f.ctx));
+    releaseOld();
+    await waitFor(() => offHeld, 'the first off to hold');
+    pending.push(f.commands.get('hiraishi').handler('http-get', f.ctx));
+    pending.push(f.commands.get('hiraishi').handler('off', f.ctx));
+    pending.push(f.commands.get('hiraishi').handler('on', f.ctx));
+    releaseOff();
+    await Promise.all(pending);
+    await expectModeAfterCommand(f, 'http-get');
+  } finally {
+    releaseOld();
+    releaseOff();
+    await Promise.allSettled(pending);
+    SandboxSession.prototype.changeMode = original;
+    await f.cleanup();
+  }
+});
+
+integration('a failed widening choice is narrowed by the next tree', async () => {
+  const f = await extensionFixture({ networkMode: 'http-get', maxNetworkMode: 'http-all' });
+  const original = SandboxSession.prototype.changeMode;
+  SandboxSession.prototype.changeMode = async function (mode: NetworkMode) {
+    if (mode === 'http-all') throw new Error('synthetic widening failure');
+    return original.call(this, mode);
+  };
+  try {
+    await f.commands.get('hiraishi').handler('allowlist', f.ctx);
+    await f.commands.get('hiraishi').handler('http-all', f.ctx);
+    assert(f.notices.some(text => text.includes('synthetic widening failure')), f.notices.join('\n'));
+    await f.handlers.get('session_tree')({}, f.ctx);
+    await expectModeAfterCommand(f, 'http-get');
+  } finally { SandboxSession.prototype.changeMode = original; await f.cleanup(); }
+});
+
+integration('a new session forgets a narrowing remembered before a failed switch', async () => {
+  let f = await extensionFixture({ networkMode: 'http-all', maxNetworkMode: 'http-all' });
+  const original = SandboxSession.prototype.changeMode;
+  SandboxSession.prototype.changeMode = async function (mode: NetworkMode) {
+    if (mode === 'allowlist') throw new Error('synthetic narrowing before new');
+    return original.call(this, mode);
+  };
+  try {
+    await f.commands.get('hiraishi').handler('allowlist', f.ctx);
+    assert(f.notices.some(text => text.includes('synthetic narrowing before new')), f.notices.join('\n'));
+    f = await recreateExtension(f);
+    await expectModeAfterCommand(f, 'http-all');
+    await f.handlers.get('session_tree')({}, f.ctx);
+    await expectModeAfterCommand(f, 'http-all');
+  } finally { SandboxSession.prototype.changeMode = original; await f.cleanup(); }
+});
+
+integration('an earlier successful switch does not overwrite a later narrowing command', async () => {
+  const f = await extensionFixture({ networkMode: 'http-all', maxNetworkMode: 'http-all' });
+  const original = SandboxSession.prototype.changeMode;
+  const originalStatus = f.ctx.ui.setStatus;
+  let held = false;
+  let release: () => void = () => {};
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  let tree: Promise<any> | undefined;
+  let treeIssued = false;
+  const pending: Promise<any>[] = [];
+  try {
+    await f.commands.get('hiraishi').handler('allowlist', f.ctx);
+    SandboxSession.prototype.changeMode = async function (mode: NetworkMode) {
+      if (mode === 'http-all' && !held) { held = true; await gate; }
+      return original.call(this, mode);
+    };
+    f.ctx.ui.setStatus = (key: string, text: string) => {
+      originalStatus(key, text);
+      if (!treeIssued && text.includes('network:http-all')) {
+        treeIssued = true;
+        tree = f.handlers.get('session_tree')({}, f.ctx);
+      }
+    };
+    pending.push(f.commands.get('hiraishi').handler('http-all', f.ctx));
+    await waitFor(() => held, 'the earlier widening switch to hold');
+    pending.push(f.commands.get('hiraishi').handler('allowlist', f.ctx));
+    release();
+    await Promise.all(pending);
+    await tree;
+    await expectModeAfterCommand(f, 'allowlist');
+  } finally {
+    release();
+    await Promise.allSettled(pending);
+    if (tree) await tree.catch(() => {});
+    SandboxSession.prototype.changeMode = original;
+    f.ctx.ui.setStatus = originalStatus;
+    await f.cleanup();
+  }
+});
+
+integration('an off during a tree summary reaches a connected worker and stops network and host operations', async () => {
+  const states: RouteState[] = [];
+  const { f, dir, opened } = await connectedWorkerFixture(state => states.push(state));
+  try {
+    const defined = await f.nested.execute('call-define-tree-summary', 'hiraishi_request', { effect: 'define tree-summary-op', reason: 'greet', definition: { description: 'Mark a run.', script: 'touch tree-summary-ran' } });
+    assert.equal((defined.result.details as any).status, 'granted', JSON.stringify(defined.result));
+    await beforeTree(f);
+    await f.commands.get('hiraishi').handler('off', f.ctx);
+    await waitFor(() => states.some(state => state.off), 'the off to reach the worker during the summary', 2000);
+    refusedBecause(await nestedFetch(f.nested, 'call-tree-summary-off', 'tree-summary.invalid'), 'off closes communication during the summary');
+    const run = await f.nested.execute('call-run-tree-summary-off', 'hiraishi_request', { effect: 'run tree-summary-op', reason: 'r', args: {} });
+    assert.equal((run.result.details as any).reason, 'mode-off', JSON.stringify(run.result));
+    assert.equal(existsSync(`${f.root}/project/tree-summary-ran`), false, 'the host operation did not start');
+  } finally { opened.connection.close(); await f.cleanup(); rmSync(dir, { recursive: true, force: true }); }
+});
+
+integration('tree and session switches with no stop handler registered leave the current session and route running', async () => {
+  const states: RouteState[] = [];
+  const { f, dir, opened } = await connectedWorkerFixture(state => states.push(state));
+  try {
+    await beforeTree(f);
+    await beforeSwitch(f);
+    await beforeSwitch(f, true);
+    const shell = f.handlers.get('user_bash')({}, f.ctx);
+    const result = await shell.operations.exec('printf still-running', f.ctx.cwd, { onData: () => {}, timeout: 5 });
+    assert.equal(result.exitCode, 0, 'a cancelled switch did not stop the session');
+    await f.commands.get('hiraishi').handler('off', f.ctx);
+    await waitFor(() => states.some(state => state.off), 'the route to remain live after cancelled switches', 2000);
+    assert.equal(f.notices.some(text => text.includes('経路が切れました')), false, f.notices.join('\n'));
+  } finally { opened.connection.close(); await f.cleanup(); rmSync(dir, { recursive: true, force: true }); }
+});
+
+integration('an off during repeated tree selection is recorded at once and on restores the configured mode', async () => {
+  const f = await extensionFixture({ networkMode: 'http-get', maxNetworkMode: 'http-all' });
+  try {
+    const defined = await f.nested.execute('call-define-tree-repeat', 'hiraishi_request', { effect: 'define tree-repeat-op', reason: 'greet', definition: { description: 'Mark a run.', script: 'touch tree-repeat-ran' } });
+    assert.equal((defined.result.details as any).status, 'granted', JSON.stringify(defined.result));
+    await beforeTree(f);
+    await f.commands.get('hiraishi').handler('off', f.ctx);
+    assert(f.entries.some(entry => entry.data.kind === 'grant' && entry.data.grant === 'network-mode' && entry.data.target === 'off' && entry.data.detail?.command === 'off' && entry.data.detail?.stopped === 0 && !entry.data.detail?.via && !entry.data.detail?.failed), '要約の最中の off は、その場で利用者の off として記録される');
+    await beforeTree(f);
+    const beforeNotice = f.notices.length;
+    await f.handlers.get('session_tree')({}, f.ctx);
+    const notice = 'Hiraishi: off のまま移動しました。戻すには /hiraishi on を打ってください。';
+    await waitFor(() => f.notices.slice(beforeNotice).includes(notice), 'the recovery notice after repeated tree selection');
+    assert.deepEqual(f.notices.slice(beforeNotice).filter(text => text.includes('off のまま移動しました')), [notice]);
+    const starts = f.entries.map(entry => entry.data).filter(data => data.kind === 'session' && data.phase === 'start');
+    assert.equal(starts.at(-1)?.mode, 'off', 'the second tree selection still starts off');
+    await f.commands.get('hiraishi').handler('', f.ctx);
+    assert.match(f.notices.at(-1)!, /^hiraishi: 通信 off /m);
+    refusedBecause(await nestedFetch(f.nested, 'call-tree-repeat-off', 'tree-repeat.invalid'), 'the tree session really is off');
+    const run = await f.nested.execute('call-run-tree-repeat-off', 'hiraishi_request', { effect: 'run tree-repeat-op', reason: 'r', args: {} });
+    assert.equal((run.result.details as any).reason, 'mode-off', JSON.stringify(run.result));
+    assert.equal(existsSync(`${f.root}/project/tree-repeat-ran`), false, 'the host operation did not start');
+    await f.commands.get('hiraishi').handler('on', f.ctx);
+    await f.commands.get('hiraishi').handler('', f.ctx);
+    assert.match(f.notices.at(-1)!, /^hiraishi: 通信 http-get /m, f.notices.join('\n'));
+    admitted(await nestedFetch(f.nested, 'call-tree-repeat-on', 'tree-repeat.invalid'), 'on restored the configured http-get mode');
+  } finally { await f.cleanup(); }
+});
+
+integration('a failed tree replacement is not retried by another tree', async () => {
+  const errors: string[] = [];
+  const f = await extensionFixture({ networkMode: 'http-get', maxNetworkMode: 'http-all' }, {}, { errors });
+  const originalStart = SandboxSession.prototype.start;
+  let startCalls = 0;
+  SandboxSession.prototype.start = async () => { startCalls++; throw new Error('synthetic tree startup failure'); };
+  try {
+    await f.commands.get('hiraishi').handler('off', f.ctx);
+    await f.handlers.get('session_tree')({}, f.ctx);
+    await waitFor(() => f.notices.some(text => text.includes('Hiraishi unavailable: synthetic tree startup failure')), 'the failed replacement notice');
+    assert.equal(errors.filter(text => text.includes('synthetic tree startup failure')).length, 1, 'without a UI the failure also reaches standard error');
+    assert.equal(startCalls, 1);
+    SandboxSession.prototype.start = originalStart;
+    await f.handlers.get('session_tree')({}, f.ctx);
+    assert.equal(startCalls, 1, 'the unavailable replacement is not retried');
+    assert.equal(offRecords(f).length, 1, 'the failed replacement adds no off record');
+    const sessions = () => f.entries.map(entry => entry.data).filter(data => data.kind === 'session');
+    assert.equal(sessions().filter(data => data.phase === 'start').length, 1, 'only the original startup has a start record');
+    assert.equal(sessions().filter(data => data.phase === 'end').length, 1, 'the old session has one end record');
+    await shutdown(f, 'new');
+    assert.equal(sessions().filter(data => data.phase === 'end').length, 1, 'the replacement without a start adds no unmatched end');
+  } finally { SandboxSession.prototype.start = originalStart; await f.cleanup(); }
+});
+
+integration('a typed but unrecorded instruction opens one run dialog with its text', async () => {
+  const f = await extensionFixture({ networkMode: 'http-get' }, {}, { hasUI: true, selectAnswer: '拒否' });
+  f.ctx.mode = 'tui';
+  try {
+    const defined = await f.nested.execute('call-define-pending-capture', 'hiraishi_request', { effect: 'define pending-capture-op', reason: 'greet', definition: { description: 'Mark a run.', script: 'touch pending-capture-ran' } });
+    assert.equal((defined.result.details as any).status, 'granted', JSON.stringify(defined.result));
+    const instruction = 'pending-capture-op を実行して';
+    f.handlers.get('input')({ type: 'input', text: instruction, source: 'interactive' }, f.ctx);
+    f.branch.push({ type: 'message', id: 'pending-capture-initial', timestamp: new Date().toISOString(), message: { role: 'user', content: instruction } });
+    f.handlers.get('message_start')({ type: 'message_start', message: { role: 'assistant', content: [] } }, f.ctx);
+    let answer!: (value: unknown) => void;
+    f.auditorAnswers.push(new Promise(resolve => { answer = resolve; }));
+    const running = f.nested.execute('call-run-pending-capture', 'hiraishi_request', { effect: 'run pending-capture-op', reason: 'r', args: {} });
+    await waitFor(() => f.auditorAnswers.length === 0, 'the run auditor to wait');
+    f.handlers.get('input')({ type: 'input', text: 'やっぱり pending-capture-op は実行しないで', source: 'interactive' }, f.ctx);
+    answer({ role: 'assistant', content: [{ type: 'text', text: JSON.stringify({ decision: 'allow', instruction, findings: [] }) }], stopReason: 'stop', timestamp: 0 });
+    const outcome = await running;
+    assert.equal((outcome.result.details as any).reason, 'run-denied', JSON.stringify(outcome.result));
+    assert.equal(f.selects.length, 1, 'the pending text opened one dialog');
+    assert.match(f.selects[0]!.title, /今の応答の間に打った文が、まだ指示として読まれていない/);
+    assert.match(f.selects[0]!.title, /やっぱり pending-capture-op は実行しないで/);
+    assert.equal(existsSync(`${f.root}/project/pending-capture-ran`), false, 'the operation did not run before the dialog');
+  } finally { await f.cleanup(); }
+});
+
+integration('pending input reaches workers without its text and recording clears it', async () => {
+  const states: RouteState[] = [];
+  const { f, dir, opened } = await connectedWorkerFixture(state => states.push(state));
+  f.ctx.mode = 'tui';
+  try {
+    const text = 'やっぱり push しないで';
+    f.handlers.get('input')({ type: 'input', text, source: 'interactive' }, f.ctx);
+    await waitFor(() => states.some(state => (state as any).pending === true), 'the pending flag to reach the worker', 2000);
+    assert.equal(JSON.stringify(states).includes(text), false, 'the typed text itself is not sent');
+    const clearedFrom = states.length;
+    f.branch.push({ type: 'message', id: 'pending-route-recorded', timestamp: new Date().toISOString(), message: { role: 'user', content: text } });
+    f.handlers.get('message_start')({ type: 'message_start', message: { role: 'assistant', content: [] } }, f.ctx);
+    await waitFor(() => states.slice(clearedFrom).some(state => (state as any).pending === false), 'recording to clear the pending flag', 2000);
+  } finally { opened.connection.close(); await f.cleanup(); rmSync(dir, { recursive: true, force: true }); }
+});
+
+integration('agent_end clears a pending input, and tree forget leaves the worker state untouched', async () => {
+  const states: RouteState[] = [];
+  const { f, dir, opened } = await connectedWorkerFixture(state => states.push(state));
+  f.ctx.mode = 'tui';
+  try {
+    const instruction = 'tree-clear-op を実行して';
+    f.handlers.get('input')({ type: 'input', text: instruction, source: 'interactive' }, f.ctx);
+    f.branch.push({ type: 'message', id: 'tree-clear-instruction', timestamp: new Date(0).toISOString(), message: { role: 'user', content: instruction } });
+    f.handlers.get('message_start')({ type: 'message_start', message: { role: 'assistant', content: [] } }, f.ctx);
+    const defined = await f.nested.execute('call-define-tree-clear', 'hiraishi_request', { effect: 'define tree-clear-op', reason: 'greet', definition: { description: 'Mark a run.', script: 'touch tree-clear-ran' } });
+    assert.equal((defined.result.details as any).status, 'granted', JSON.stringify(defined.result));
+    states.length = 0;
+    f.handlers.get('input')({ type: 'input', text: 'withdrawn input', source: 'interactive' }, f.ctx);
+    await waitFor(() => states.some(state => state.pending === true), 'the first pending flag', 2000);
+    let stateCount = states.length;
+    f.handlers.get('agent_end')({ type: 'agent_end', messages: [] }, f.ctx);
+    await waitFor(() => states.slice(stateCount).some(state => state.pending === false), 'agent_end to drop the withdrawn input', 2000);
+    stateCount = states.length;
+    f.handlers.get('input')({ type: 'input', text: 'old branch input', source: 'interactive' }, f.ctx);
+    await waitFor(() => states.slice(stateCount).some(state => state.pending === true), 'the second pending flag', 2000);
+    stateCount = states.length;
+    f.ctx.mode = 'print';
+    await f.handlers.get('session_tree')({}, f.ctx);
+    assert.equal(states.at(-1)?.pending, true, 'the worker keeps the flag it had when the route closed');
+    assert.equal(states.length, stateCount, 'tree forget clears the parent flag without publishing the destination state');
+    f.ctx.mode = 'tui';
+    f.ctx.hasUI = true;
+    f.ctx.ui.select = async (title: string, choices: string[]) => { f.selects.push({ title, choices }); return '拒否'; };
+    f.auditorAnswers.push({ role: 'assistant', content: [{ type: 'text', text: JSON.stringify({ decision: 'allow', instruction, findings: [] }) }], stopReason: 'stop', timestamp: 0 });
+    const run = await f.nested.execute('call-run-tree-clear', 'hiraishi_request', { effect: 'run tree-clear-op', reason: 'r', args: {} });
+    assert.equal((run.result.details as any).status, 'granted', `${JSON.stringify(run.result)}: the parent flag really cleared after tree`);
+    assert.equal(f.selects.length, 0, 'the auditor allow needs no unrecorded-input dialog');
+    assert.equal(existsSync(`${f.root}/project/tree-clear-ran`), true);
+  } finally { opened.connection.close(); await f.cleanup(); recordedInProcess().clear(); rmSync(dir, { recursive: true, force: true }); }
+});
+
+integration('a worker keeps do-not instructions when /tree moves back before them', async () => {
+  const states: RouteState[] = [];
+  const { f, dir, opened } = await connectedWorkerFixture(state => states.push(state));
+  f.ctx.mode = 'tui';
+  const say = (text: string, id: string, time: number) => {
+    f.handlers.get('input')({ type: 'input', text, source: 'interactive' }, f.ctx);
+    f.branch.push({ type: 'message', id, timestamp: new Date(time).toISOString(), message: { role: 'user', content: text } });
+    f.handlers.get('message_start')({ type: 'message_start', message: { role: 'assistant', content: [] } }, f.ctx);
+  };
+  try {
+    say('push to main', 'tree-do-not-1', 0);
+    const left = f.branch.length;
+    say('やっぱり push しないで', 'tree-do-not-2', 1);
+    await waitFor(() => states.some(state => state.instructions.items.some(item => item.text === 'やっぱり push しないで')), 'the do-not instruction to reach the worker', 2000);
+    const stateCount = states.length;
+    f.branch.splice(left);
+    f.ctx.mode = 'print';
+    await f.handlers.get('session_tree')({}, f.ctx);
+    assert.deepEqual(states.at(-1)?.instructions.items.map(item => item.text), ['push to main', 'やっぱり push しないで'], 'the worker keeps the last instructions instead of the destination branch');
+    assert.equal(states.length, stateCount, 'session_tree does not publish the destination instructions');
+  } finally { opened.connection.close(); await f.cleanup(); recordedInProcess().clear(); rmSync(dir, { recursive: true, force: true }); }
+});
+
+integration('a worker refuses an auditor allow while the parent has unrecorded input and resumes when it clears', async () => {
+  const server = new RouteServer();
+  const address = await issueRoute(server);
+  const instructions = { items: [{ text: 'worker-pending-op を実行して', at: '2026-12-25T00:00:00.000Z' }], omitted: 0 };
+  const f = await extensionFixture({ networkMode: 'http-get' }, { 'hiraishi-grants': routeGrants(address) });
+  const heard = (globalThis as any)[Symbol.for('pi-hiraishi.parent-state.v1')] as Map<string, RouteState>;
+  try {
+    server.setState({ off: false, stops: 0, pending: false, instructions } as RouteState);
+    await waitFor(() => heard.get(address.token)?.instructions.items.length === 1, 'the initial instructions');
+    const defined = await f.nested.execute('call-define-worker-pending', 'hiraishi_request', { effect: 'define worker-pending-op', reason: 'greet', definition: { description: 'Mark a run.', script: 'touch worker-pending-ran' } });
+    assert.equal((defined.result.details as any).status, 'granted', JSON.stringify(defined.result));
+    let answer!: (value: unknown) => void;
+    f.auditorAnswers.push(new Promise(resolve => { answer = resolve; }));
+    const running = f.nested.execute('call-run-worker-pending', 'hiraishi_request', { effect: 'run worker-pending-op', reason: 'r', args: {} });
+    await waitFor(() => f.auditorAnswers.length === 0, 'the worker auditor to wait');
+    server.setState({ off: false, stops: 0, pending: true, instructions } as RouteState);
+    const arrived = await waitFor(() => (heard.get(address.token) as any)?.pending === true, 'the parent pending flag', 2000).then(() => true, () => false);
+    answer({ role: 'assistant', content: [{ type: 'text', text: JSON.stringify({ decision: 'allow', instruction: instructions.items[0]!.text, findings: [] }) }], stopReason: 'stop', timestamp: 0 });
+    const outcome = await running;
+    assert.equal(arrived, true, 'the worker received the pending state before the allow');
+    assert.equal((outcome.result.details as any).reason, 'instructions-changed', JSON.stringify(outcome.result));
+    assert.equal((outcome.result.content[0] as { text: string }).text, 'The user typed a message in the session that started this one, and it has not arrived here as an instruction yet. Nothing ran. Do not repeat the request in a loop: report this to the session that started you, or ask again after its next instruction arrives.');
+    assert.equal(existsSync(`${f.root}/project/worker-pending-ran`), false, 'the worker did not start the operation');
+    server.setState({ off: false, stops: 0, pending: false, instructions } as RouteState);
+    await waitFor(() => (heard.get(address.token) as any)?.pending === false, 'the pending flag to clear');
+    f.auditorAnswers.push({ role: 'assistant', content: [{ type: 'text', text: JSON.stringify({ decision: 'allow', instruction: instructions.items[0]!.text, findings: [] }) }], stopReason: 'stop', timestamp: 0 });
+    const next = await f.nested.execute('call-run-worker-pending-clear', 'hiraishi_request', { effect: 'run worker-pending-op', reason: 'r', args: {} });
+    assert.equal((next.result.details as any).status, 'granted', JSON.stringify(next.result));
+    assert.equal(existsSync(`${f.root}/project/worker-pending-ran`), true, 'the worker resumes after the parent clears pending');
+  } finally { server.close(); await f.cleanup(); }
+});
+
+integration('a parent pending flag survives disconnect with a notice, a record, and a child-specific refusal', async () => {
+  const server = new RouteServer();
+  const address = await issueRoute(server);
+  const instructions = { items: [{ text: 'worker-disconnect-op を実行して', at: '2026-12-25T00:00:00.000Z' }], omitted: 0 };
+  const errors: string[] = [];
+  let f = await extensionFixture({ networkMode: 'http-get' }, { 'hiraishi-grants': routeGrants(address) }, { errors });
+  const heard = (globalThis as any)[Symbol.for('pi-hiraishi.parent-state.v1')] as Map<string, RouteState>;
+  const notice = 'Hiraishi: 親で打たれた文が届かないまま、経路が切れました。監査役だけの許可では実行しません。親がまだ動いていれば、この作業者で /new か /reload をするとつなぎ直せます。つながらなければ、この作業者を起動し直してください。';
+  const pendingNotices = () => f.notices.filter(text => text.includes('親で打たれた文が届かないまま'));
+  try {
+    server.setState({ off: false, stops: 0, pending: false, instructions });
+    await waitFor(() => heard.get(address.token)?.instructions.items.length === 1, 'the initial instructions');
+    const defined = await f.nested.execute('call-define-worker-disconnect', 'hiraishi_request', { effect: 'define worker-disconnect-op', reason: 'greet', definition: { description: 'Mark a run.', script: 'touch worker-disconnect-ran' } });
+    assert.equal((defined.result.details as any).status, 'granted', JSON.stringify(defined.result));
+    server.setState({ off: false, stops: 0, pending: true, instructions });
+    await waitFor(() => heard.get(address.token)?.pending === true, 'the pending flag');
+    server.close();
+    await waitFor(() => f.entries.some(entry => entry.data.kind === 'grant' && entry.data.grant === 'route-disconnect'), 'the disconnect record', 2000);
+    assert.deepEqual(pendingNotices(), [notice]);
+    const disconnects = f.entries.map(entry => entry.data).filter(data => data.kind === 'grant' && data.grant === 'route-disconnect');
+    assert.equal(disconnects.length, 1);
+    assert.equal(disconnects[0]!.detail?.pending, true, 'the disconnect record carries the retained flag');
+    f.auditorAnswers.push({ role: 'assistant', content: [{ type: 'text', text: JSON.stringify({ decision: 'allow', instruction: instructions.items[0]!.text, findings: [] }) }], stopReason: 'stop', timestamp: 0 });
+    const refused = await f.nested.execute('call-run-worker-disconnect', 'hiraishi_request', { effect: 'run worker-disconnect-op', reason: 'r', args: {} });
+    assert.equal((refused.result.details as any).reason, 'instructions-changed', JSON.stringify(refused.result));
+    assert.equal((refused.result.content[0] as { text: string }).text, 'The user typed a message in the session that started this one, and it has not arrived here as an instruction yet. Nothing ran. Do not repeat the request in a loop: report this to the session that started you.');
+    assert.equal(existsSync(`${f.root}/project/worker-disconnect-ran`), false);
+    f = await recreateExtension(f);
+    await waitFor(() => f.entries.some(entry => entry.data.kind === 'grant' && entry.data.grant === 'route-absent'), 'the failed reconnect', 2000);
+    assert.deepEqual(pendingNotices(), [notice], 'the remembered pending flag adds the notice in the new session');
+    assert.deepEqual(errors.filter(text => text.includes('親で打たれた文が届かないまま')), [notice, notice]);
+  } finally { server.close(); await f.cleanup(); heard.delete(address.token); }
+});
+
+integration('a failed child start is hidden until a late connection, then controllable by name', async () => {
+  const dir = mkdtempSync('/tmp/hiraishi-late-worker-');
+  const capture = `${dir}/argv.txt`;
+  const script = `${dir}/worker.sh`;
+  writeFileSync(script, `#!/bin/sh\nprintf '%s\\n' "$@" > ${capture}\nif [ "$1" = "run" ]; then exit 1; fi\necho read-ok\n`);
+  chmodSync(script, 0o755);
+  const hostCommands = [{ name: 'hc', path: script, starts: 'run', operations: [
+    { name: 'run', argv: ['run', '--name', '{name}', '--cwd', '{cwd}', 'pi', '-e', '{hiraishi}', '--hiraishi-grants', '{grants}', '{task}'] },
+    { name: 'read', argv: ['read', '{name}'] },
+  ] }];
+  const f = await extensionFixture({ networkMode: 'http-get', maxNetworkMode: 'http-all', hostCommands });
+  let opened: Awaited<ReturnType<typeof connectRoute>>;
+  try {
+    const started = await f.nested.execute('call-start-late', 'hiraishi_host', { command: 'hc', operation: 'run', name: 'fix', cwd: f.ctx.cwd, task: 't' });
+    assert.equal((started.result.details as any).status, 'failed', JSON.stringify(started.result));
+    const argv = readFileSync(capture, 'utf8').split('\n');
+    const route = JSON.parse(argv[argv.indexOf('--hiraishi-grants') + 1]!).parent.route;
+    await f.commands.get('hiraishi').handler('', f.ctx);
+    assert.doesNotMatch(f.notices.at(-1)!, /作業者: fix/, 'the failed start is hidden before the child connects');
+    const early = await f.nested.execute('call-read-late-early', 'hiraishi_host', { command: 'hc', operation: 'read', name: 'fix' });
+    assert.match((early.result.content[0] as { text: string }).text, /Unknown child fix/);
+    opened = await connectRoute(route, { onState: () => {}, onDisconnect: () => {} });
+    assert(opened, 'the failed start retained its token for the late child');
+    await waitFor(async () => {
+      await f.commands.get('hiraishi').handler('', f.ctx);
+      return /作業者: fix\(接続中\)/.test(f.notices.at(-1)!);
+    }, 'the late child to appear on the parent screen');
+    const read = await f.nested.execute('call-read-late', 'hiraishi_host', { command: 'hc', operation: 'read', name: 'fix' });
+    assert.equal((read.result.details as any).status, 'complete', JSON.stringify(read.result));
+    assert.match((read.result.content[0] as { text: string }).text, /read-ok/);
+    const duplicate = await f.nested.execute('call-start-late-duplicate', 'hiraishi_host', { command: 'hc', operation: 'run', name: 'fix', cwd: f.ctx.cwd, task: 't' });
+    assert.equal((duplicate.result.details as any).status, 'blocked', JSON.stringify(duplicate.result));
+    assert.match((duplicate.result.content[0] as { text: string }).text, /already exists/);
+  } finally { opened?.connection.close(); await f.cleanup(); rmSync(dir, { recursive: true, force: true }); }
+});
+
+integration('on finishes switching and records a child stop failure separately', async () => {
+  const f = await extensionFixture({ networkMode: 'http-get', maxNetworkMode: 'http-all' });
+  const originalStop = SubagentSandboxes.prototype.stop;
+  try {
+    await f.commands.get('hiraishi').handler('off', f.ctx);
+    SubagentSandboxes.prototype.stop = async () => ({ stopped: 1, failure: new Error('synthetic child stop failure') });
+    await f.commands.get('hiraishi').handler('on', f.ctx);
+    await expectModeAfterCommand(f, 'http-get');
+    const record = f.entries.map(entry => entry.data).filter(data => data.kind === 'grant' && data.grant === 'network-mode' && data.detail?.command === 'on').at(-1);
+    assert.equal(record?.detail?.stopped, 1);
+    assert.notEqual(record?.detail?.failed, true, f.notices.join('\n'));
+    assert.equal(record?.detail?.childStopFailed, true);
+    assert(f.notices.includes('Hiraishi: 通信は http-get ですが、子のサンドボックスを止められませんでした: synthetic child stop failure'), f.notices.join('\n'));
+    const run = await f.nested.execute('call-run-after-child-stop-failure', 'hiraishi_request', { effect: 'run say-hello', reason: 'r', args: {} });
+    assert.notEqual((run.result.details as any).reason, 'mode-off', JSON.stringify(run.result));
+  } finally {
+    SubagentSandboxes.prototype.stop = originalStop;
+    await f.cleanup();
+  }
+});
+
+integration('mode command failures and child stop failures also reach standard error without a UI', async () => {
+  const errors: string[] = [];
+  const f = await extensionFixture({ networkMode: 'http-get', maxNetworkMode: 'http-all' }, {}, { hasUI: false, errors });
+  const originalStop = SubagentSandboxes.prototype.stop;
+  const originalChange = SandboxSession.prototype.changeMode;
+  try {
+    await f.commands.get('hiraishi').handler('off', f.ctx);
+    SubagentSandboxes.prototype.stop = async () => ({ stopped: 1, failure: new Error('synthetic no-ui child stop') });
+    await f.commands.get('hiraishi').handler('on', f.ctx);
+    const childNotice = 'Hiraishi: 通信は http-get ですが、子のサンドボックスを止められませんでした: synthetic no-ui child stop';
+    assert.equal(errors.filter(text => text === childNotice).length, 1, 'the child-stop warning also reaches standard error');
+    assert(f.notices.includes(childNotice), f.notices.join('\n'));
+    SubagentSandboxes.prototype.stop = originalStop;
+    SandboxSession.prototype.changeMode = async function (mode: NetworkMode) {
+      if (mode === 'off') throw new Error('synthetic no-ui off failure');
+      return originalChange.call(this, mode);
+    };
+    await f.commands.get('hiraishi').handler('off', f.ctx);
+    const failureNotice = 'Hiraishi: synthetic no-ui off failure';
+    assert.equal(errors.filter(text => text === failureNotice).length, 1, 'the command failure also reaches standard error');
+    assert(f.notices.includes(failureNotice), f.notices.join('\n'));
+    const usage = 'Choose off, on, allowlist, http-get, http-all, or revoke <name>.';
+    await f.commands.get('hiraishi').handler('of', f.ctx);
+    assert.equal(errors.filter(text => text === usage).length, 1, 'a mistyped off also reaches standard error');
+    f.ctx.hasUI = true;
+    await f.commands.get('hiraishi').handler('of', f.ctx);
+    assert.equal(f.notices.filter(text => text === usage).length, 2);
+    assert.equal(errors.filter(text => text === usage).length, 1, 'with a UI nothing is written over the screen');
+  } finally {
+    SubagentSandboxes.prototype.stop = originalStop;
+    SandboxSession.prototype.changeMode = originalChange;
+    await f.cleanup();
+  }
+});
+
+integration('a throwing off notice cannot prevent the sandbox from turning off', async () => {
+  const originalStart = SandboxSession.prototype.start;
+  let active: SandboxSession | undefined;
+  SandboxSession.prototype.start = async function (mode?: NetworkMode) {
+    active = this;
+    return originalStart.call(this, mode);
+  };
+  let f: Awaited<ReturnType<typeof extensionFixture>>;
+  try { f = await extensionFixture({ networkMode: 'http-get' }); }
+  finally { SandboxSession.prototype.start = originalStart; }
+  const originalNotify = f.ctx.ui.notify;
+  let thrown = 0;
+  f.ctx.ui.notify = (text: string, ...args: unknown[]) => {
+    if (text.startsWith('Changing network mode stops')) {
+      thrown++;
+      throw new Error('synthetic notice failure');
+    }
+    return originalNotify(text, ...args);
+  };
+  try {
+    await f.commands.get('hiraishi').handler('off', f.ctx);
+    assert.equal(thrown, 1);
+    assert.equal(active?.mode, 'off', 'the command finishes only after the sandbox is off');
+    assert.notEqual(offRecords(f).at(-1)?.detail?.failed, true, f.notices.join('\n'));
+  } finally {
+    f.ctx.ui.notify = originalNotify;
+    await f.cleanup();
+  }
+});
+
+integration('off starts child stopping and network closing together and waits for both', async () => {
+  const f = await extensionFixture({ networkMode: 'http-get' });
+  const originalStop = SubagentSandboxes.prototype.stop;
+  const originalChange = SandboxSession.prototype.changeMode;
+  let stopStarted = false;
+  let changeStarted = false;
+  let stopFinished = false;
+  let changeFinished = false;
+  let releaseStop: () => void = () => {};
+  let releaseChange: () => void = () => {};
+  const stopGate = new Promise<void>(resolve => { releaseStop = resolve; });
+  const changeGate = new Promise<void>(resolve => { releaseChange = resolve; });
+  let off: Promise<any> | undefined;
+  SubagentSandboxes.prototype.stop = async function () {
+    stopStarted = true;
+    await stopGate;
+    stopFinished = true;
+    return { stopped: 0, failure: new Error('synthetic child stop failure') };
+  };
+  SandboxSession.prototype.changeMode = async function (mode: NetworkMode) {
+    if (mode !== 'off') return originalChange.call(this, mode);
+    changeStarted = true;
+    await changeGate;
+    const result = await originalChange.call(this, mode);
+    changeFinished = true;
+    return result;
+  };
+  try {
+    let settled = false;
+    off = f.commands.get('hiraishi').handler('off', f.ctx);
+    void off!.then(() => { settled = true; }, () => { settled = true; });
+    const both = await waitFor(() => stopStarted && changeStarted, 'both sides of off to start', 2000).then(() => true, () => false);
+    assert.equal(both, true, 'network closing does not wait for child stopping');
+    releaseStop();
+    await waitFor(() => stopFinished, 'the failed child stop to finish');
+    await new Promise(resolve => setTimeout(resolve, 20));
+    assert.equal(settled, false, 'off still waits for network closing');
+    assert.equal(changeFinished, false);
+    releaseChange();
+    await off!;
+    assert.equal(changeFinished, true, 'the child stop failure did not prevent network closing');
+    await f.commands.get('hiraishi').handler('', f.ctx);
+    assert.match(f.notices.at(-1)!, /^hiraishi: 通信 off /m);
+    const record = f.entries.map(entry => entry.data).find(data => data.kind === 'grant' && data.grant === 'network-mode' && data.detail?.command === 'off');
+    assert.equal(record?.detail?.failed, true, 'the child stop failure remains visible');
+    refusedBecause(await nestedFetch(f.nested, 'call-off-concurrent', 'off-concurrent.invalid'), 'the session really cannot communicate after off');
+  } finally {
+    releaseStop();
+    releaseChange();
+    SubagentSandboxes.prototype.stop = originalStop;
+    SandboxSession.prototype.changeMode = originalChange;
+    await off?.catch(() => {});
+    await f.cleanup();
+  }
+});
+
+integration('off keeps host operations stopped and reports network failure after children stop', async () => {
+  const f = await extensionFixture({ networkMode: 'http-get' });
+  const originalStop = SubagentSandboxes.prototype.stop;
+  const originalChange = SandboxSession.prototype.changeMode;
+  let stopCalls = 0;
+  SubagentSandboxes.prototype.stop = async () => { stopCalls++; return { stopped: 1 }; };
+  SandboxSession.prototype.changeMode = async function (mode: NetworkMode) {
+    if (mode === 'off') throw new Error('synthetic network stop failure');
+    return originalChange.call(this, mode);
+  };
+  try {
+    await f.commands.get('hiraishi').handler('off', f.ctx);
+    assert.equal(stopCalls, 1, 'the child stop still ran');
+    const record = f.entries.map(entry => entry.data).filter(data => data.kind === 'grant' && data.grant === 'network-mode' && data.detail?.command === 'off').at(-1);
+    assert.equal(record?.detail?.stopped, 1);
+    assert.equal(record?.detail?.failed, true, 'the network failure remains visible in the record');
+    assert(f.notices.some(text => text.includes('synthetic network stop failure')), f.notices.join('\n'));
+    const run = await f.nested.execute('call-run-network-stop-failure', 'hiraishi_request', { effect: 'run say-hello', reason: 'r', args: {} });
+    assert.equal((run.result.details as any).reason, 'mode-off', `${JSON.stringify(run.result)}: host operations stay stopped after the failed network switch`);
+  } finally {
+    SubagentSandboxes.prototype.stop = originalStop;
+    SandboxSession.prototype.changeMode = originalChange;
+    await f.cleanup();
+  }
+});
+
+integration('the deferred route notice timer contains exceptions from the UI', async () => {
+  const { f, dir, opened } = await connectedWorkerFixture();
+  const originalTimeout = globalThis.setTimeout;
+  const originalNotify = f.ctx.ui.notify;
+  let captured: (() => void) | undefined;
+  let attempts = 0;
+  try {
+    f.ctx.ui.notify = () => { attempts++; throw new Error('synthetic notice failure'); };
+    globalThis.setTimeout = ((handler: (...args: unknown[]) => void, timeout?: number, ...args: unknown[]) => {
+      if (timeout === 0) {
+        captured = handler;
+        return { unref() {} };
+      }
+      return originalTimeout(handler, timeout, ...args);
+    }) as typeof setTimeout;
+    await f.handlers.get('session_tree')({}, f.ctx);
+    globalThis.setTimeout = originalTimeout;
+    assert.equal(typeof captured, 'function', 'the deferred notice was captured');
+    assert.doesNotThrow(() => captured!(), 'an exception inside the timer does not escape');
+    assert.equal(attempts, 1);
+  } finally {
+    globalThis.setTimeout = originalTimeout;
+    f.ctx.ui.notify = originalNotify;
+    opened.connection.close();
+    await f.cleanup();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+integration('overlapping trees keep tools refused until the second replacement finishes', async () => {
+  const f = await extensionFixture({ networkMode: 'http-get', maxNetworkMode: 'http-all' });
+  const originalStart = SandboxSession.prototype.start;
+  const originalChange = SandboxSession.prototype.changeMode;
+  const originalStop = SandboxSession.prototype.stop;
+  let firstStartHeld = false;
+  let releaseFirstStart: () => void = () => {};
+  const firstStartGate = new Promise<void>(resolve => { releaseFirstStart = resolve; });
+  let startCalls = 0;
+  SandboxSession.prototype.start = async function (mode?: NetworkMode) {
+    startCalls++;
+    if (startCalls === 1) { firstStartHeld = true; await firstStartGate; }
+    return originalStart.call(this, mode);
+  };
+  let switchHeld = false;
+  let releaseSwitch: () => void = () => {};
+  const switchGate = new Promise<void>(resolve => { releaseSwitch = resolve; });
+  SandboxSession.prototype.changeMode = async function (mode: NetworkMode) {
+    if (mode === 'http-all' && !switchHeld) { switchHeld = true; await switchGate; }
+    return originalChange.call(this, mode);
+  };
+  let secondStopHeld = false;
+  let releaseSecondStop: () => void = () => {};
+  const secondStopGate = new Promise<void>(resolve => { releaseSecondStop = resolve; });
+  let stopCalls = 0;
+  SandboxSession.prototype.stop = async function () {
+    stopCalls++;
+    if (stopCalls === 2) { secondStopHeld = true; await secondStopGate; }
+    return originalStop.call(this);
+  };
+  let first: Promise<any> | undefined;
+  let switching: Promise<any> | undefined;
+  let second: Promise<any> | undefined;
+  const read = (id: string) => f.definitions.get('read').execute(id, { path: 'sample' }, undefined, undefined, f.ctx);
+  const refusal = (id: string) => read(id).then(() => undefined, (error: unknown) => error as Error);
+  try {
+    writeFileSync(`${f.root}/project/sample`, 'readable');
+    first = f.handlers.get('session_tree')({}, f.ctx);
+    await waitFor(() => firstStartHeld, 'the first replacement start to hold');
+    switching = f.commands.get('hiraishi').handler('http-all', f.ctx);
+    second = f.handlers.get('session_tree')({}, f.ctx);
+    releaseFirstStart();
+    await waitFor(() => switchHeld, 'the switch between the trees to hold');
+    const between = await refusal('between-trees-read');
+    assert(between, 'the first tree finishing does not readmit tools while the second is waiting');
+    assert.match(between.message, /moving/);
+    releaseSwitch();
+    await waitFor(() => secondStopHeld, 'the second tree stop to hold');
+    const duringSecond = await refusal('during-second-tree-read');
+    assert(duringSecond, 'the second tree still refuses tools during its own stop');
+    assert.match(duringSecond.message, /moving/);
+    releaseSecondStop();
+    await Promise.all([first, switching, second]);
+    assert.notEqual((await read('after-second-tree-read')).isError, true);
+    await expectModeAfterCommand(f, 'http-get');
+  } finally {
+    releaseFirstStart();
+    releaseSwitch();
+    releaseSecondStop();
+    await Promise.allSettled([first, switching, second]);
+    SandboxSession.prototype.start = originalStart;
+    SandboxSession.prototype.changeMode = originalChange;
+    SandboxSession.prototype.stop = originalStop;
+    await f.cleanup();
+  }
+});
+
+integration('overlapping off trees show the recovery notice only after the last move', async () => {
+  const f = await extensionFixture({ networkMode: 'http-get', maxNetworkMode: 'http-all' });
+  const originalStop = SandboxSession.prototype.stop;
+  let releaseFirst: () => void = () => {};
+  let releaseSecond: () => void = () => {};
+  const firstGate = new Promise<void>(resolve => { releaseFirst = resolve; });
+  const secondGate = new Promise<void>(resolve => { releaseSecond = resolve; });
+  let stopCalls = 0;
+  SandboxSession.prototype.stop = async function () {
+    stopCalls++;
+    if (stopCalls === 1) await firstGate;
+    if (stopCalls === 2) await secondGate;
+    return originalStop.call(this);
+  };
+  let first: Promise<any> | undefined;
+  let second: Promise<any> | undefined;
+  try {
+    await f.commands.get('hiraishi').handler('off', f.ctx);
+    first = f.handlers.get('session_tree')({}, f.ctx);
+    await waitFor(() => stopCalls === 1, 'the first tree stop to hold');
+    second = f.handlers.get('session_tree')({}, f.ctx);
+    releaseFirst();
+    await first;
+    await waitFor(() => stopCalls === 2, 'the second tree stop to hold');
+    await new Promise(resolve => setTimeout(resolve, 0));
+    releaseSecond();
+    await second;
+    await new Promise(resolve => setTimeout(resolve, 0));
+    const notice = 'Hiraishi: off のまま移動しました。戻すには /hiraishi on を打ってください。';
+    assert.deepEqual(f.notices.filter(text => text.includes('off のまま移動しました')), [notice]);
+  } finally {
+    releaseFirst();
+    releaseSecond();
+    await Promise.allSettled([first, second]);
+    SandboxSession.prototype.stop = originalStop;
+    await f.cleanup();
+  }
+});
+
+integration('overlapping tree handlers replace the sandbox in queue order', async () => {
+  const f = await extensionFixture({ networkMode: 'http-get', maxNetworkMode: 'http-all' });
+  const originalStop = SandboxSession.prototype.stop;
+  const originalStart = SandboxSession.prototype.start;
+  const initialStarts = f.entries.filter(entry => entry.data.kind === 'session' && entry.data.phase === 'start').length;
+  const created: SandboxSession[] = [];
+  let startCalls = 0;
+  let held = false;
+  let releaseStop: () => void = () => {};
+  const stopGate = new Promise<void>(resolve => { releaseStop = resolve; });
+  SandboxSession.prototype.stop = async function () {
+    if (!held) { held = true; await stopGate; }
+    return originalStop.call(this);
+  };
+  SandboxSession.prototype.start = async function (mode?: NetworkMode) {
+    startCalls++;
+    created.push(this);
+    return originalStart.call(this, mode);
+  };
+  let first: Promise<any> | undefined;
+  let second: Promise<any> | undefined;
+  try {
+    first = f.handlers.get('session_tree')({}, f.ctx);
+    await waitFor(() => held, 'the first tree stop to wait');
+    second = f.handlers.get('session_tree')({}, f.ctx);
+    releaseStop();
+    await Promise.all([first, second]);
+    assert.equal(startCalls, 2, 'both queued trees replace the sandbox in order');
+    const starts = f.entries.filter(entry => entry.data.kind === 'session' && entry.data.phase === 'start').length;
+    assert.equal(starts - initialStarts, 2, 'both replacements record their starts');
+    assert.equal(created.length, 2);
+    assert.equal(created[0]?.status, 'stopped', 'the older replacement does not remain active');
+    assert.equal(created[1]?.status, 'ready');
+    assert.deepEqual(f.notices.filter(text => text.includes('already active') || text.includes('経路なし') || text.includes('Hiraishi unavailable')), []);
+    await f.commands.get('hiraishi').handler('off', f.ctx);
+    assert(created.every(active => active.mode === 'off' || active.status !== 'ready'), 'the final off leaves no overlapping session open');
+  } finally {
+    releaseStop();
+    await Promise.allSettled([first, second]);
+    SandboxSession.prototype.stop = originalStop;
+    SandboxSession.prototype.start = originalStart;
+    await f.cleanup();
+  }
+});
+
+integration('a shutdown during a tree stop prevents the pending start', async () => {
+  const f = await extensionFixture({ networkMode: 'http-get', maxNetworkMode: 'http-all' });
+  const originalStop = SandboxSession.prototype.stop;
+  const originalStart = SandboxSession.prototype.start;
+  let startCalls = 0;
+  let held = false;
+  let releaseStop: () => void = () => {};
+  const stopGate = new Promise<void>(resolve => { releaseStop = resolve; });
+  SandboxSession.prototype.stop = async function () {
+    if (!held) { held = true; await stopGate; }
+    return originalStop.call(this);
+  };
+  SandboxSession.prototype.start = async function (mode?: NetworkMode) {
+    startCalls++;
+    return originalStart.call(this, mode);
+  };
+  let tree: Promise<any> | undefined;
+  let ending: Promise<any> | undefined;
+  try {
+    tree = f.handlers.get('session_tree')({}, f.ctx);
+    await waitFor(() => held, 'the tree stop to wait');
+    ending = shutdown(f);
+    releaseStop();
+    await Promise.all([tree, ending]);
+    assert.equal(startCalls, 0, 'the old tree handler does not start after shutdown');
+    const ends = f.entries.map(entry => entry.data).filter(data => data.kind === 'session' && data.phase === 'end');
+    assert.equal(ends.length, 1, 'the shutdown and the interrupted tree write only one end');
+  } finally {
+    releaseStop();
+    await Promise.allSettled([tree, ending]);
+    SandboxSession.prototype.stop = originalStop;
+    SandboxSession.prototype.start = originalStart;
+    await f.cleanup();
+  }
+});
+
+integration('a shutdown while initial startup grants are waiting prevents the sandbox start', async () => {
+  const flags = { 'hiraishi-grants': JSON.stringify({ networkMode: 'http-all' }) };
+  const f = await extensionFixture({ networkMode: 'allowlist', maxNetworkMode: 'allowlist' }, flags, { hasUI: true, autoStart: false });
+  const originalStart = SandboxSession.prototype.start;
+  const originalSelect = f.ctx.ui.select;
+  let startCalls = 0;
+  let releaseSelect: () => void = () => {};
+  const selectGate = new Promise<void>(resolve => { releaseSelect = resolve; });
+  SandboxSession.prototype.start = async function (mode?: NetworkMode) {
+    startCalls++;
+    return originalStart.call(this, mode);
+  };
+  f.ctx.ui.select = async (title: string, choices: string[]) => {
+    f.selects.push({ title, choices });
+    await selectGate;
+    return 'Allow requested permissions';
+  };
+  let starting: Promise<any> | undefined;
+  let ending: Promise<any> | undefined;
+  try {
+    starting = f.handlers.get('session_start')({}, f.ctx);
+    await waitFor(() => f.selects.length === 1, 'the startup grants dialog');
+    ending = shutdown(f);
+    releaseSelect();
+    await Promise.all([starting, ending]);
+    assert.equal(startCalls, 0, 'the startup does not continue after its lifecycle ended');
+  } finally {
+    releaseSelect();
+    await Promise.allSettled([starting, ending]);
+    SandboxSession.prototype.start = originalStart;
+    f.ctx.ui.select = originalSelect;
+    await f.cleanup();
+  }
+});
+
+integration('overlapping worker tree handlers keep one route and replace the sandbox in order', async () => {
+  const server = new RouteServer();
+  const address = await issueRoute(server);
+  const f = await extensionFixture({ networkMode: 'http-get', maxNetworkMode: 'http-all' }, { 'hiraishi-grants': routeGrants(address) });
+  const originalStop = SandboxSession.prototype.stop;
+  const originalStart = SandboxSession.prototype.start;
+  const connects = () => f.entries.filter(entry => entry.data.kind === 'grant' && entry.data.grant === 'route-connect' && entry.data.target === 'parent').length;
+  const absents = () => f.entries.filter(entry => entry.data.kind === 'grant' && entry.data.grant === 'route-absent').length;
+  const initialConnects = connects();
+  const initialAbsents = absents();
+  let startCalls = 0;
+  const created: SandboxSession[] = [];
+  let held = false;
+  let releaseStop: () => void = () => {};
+  const stopGate = new Promise<void>(resolve => { releaseStop = resolve; });
+  SandboxSession.prototype.stop = async function () {
+    if (!held) { held = true; await stopGate; }
+    return originalStop.call(this);
+  };
+  SandboxSession.prototype.start = async function (mode?: NetworkMode) {
+    startCalls++;
+    created.push(this);
+    return originalStart.call(this, mode);
+  };
+  let first: Promise<any> | undefined;
+  let second: Promise<any> | undefined;
+  try {
+    first = f.handlers.get('session_tree')({}, f.ctx);
+    await waitFor(() => held, 'the first worker tree stop to wait');
+    second = f.handlers.get('session_tree')({}, f.ctx);
+    releaseStop();
+    await Promise.all([first, second]);
+    assert.equal(startCalls, 2, 'both queued trees replace the worker sandbox');
+    assert.equal(connects(), initialConnects, 'the same parent route stays connected');
+    assert.equal(absents() - initialAbsents, 0, 'the overlap does not produce a route-absent startup');
+    assert.equal(created[0]?.status, 'stopped', 'the older replacement does not remain active');
+    assert.equal(created[1]?.status, 'ready');
+    assert.deepEqual(f.notices.filter(text => text.includes('already active') || text.includes('経路なし') || text.includes('Hiraishi unavailable')), []);
+  } finally {
+    releaseStop();
+    await Promise.allSettled([first, second]);
+    SandboxSession.prototype.stop = originalStop;
+    SandboxSession.prototype.start = originalStart;
+    server.close();
+    await f.cleanup();
+  }
+});
+
 integration('session_start waits for commands added while it waits for the queue', async () => {
-  const f = await extensionFixture({ networkMode: 'off', maxNetworkMode: 'http-get' });
+  let f = await extensionFixture({ networkMode: 'off', maxNetworkMode: 'http-get' });
   const originalStart = SandboxSession.prototype.start;
   const originalChange = SandboxSession.prototype.changeMode;
   let startHeld = false;
@@ -2510,7 +4992,7 @@ integration('session_start waits for commands added while it waits for the queue
     return originalChange.call(this, mode);
   };
   try {
-    await f.handlers.get('session_before_switch')({}, f.ctx);
+    f = await recreateExtension(f, 'new', undefined, false);
     starting = f.handlers.get('session_start')({}, f.ctx) as Promise<void>;
     void starting.then(() => { returned = true; });
     await waitFor(() => startHeld, 'the next startup to hold');
@@ -2539,7 +5021,7 @@ integration('session_start waits for commands added while it waits for the queue
   }
 });
 
-integration('on and instruction publish failures warn without failing the command', async () => {
+integration('on, input and instruction publish failures warn without failing the command', async () => {
   const dir = mkdtempSync('/tmp/hiraishi-publish-warning-');
   const script = `${dir}/start.sh`;
   writeFileSync(script, `#!/bin/sh\nexit 0\n`);
@@ -2559,11 +5041,36 @@ integration('on and instruction publish failures warn without failing the comman
     f.handlers.get('input')({ type: 'input', text: 'publish warning', source: 'interactive' }, f.ctx);
     f.branch.push({ type: 'message', id: 'publish-warning', timestamp: new Date(0).toISOString(), message: { role: 'user', content: 'publish warning' } });
     assert.doesNotThrow(() => f.handlers.get('message_start')({ type: 'message_start', message: { role: 'assistant', content: [] } }, f.ctx), 'an instruction publish failure stays inside publish');
-    const warnings = f.notices.filter(text => text.includes('作業者に off が届いていない可能性があります'));
-    assert.equal(warnings.length, 3, 'off, on and instructions each warn once: ' + f.notices.join('\n'));
+    const warnings = f.notices.filter(text => text.includes('経路の状態を作れませんでした'));
+    assert.equal(warnings.length, 4, 'off, on, the typed input and its recorded instruction each warn once: ' + f.notices.join('\n'));
     assert.equal(f.notices.some(text => text.includes('Hiraishi: publish failed')), false, f.notices.join('\n'));
   } finally {
     RouteServer.prototype.setState = originalSetState;
+    await f.cleanup();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+integration('a route state warning that throws does not prevent off', async () => {
+  const errors: string[] = [];
+  const { f, dir, opened } = await connectedWorkerFixture(() => {}, { errors });
+  const originalSetState = RouteServer.prototype.setState;
+  const originalNotify = f.ctx.ui.notify;
+  try {
+    RouteServer.prototype.setState = () => { throw new Error('synthetic state assembly failure'); };
+    f.ctx.ui.notify = (text: string, ...args: unknown[]) => {
+      if (text.startsWith('Hiraishi: 経路の状態')) throw new Error('synthetic warning failure');
+      return originalNotify(text, ...args);
+    };
+    await f.commands.get('hiraishi').handler('off', f.ctx);
+    await f.commands.get('hiraishi').handler('', f.ctx);
+    assert.match(f.notices.at(-1)!, /^hiraishi: 通信 off /m, f.notices.join('\n'));
+    const record = f.entries.map(entry => entry.data).filter(data => data.kind === 'grant' && data.grant === 'network-mode' && data.detail?.command === 'off').at(-1);
+    assert.notEqual(record?.detail?.failed, true, 'the warning failure does not fail the mode command');
+  } finally {
+    RouteServer.prototype.setState = originalSetState;
+    f.ctx.ui.notify = originalNotify;
+    opened.connection.close();
     await f.cleanup();
     rmSync(dir, { recursive: true, force: true });
   }

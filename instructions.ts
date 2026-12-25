@@ -120,6 +120,9 @@ export class InstructionCapture {
   constructor(recorded: RecordedInstructions) { this.recorded = recorded; }
 
   get waiting(): boolean { return this.pending.length > 0; }
+  /** A person typed something that has not become a recorded instruction yet. Extension and RPC input never counts. */
+  get unrecorded(): boolean { return this.pending.some(item => item.record !== undefined); }
+  get unrecordedTexts(): string[] { return this.pending.flatMap(item => item.record === undefined ? [] : [item.record]); }
 
   /** The branch moved: inputs not yet paired belong to where the session was. */
   forget(): void { this.pending = []; }

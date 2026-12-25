@@ -10,6 +10,7 @@ import { installRequest, parseEffect, parseAuditorAnswer, parseRequest, REQUEST_
 import { digest, OperationStore, parseDefinition, type Definition, type Dictionary } from './operations.ts';
 import type { InstructionSet } from './instructions.ts';
 import type { ScriptRun } from './host-bridge.ts';
+import { initialControl, type Control } from './control.ts';
 
 const reply = (decision: string, findings: string[] = []) =>
   ({ role: 'assistant', content: [{ type: 'text', text: JSON.stringify({ decision, findings }) }], stopReason: 'stop', timestamp: 0 }) as any;
@@ -17,7 +18,7 @@ const aborted = { role: 'assistant', content: [], stopReason: 'aborted', timesta
 
 // The tool, its registration, a stopped session in a chosen mode, and a model registry that never calls a model. The
 // session is only used for its mode, its config, its grant list and its `delegated` flag, so it does not need a runner.
-function harness(options: { mode?: NetworkMode; allow?: string[]; deny?: string[]; auditor?: false | { model?: string; thinking?: string }; hasUI?: boolean; delegated?: boolean; grants?: Record<string, unknown>; deadlineMs?: number; hold?: boolean; holdView?: boolean; custom?: false; caller?: { auditor?: false | { model?: string; thinking?: string } }; operations?: OperationStore; repeats?: { count?: number; minutes?: number }; instructions?: InstructionSet | (() => InstructionSet); runner?: (script: string, run: any, signal?: AbortSignal) => Promise<ScriptRun>; halted?: () => boolean; stops?: () => number; fromParent?: () => boolean } = {}) {
+function harness(options: { mode?: NetworkMode; allow?: string[]; deny?: string[]; auditor?: false | { model?: string; thinking?: string }; hasUI?: boolean; delegated?: boolean; grants?: Record<string, unknown>; deadlineMs?: number; hold?: boolean; holdView?: boolean; custom?: false; caller?: { auditor?: false | { model?: string; thinking?: string } }; operations?: OperationStore; repeats?: { count?: number; minutes?: number }; instructions?: InstructionSet | (() => InstructionSet); runner?: (script: string, run: any, signal?: AbortSignal) => Promise<ScriptRun>; halted?: () => boolean; stops?: () => number; control?: () => Control; fromParent?: () => boolean; pendingInstructions?: () => { pending: boolean; texts: string[] } } = {}) {
   const root = mkdtempSync('/tmp/hiraishi-request-');
   mkdirSync(`${root}/project`);
   const network = options.allow !== undefined || options.deny !== undefined ? { ...(options.allow !== undefined ? { allow: options.allow } : {}), ...(options.deny !== undefined ? { deny: options.deny } : {}) } : undefined;
@@ -44,7 +45,12 @@ function harness(options: { mode?: NetworkMode; allow?: string[]; deny?: string[
     const current = options.instructions;
     return typeof current === 'function' ? current() : current!;
   };
-  const installed = installRequest(pi as any, { session: () => session, caller: active => active === session ? caller : undefined, records, ...(options.deadlineMs !== undefined ? { deadlineMs: options.deadlineMs } : {}), ...(options.operations ? { operations: options.operations } : {}), ...(options.instructions ? { instructions: instructed } : {}), ...(options.runner ? { run: options.runner } : {}), ...(options.halted ? { halted: options.halted } : {}), ...(options.stops ? { stops: options.stops } : {}), ...(options.fromParent ? { fromParent: options.fromParent } : {}) });
+  const control: () => Control = options.control ?? (() => ({
+    ...initialControl,
+    stop: options.halted?.() ? { kind: 'stopped' as const, heldByParent: false } : { kind: 'running' as const },
+    stops: options.stops?.() ?? 0,
+  }));
+  const installed = installRequest(pi as any, { session: () => session, caller: active => active === session ? caller : undefined, records, control, ...(options.deadlineMs !== undefined ? { deadlineMs: options.deadlineMs } : {}), ...(options.operations ? { operations: options.operations } : {}), ...(options.instructions ? { instructions: instructed } : {}), ...(options.runner ? { run: options.runner } : {}), ...(options.fromParent ? { fromParent: options.fromParent } : {}), ...(options.pendingInstructions ? { pendingInstructions: options.pendingInstructions } : {}) });
   const outputs: any[] = [];
   const answers: (string | undefined)[] = [];
   const selects: { title: string; choices: string[] }[] = [];
@@ -999,6 +1005,16 @@ const admit = async (h: Harness, count: number, prefix = 'quota') => {
   return hosts;
 };
 
+const failAfterOff = async (h: Harness, input: unknown, requestCount: number, off: () => void) => {
+  let answer!: (value: unknown) => void;
+  h.outputs.push(aborted, new Promise(resolve => { answer = resolve; }));
+  const pending = h.run(input);
+  while (h.requests.length < requestCount) await pause(5);
+  off();
+  answer(aborted);
+  return pending;
+};
+
 test('the quota counts destinations, not grants, and a full quota refuses before anyone is asked', async () => {
   const h = harness();
   try {
@@ -1331,6 +1347,7 @@ test('the connections of a destination add up across runners and never drop', as
     h.installed.noteUses(h.session, [{ host: 'counted.invalid', connections: 5, lastUsedAt: used + 1 }]);
     // A replaced runner starts its own count again; what the earlier runners used is not lost.
     await h.session.stop();
+    (h.session as unknown as { state: string }).state = 'ready';
     h.installed.noteUses(h.session, [{ host: 'counted.invalid', connections: 1, lastUsedAt: used + 2 }]);
     // The replacement runner's own total grows to 3; the 5 of the runner before it stay counted (5 + 3, not 5 + 1).
     h.installed.noteUses(h.session, [{ host: 'counted.invalid', connections: 3, lastUsedAt: used + 3 }]);
@@ -1574,6 +1591,51 @@ test('a subagent stopped while its caller auditor answers spends none of the cal
   } finally { h.close(); }
 });
 
+test('a session replaced while its auditor answers cannot receive the late grant', async () => {
+  const h = harness();
+  try {
+    h.outputs.push(reply('allow'));
+    const stopping = h.run({ effect: 'get docs.invalid', reason: 'read' });
+    (h.session as unknown as { state: string }).state = 'stopped';
+    await assert.rejects(stopping, /cancelled/);
+    assert.deepEqual(h.session.activeGrants(), [], 'the stopped session receives no late grant');
+    assert(!h.entries.some(entry => entry.data.result === 'allow'), 'no allow is recorded for the stopped session');
+  } finally { h.close(); }
+});
+
+test('a session changing modes while its auditor answers cannot receive a late extension', async () => {
+  const h = harness();
+  try {
+    h.outputs.push(reply('allow'));
+    await h.run({ effect: 'get docs.invalid', reason: 'read' });
+    const before = h.session.grantFor('docs.invalid', 'get')!.expiresAt;
+    const entriesBefore = h.entries.length;
+    h.outputs.push(reply('allow'));
+    const stopping = h.run({ effect: 'get docs.invalid', reason: 'keep reading', extendMinutes: 30 });
+    (h.session as unknown as { state: string }).state = 'changing';
+    await assert.rejects(stopping, /Hiraishi request cancelled: .*Ask again/);
+    assert.equal(h.session.grantFor('docs.invalid', 'get')!.expiresAt, before, 'the expiry is unchanged');
+    assert.equal(h.entries.length, entriesBefore, 'no extension or allow is recorded');
+    assert.doesNotMatch(h.installed.screen(h.session), /延長 [1-9]/, 'the extension count is unchanged');
+  } finally { h.close(); }
+});
+
+test('a session replaced while its auditor answers cannot receive a late quota add', async () => {
+  const h = harness();
+  try {
+    await admit(h, AUDITOR_HOST_LIMIT);
+    const grantsBefore = h.session.activeGrants().map(grant => [grant.host, grant.effect, grant.expiresAt]);
+    const entriesBefore = h.entries.length;
+    h.outputs.push(reply('allow'));
+    const stopping = h.run({ effect: 'get late-quota.invalid', reason: 'two more registries', addHosts: 2 });
+    (h.session as unknown as { state: string }).state = 'stopped';
+    await assert.rejects(stopping, /Hiraishi request cancelled/);
+    assert.deepEqual(h.session.activeGrants().map(grant => [grant.host, grant.effect, grant.expiresAt]), grantsBefore, 'no grant changes');
+    assert.match(h.installed.screen(h.session), new RegExp(`監査役の許可 ${AUDITOR_HOST_LIMIT}/${AUDITOR_HOST_LIMIT}`), 'the quota is unchanged');
+    assert.equal(h.entries.length, entriesBefore, 'no quota add or allow is recorded');
+  } finally { h.close(); }
+});
+
 test('the auditor is not asked again about a definition it left to the user, so asking until it allows gets nowhere', async () => {
   const quiet = defineHarness({ hasUI: false, repeats: { count: 2, minutes: 10 } });
   try {
@@ -1701,6 +1763,307 @@ test('a definition the parent session refused goes to the child\'s own user, nev
     const yo = digest({ description: 'Print yo.', script: 'echo yo', args: {}, env: [], timeoutSeconds: 120 });
     assert.deepEqual(parent.installed.refusedDefinitions(parent.session).sort(), [refused, bye, yo].sort());
   } finally { parent.close(); }
+});
+
+test('a definition can be added while off', async () => {
+  const h = defineHarness({ halted: () => true, stops: () => 1 });
+  try {
+    h.outputs.push(reply('allow'));
+    const outcome = await h.run(define('while-off'));
+    assert.equal(status(outcome), 'granted', JSON.stringify(outcome));
+    assert.equal((await h.store.read()).get('while-off')?.script, 'echo hello');
+  } finally { h.close(); }
+});
+
+test('an auditor-failure dialog answer survives an off and applies after on', async () => {
+  let stops = 0;
+  let halted = false;
+  const h = harness({ halted: () => halted, stops: () => stops });
+  try {
+    h.outputs.push(new Error('provider down'), new Error('provider down'));
+    let choose!: (value: string) => void;
+    h.answers.push(new Promise<string>(resolve => { choose = resolve; }) as any);
+    const input = { effect: 'get off-failure-answer.invalid', reason: 'fetch' };
+    const pending = h.run(input);
+    while (!h.selects.length) await pause(5);
+    stops = 1;
+    halted = true;
+    choose('このセッションでは利用者のダイアログで受け持つ');
+    const first = await pending;
+    assert.equal((first.details as any).reason, 'mode-off', JSON.stringify(first));
+    halted = false;
+    h.answers.push('許可');
+    const requests = h.requests.length;
+    const again = await h.run(input);
+    assert.equal((again.details as any).status, 'granted', JSON.stringify(again));
+    assert.equal((again.details as any).decider, 'user');
+    assert.equal(h.requests.length, requests, 'the chosen user policy does not call the auditor');
+    assert.equal(h.selects.length, 2, 'the continuation dialog and the user decision');
+  } finally { h.close(); }
+});
+
+test('an off followed by an on during a get decision refuses the grant', async () => {
+  let stops = 0;
+  let halted = false;
+  const h = harness({ halted: () => halted, stops: () => stops });
+  try {
+    let answer!: (value: unknown) => void;
+    h.outputs.push(new Promise(resolve => { answer = resolve; }));
+    const pending = h.run({ effect: 'get off-get.invalid', reason: 'fetch' });
+    while (!h.requests.length) await pause(5);
+    stops = 1;
+    halted = false;
+    answer(reply('allow'));
+    const outcome = await pending;
+    assert.equal((outcome.details as any).reason, 'mode-off', JSON.stringify(outcome));
+    assert.deepEqual(h.session.activeGrants(), []);
+  } finally { h.close(); }
+});
+
+test('an off followed by an on during an extension decision leaves the grant unchanged', async () => {
+  let stops = 0;
+  let halted = false;
+  const h = harness({ halted: () => halted, stops: () => stops });
+  try {
+    h.outputs.push(reply('allow'));
+    await h.run({ effect: 'get off-extend.invalid', reason: 'fetch' });
+    const before = h.session.grantFor('off-extend.invalid', 'get')!.expiresAt;
+    let answer!: (value: unknown) => void;
+    h.outputs.push(new Promise(resolve => { answer = resolve; }));
+    const pending = h.run({ effect: 'get off-extend.invalid', reason: 'keep fetching', extendMinutes: 30 });
+    while (h.requests.length < 2) await pause(5);
+    stops = 1;
+    halted = false;
+    answer(reply('allow'));
+    const outcome = await pending;
+    assert.equal((outcome.details as any).reason, 'mode-off', JSON.stringify(outcome));
+    assert.equal(h.session.grantFor('off-extend.invalid', 'get')!.expiresAt, before);
+  } finally { h.close(); }
+});
+
+test('an off followed by an on during a quota decision adds no destinations', async () => {
+  let stops = 0;
+  let halted = false;
+  const h = harness({ halted: () => halted, stops: () => stops });
+  try {
+    await admit(h, 20);
+    let answer!: (value: unknown) => void;
+    h.outputs.push(new Promise(resolve => { answer = resolve; }));
+    const pending = h.run({ effect: 'get off-quota.invalid', reason: 'one more registry', addHosts: 1 });
+    while (h.requests.length < 21) await pause(5);
+    stops = 1;
+    halted = false;
+    answer(reply('allow'));
+    const outcome = await pending;
+    assert.equal((outcome.details as any).reason, 'mode-off', JSON.stringify(outcome));
+    const record = h.entries.find(entry => entry.data.kind === 'quota')!.data;
+    assert.deepEqual({ result: record.result, reason: record.reason, added: record.added, limit: record.limit },
+      { result: 'deny', reason: 'mode-off', added: 0, limit: 20 });
+  } finally { h.close(); }
+});
+
+test('an off followed by an on while a network dialog is open turns its answer into mode-off', async () => {
+  for (const effect of ['send', 'get'] as const) {
+    let stops = 0;
+    let halted = false;
+    const h = harness({ halted: () => halted, stops: () => stops });
+    try {
+      if (effect === 'get') h.outputs.push(reply('escalate'));
+      let choose!: (value: string) => void;
+      h.answers.push(new Promise<string>(resolve => { choose = resolve; }) as any);
+      const pending = h.run({ effect: `${effect} off-dialog.invalid`, reason: 'fetch' });
+      while (!h.selects.length) await pause(5);
+      stops = 1;
+      halted = false;
+      choose('許可');
+      const outcome = await pending;
+      assert.equal((outcome.details as any).reason, 'mode-off', `${effect}: ${JSON.stringify(outcome)}`);
+      assert.deepEqual(h.session.activeGrants(), []);
+      assert.deepEqual(h.session.deniedHosts(), [], 'the off is not remembered as a user refusal');
+    } finally { h.close(); }
+  }
+});
+
+test('a refusal chosen across an off is remembered after on', async () => {
+  const failures: string[] = [];
+  for (const effect of ['get', 'send'] as const) {
+    const cases = effect === 'get'
+      ? [{ choice: '拒否', reason: 'user-denied' }]
+      : [{ choice: '送信だけ拒否', reason: 'user-denied-send' }, { choice: '宛先ごと拒否', reason: 'user-denied' }];
+    for (const [index, expected] of cases.entries()) {
+      let stops = 0;
+      let halted = false;
+      const h = harness({ halted: () => halted, stops: () => stops });
+      const host = `off-refusal-${effect}-${index}.invalid`;
+      const input = { effect: `${effect} ${host}`, reason: 'fetch' };
+      try {
+        if (effect === 'get') h.outputs.push(reply('escalate'));
+        let choose!: (value: string) => void;
+        h.answers.push(new Promise<string>(resolve => { choose = resolve; }) as any);
+        const pending = h.run(input);
+        while (!h.selects.length) await pause(5);
+        stops = 1;
+        halted = true;
+        choose(expected.choice);
+        const first = await pending;
+        halted = false;
+        const requests = h.requests.length;
+        const dialogs = h.selects.length;
+        const again = await h.run(input);
+        assert.equal((first.details as any).reason, expected.reason, `${effect} ${expected.choice}: ${JSON.stringify(first)}`);
+        assert.equal((again.details as any).reason, expected.reason, `${effect} ${expected.choice} after on: ${JSON.stringify(again)}`);
+        assert.equal(h.requests.length, requests, 'the remembered refusal does not call the auditor');
+        assert.equal(h.selects.length, dialogs, 'the remembered refusal opens no dialog');
+        assert.deepEqual(h.session.deniedHosts(), expected.reason === 'user-denied' ? [host] : []);
+        assert.deepEqual(h.session.deniedSendHosts(), expected.reason === 'user-denied-send' ? [host] : []);
+      } catch (error) {
+        failures.push(`${effect} ${expected.choice}: ${(error as Error).message}`);
+      } finally { h.close(); }
+    }
+  }
+  assert.deepEqual(failures, [], 'get and both send refusals survive off and on');
+});
+
+test('an off during an auditor escalation opens no follow-up dialog and keeps the operation record', async () => {
+  const failures: string[] = [];
+  for (const kind of ['get', 'extend', 'quota', 'run'] as const) {
+    let stops = 0;
+    let halted = false;
+    const h = kind === 'run' ? await runHarness({ halted: () => halted, stops: () => stops }) : harness({ halted: () => halted, stops: () => stops });
+    try {
+      let answer!: (value: unknown) => void;
+      let input: Record<string, unknown>;
+      let expectedRequests: number;
+      let before: number | undefined;
+      if (kind === 'get') {
+        input = { effect: 'get off-escalate-get.invalid', reason: 'fetch' };
+        expectedRequests = 1;
+      } else if (kind === 'extend') {
+        h.outputs.push(reply('allow'));
+        await h.run({ effect: 'get off-escalate-extend.invalid', reason: 'fetch' });
+        before = h.session.grantFor('off-escalate-extend.invalid', 'get')!.expiresAt;
+        input = { effect: 'get off-escalate-extend.invalid', reason: 'keep fetching', extendMinutes: 30 };
+        expectedRequests = 2;
+      } else if (kind === 'quota') {
+        await admit(h, 20);
+        input = { effect: 'get off-escalate-quota.invalid', reason: 'one more registry', addHosts: 1 };
+        expectedRequests = 21;
+      } else {
+        input = push();
+        expectedRequests = 1;
+      }
+      h.outputs.push(new Promise(resolve => { answer = resolve; }));
+      const pending = h.run(input);
+      while (h.requests.length < expectedRequests) await pause(5);
+      stops = 1;
+      halted = true;
+      answer(kind === 'run' ? judged('escalate', '', ['監査役が迷った']) : reply('escalate'));
+      const outcome = await pending;
+      assert.equal((outcome.details as any).reason, 'mode-off', `${kind}: ${JSON.stringify(outcome)}`);
+      assert.equal(h.selects.length, 0, `${kind} opens no dialog after off`);
+      const recordKind = kind === 'get' ? 'request' : kind;
+      const record = h.entries.filter(entry => entry.data.kind === recordKind).at(-1)?.data;
+      assert.equal(record?.reason, 'mode-off', `${kind} keeps its own record`);
+      assert.equal(record?.result, 'deny', `${kind} records a refusal`);
+      if (kind === 'extend') {
+        assert.equal(h.session.grantFor('off-escalate-extend.invalid', 'get')!.expiresAt, before);
+        assert.match(outcome.content[0].text, /while the extension was being decided/);
+      } else if (kind === 'quota') {
+        assert.equal(h.entries.some(entry => entry.data.kind === 'quota' && entry.data.result === 'allow'), false, 'the quota add did not run');
+        assert.match(outcome.content[0].text, /while the quota add was being decided/);
+      } else if (kind === 'run') {
+        assert.equal((h as Awaited<ReturnType<typeof runHarness>>).ran.length, 0, 'the operation did not run');
+      }
+    } catch (error) {
+      failures.push(`${kind}: ${(error as Error).message}`);
+    } finally { h.close(); }
+  }
+  assert.deepEqual(failures, [], 'get, extension, quota and run all refuse before a follow-up dialog with their own records');
+});
+
+test('an off before an auditor-failure dialog refuses get, extension, quota and run without opening it', async () => {
+  const failures: string[] = [];
+  const check = async (kind: string, body: () => Promise<void>) => {
+    try { await body(); } catch (error) { failures.push(`${kind}: ${(error as Error).message}`); }
+  };
+  await check('get', async () => {
+    let stops = 0;
+    let halted = false;
+    const h = harness({ halted: () => halted, stops: () => stops });
+    try {
+      const outcome = await failAfterOff(h, { effect: 'get off-failure-get.invalid', reason: 'fetch' }, 2, () => { stops = 1; halted = true; });
+      assert.equal((outcome.details as any).reason, 'mode-off', JSON.stringify(outcome));
+      assert.equal(h.selects.length, 0);
+      assert.equal(h.entries.filter(entry => entry.data.kind === 'request').at(-1)!.data.reason, 'mode-off');
+    } finally { h.close(); }
+  });
+  await check('extend', async () => {
+    let stops = 0;
+    let halted = false;
+    const h = harness({ halted: () => halted, stops: () => stops });
+    try {
+      h.outputs.push(reply('allow'));
+      await h.run({ effect: 'get off-failure-extend.invalid', reason: 'fetch' });
+      const outcome = await failAfterOff(h, { effect: 'get off-failure-extend.invalid', reason: 'keep fetching', extendMinutes: 30 }, 3, () => { stops = 1; halted = true; });
+      assert.equal((outcome.details as any).reason, 'mode-off', JSON.stringify(outcome));
+      assert.equal(h.selects.length, 0);
+      assert.equal(h.entries.filter(entry => entry.data.kind === 'extend').at(-1)!.data.reason, 'mode-off');
+    } finally { h.close(); }
+  });
+  await check('quota', async () => {
+    let stops = 0;
+    let halted = false;
+    const h = harness({ halted: () => halted, stops: () => stops });
+    try {
+      await admit(h, 20);
+      const outcome = await failAfterOff(h, { effect: 'get off-failure-quota.invalid', reason: 'one more registry', addHosts: 1 }, 22, () => { stops = 1; halted = true; });
+      assert.equal((outcome.details as any).reason, 'mode-off', JSON.stringify(outcome));
+      assert.equal(h.selects.length, 0);
+      assert.equal(h.entries.filter(entry => entry.data.kind === 'quota').at(-1)!.data.reason, 'mode-off');
+    } finally { h.close(); }
+  });
+  await check('run', async () => {
+    let stops = 0;
+    let halted = false;
+    const h = await runHarness({ halted: () => halted, stops: () => stops });
+    try {
+      const outcome = await failAfterOff(h, push(), 2, () => { stops = 1; halted = true; });
+      assert.equal((outcome.details as any).reason, 'mode-off', JSON.stringify(outcome));
+      assert.equal(h.selects.length, 0);
+      assert.equal(h.ran.length, 0);
+      assert.equal(runs(h).at(-1)!.reason, 'mode-off');
+    } finally { h.close(); }
+  });
+  assert.deepEqual(failures, [], 'get, extension, quota and run all refuse before the failure dialog');
+});
+
+test('an off before a send dialog opens none', async () => {
+  let halted = false;
+  const h = harness({ halted: () => halted, stops: () => 0 });
+  const deniedSendHosts = h.session.deniedSendHosts.bind(h.session);
+  h.session.deniedSendHosts = () => { halted = true; return deniedSendHosts(); };
+  try {
+    h.answers.push('宛先ごと拒否');
+    const outcome = await h.run({ effect: 'send off-before-dialog.invalid', reason: 'post' });
+    assert.equal((outcome.details as any).reason, 'mode-off', JSON.stringify(outcome));
+    assert.equal(h.selects.length, 0, 'the off at the verdict is checked before the dialog');
+    assert.match((outcome.content[0] as any).text, /while this request was being decided/);
+    assert.doesNotMatch((outcome.content[0] as any).text, /has stopped everything with \/hiraishi off/);
+    assert.deepEqual(h.session.deniedHosts(), []);
+  } finally { h.close(); }
+});
+
+test('a request that arrives while stopped says it is stopped', async () => {
+  const h = harness({ halted: () => true });
+  try {
+    const outcome = await h.run({ effect: 'get already-stopped.invalid', reason: 'fetch' });
+    assert.equal((outcome.details as any).reason, 'mode-off');
+    assert.match((outcome.content[0] as any).text, /has stopped everything with \/hiraishi off\. Nothing was granted/);
+    assert.doesNotMatch((outcome.content[0] as any).text, /while this request was being decided/);
+    assert.doesNotMatch((outcome.content[0] as any).text, /with \/hiraishi on/);
+    assert.equal(h.requests.length, 0);
+    assert.equal(h.selects.length, 0);
+  } finally { h.close(); }
 });
 
 // A dictionary with one operation in it, the user's instructions, and a runner that records what it was asked to run
@@ -1896,6 +2259,45 @@ test('reading the script is not an answer: the dialog comes back until the user 
   } finally { h.close(); }
 });
 
+test('an off after choosing to read a run script opens no view', async () => {
+  let halted = false;
+  let stops = 0;
+  const h = await runHarness({ auditor: false, halted: () => halted, stops: () => stops });
+  try {
+    let choose!: (value: string) => void;
+    h.answers.push(new Promise<string>(resolve => { choose = resolve; }) as any);
+    const pending = h.run(push());
+    while (!h.selects.length) await pause(5);
+    halted = true;
+    stops = 1;
+    choose('スクリプトを読む');
+    const outcome = await pending;
+    assert.equal((outcome.details as any).reason, 'mode-off', JSON.stringify(outcome));
+    assert.equal(h.views.length, 0, 'the script view does not open after the off');
+    assert.equal(h.selects.length, 1, 'the run dialog does not open again');
+    assert.equal(h.ran.length, 0);
+  } finally { h.close(); }
+});
+
+test('an off while reading a run script returns mode-off without reopening the dialog', async () => {
+  let halted = false;
+  let stops = 0;
+  const h = await runHarness({ auditor: false, custom: false, halted: () => halted, stops: () => stops });
+  try {
+    let returnFromScript!: (value: string) => void;
+    h.answers.push('スクリプトを読む', new Promise<string>(resolve => { returnFromScript = resolve; }) as any);
+    const pending = h.run(push());
+    while (h.selects.length < 2) await pause(5);
+    halted = true;
+    stops = 1;
+    returnFromScript('戻る');
+    const outcome = await pending;
+    assert.equal((outcome.details as any).reason, 'mode-off', JSON.stringify(outcome));
+    assert.equal(h.selects.length, 2, 'the run dialog does not open again after the script');
+    assert.equal(h.ran.length, 0, 'the operation did not run');
+  } finally { h.close(); }
+});
+
 test('a host command child cannot ask its user about a run, so a run that needs one is refused', async () => {
   const h = await runHarness({ delegated: true });
   try {
@@ -1985,6 +2387,125 @@ test('an auditor allow is rechecked against the current instructions before the 
     assert.equal(status(await h.run(push())), 'granted');
     assert.equal(h.requests.length, 3);
     assert.equal(h.ran.length, 1);
+  } finally { h.close(); }
+});
+
+test('an unrecorded human instruction turns an auditor allow into one dialog with its text', async () => {
+  let pending = { pending: false, texts: [] as string[] };
+  const h = await runHarness({ pendingInstructions: () => pending });
+  try {
+    let answer!: (value: unknown) => void;
+    h.outputs.push(new Promise(resolve => { answer = resolve; }));
+    h.answers.push('拒否');
+    const running = h.run(push());
+    while (!h.requests.length) await pause(5);
+    pending = { pending: true, texts: ['やっぱり push しないで'] };
+    answer(judged('allow', 'push して'));
+    const outcome = await running;
+    assert.equal((outcome.details as any).reason, 'run-denied', JSON.stringify(outcome));
+    assert.equal(h.selects.length, 1, 'the auditor allow opened one user dialog');
+    assert.match(h.selects[0]!.title, /今の応答の間に打った文が、まだ指示として読まれていない/);
+    assert.match(h.selects[0]!.title, /やっぱり push しないで/);
+    assert.equal(h.ran.length, 0, 'nothing ran before the user answered');
+    pending = { pending: false, texts: [] };
+    h.outputs.push(judged('allow', 'push して'));
+    const next = await h.run(push({ REMOTE: 'origin', BRANCH: 'fix-4' }));
+    assert.equal(status(next), 'granted', 'clearing the pending input lets a new judgment run');
+    assert.equal(h.ran.length, 1);
+  } finally { h.close(); }
+});
+
+test('an unrecorded instruction returns to a waiting caller without remembering a run refusal', async () => {
+  let pending = { pending: true, texts: ['やっぱり push しないで'] };
+  const h = await runHarness({ caller: {}, pendingInstructions: () => pending });
+  try {
+    h.outputs.push(judged('allow', 'push して'));
+    const outcome = await h.run(push());
+    assert.equal((outcome.details as any).reason, 'user-required', JSON.stringify(outcome));
+    assert.equal((outcome.content[0] as any).text, 'The user typed a message during this response that has not been read as an instruction yet. Nothing ran. Return it to the caller.');
+    assert.equal(h.selects.length, 0);
+    assert.equal(h.ran.length, 0);
+    assert.equal(runs(h).at(-1)!.reason, 'user-required');
+    pending = { pending: false, texts: [] };
+    h.outputs.push(judged('allow', 'push して'));
+    assert.equal(status(await h.run(push())), 'granted', 'the pending refusal is not remembered as a run refusal');
+    assert.equal(h.ran.length, 1);
+  } finally { h.close(); }
+});
+
+test('the unrecorded-input dialog shows only the newest five texts and counts the omitted older ones', async () => {
+  const h = await runHarness({ pendingInstructions: () => ({ pending: true, texts: ['older-one', 'older-two', 'new-one', 'new-two', 'new-three', 'new-four', 'new-five'] }) });
+  try {
+    h.outputs.push(judged('allow', 'push して'));
+    h.answers.push('拒否');
+    await h.run(push());
+    assert.equal(h.selects.length, 1);
+    const title = h.selects[0]!.title;
+    assert.doesNotMatch(title, /older-one|older-two/);
+    for (const text of ['new-one', 'new-two', 'new-three', 'new-four', 'new-five']) assert.match(title, new RegExp(text));
+    assert.match(title, /古い 2 件は省略/);
+  } finally { h.close(); }
+});
+
+test('an unrecorded instruction refuses an auditor allow where the run cannot ask a user', async () => {
+  for (const options of [{ hasUI: false }, { delegated: true }] as const) {
+    const h = await runHarness({ ...options, pendingInstructions: () => ({ pending: true, texts: ['parent text is not sent'] }) });
+    try {
+      h.outputs.push(judged('allow', 'push して'));
+      const outcome = await h.run(push());
+      assert.equal((outcome.details as any).reason, 'instructions-changed', JSON.stringify(outcome));
+      assert.match((outcome.content[0] as any).text, /Ask again after it is recorded or discarded\./, 'only the caller return drops the retry sentence');
+      assert.equal(h.selects.length, 0);
+      assert.equal(h.ran.length, 0);
+    } finally { h.close(); }
+  }
+});
+
+test('a host command child names the parent session in an unrecorded-input refusal', async () => {
+  const h = await runHarness({ delegated: true, hasUI: false, fromParent: () => true, pendingInstructions: () => ({ pending: true, texts: [] }) });
+  try {
+    h.outputs.push(judged('allow', 'push して'));
+    const outcome = await h.run(push());
+    assert.equal((outcome.details as any).reason, 'instructions-changed', JSON.stringify(outcome));
+    assert.equal((outcome.content[0] as any).text, 'The user typed a message in the session that started this one, and it has not arrived here as an instruction yet. Nothing ran. Do not repeat the request in a loop: report this to the session that started you.');
+    assert.equal(h.selects.length, 0);
+    assert.equal(h.ran.length, 0);
+  } finally { h.close(); }
+});
+
+test('allowing an unrecorded-input dialog runs once without another dialog', async () => {
+  let pending = { pending: false, texts: [] as string[] };
+  const h = await runHarness({ pendingInstructions: () => pending });
+  try {
+    let answer!: (value: unknown) => void;
+    h.outputs.push(new Promise(resolve => { answer = resolve; }));
+    h.answers.push('実行する');
+    const running = h.run(push());
+    while (!h.requests.length) await pause(5);
+    pending = { pending: true, texts: ['やっぱり push しないで'] };
+    answer(judged('allow', 'push して'));
+    const outcome = await running;
+    assert.equal(status(outcome), 'granted', JSON.stringify(outcome));
+    assert.equal(h.selects.length, 1, 'the pending input opens one dialog and the allow runs it');
+    assert.equal(h.ran.length, 1);
+    assert.equal(runs(h).at(-1)!.decider, 'user');
+  } finally { h.close(); }
+});
+
+test('the instruction recheck compares the whole set even when count and latest time are unchanged', async () => {
+  const original = said('push して', 'PR #3');
+  let held = original;
+  const h = await runHarness({ instructions: () => held });
+  try {
+    let answer!: (value: unknown) => void;
+    h.outputs.push(new Promise(resolve => { answer = resolve; }));
+    const running = h.run(push());
+    while (!h.requests.length) await pause(5);
+    held = { items: [{ ...original.items[0]!, text: 'push しないで' }, original.items[1]!], omitted: 0 };
+    answer(judged('allow', 'push して'));
+    const outcome = await running;
+    assert.equal((outcome.details as any).reason, 'instructions-changed', JSON.stringify(outcome));
+    assert.equal(h.ran.length, 0);
   } finally { h.close(); }
 });
 

@@ -10,7 +10,7 @@ import { once } from 'node:events';
 import { connectRoute, RouteServer, FIRST_STATE_TIMEOUT_MS, HELLO_TIMEOUT_MS, ROUTE_LINE_BYTES, type RouteState } from './route.ts';
 
 const empty = { items: [], omitted: 0 };
-const state = (off: boolean, text = '', stops = off ? 1 : 0): RouteState => ({ off, stops, instructions: text ? { items: [{ text, at: new Date(0).toISOString() }], omitted: 0 } : empty });
+const state = (off: boolean, text = '', stops = off ? 1 : 0, pending = false): RouteState => ({ off, stops, pending, instructions: text ? { items: [{ text, at: new Date(0).toISOString() }], omitted: 0 } : empty });
 
 const here = fileURLToPath(new URL('./route.ts', import.meta.url));
 // Run a script in a fresh process and report its exit code and stdout, whatever the code.
@@ -22,8 +22,8 @@ const run = (source: string) => new Promise<{ code: number | null; stdout: strin
 });
 
 // Issue a token, asserting the route was created (these tests use a tmpdir that accepts one).
-const issue = async (server: RouteServer, name = 'fix') => {
-  const address = await server.issue(name);
+const issue = async (server: RouteServer, name = 'fix', connected?: () => void) => {
+  const address = await server.issue(name, connected);
   assert(address, 'the route was created');
   return address;
 };
@@ -42,9 +42,20 @@ const jsonLines = (text: string) => {
   return end < 0 ? [] : text.slice(0, end).split('\n').filter(line => line.trim()).map(line => JSON.parse(line));
 };
 
+const waitFor = async (predicate: () => boolean, message: string) => {
+  for (let attempt = 0; attempt < 200; attempt++) {
+    if (predicate()) return;
+    await new Promise(resolve => setTimeout(resolve, 10));
+  }
+  assert(predicate(), message);
+};
+
 // Wait for a socket to close, bounded: a connection that stays open fails the assertion instead of hanging the test.
-const closesWithin = (socket: Socket, ms = 2000): Promise<boolean> =>
-  Promise.race([once(socket, 'close').then(() => true), new Promise<boolean>(resolve => setTimeout(() => resolve(false), ms))]);
+const closesWithin = (socket: Socket, ms = 2000): Promise<boolean> => new Promise(resolve => {
+  const onClose = () => { clearTimeout(timer); resolve(true); };
+  const timer = setTimeout(() => { socket.off('close', onClose); resolve(false); }, ms);
+  socket.once('close', onClose);
+});
 
 test('the server refuses bad connections and revoking a start preserves a child that already connected', async () => {
   const server = new RouteServer();
@@ -81,7 +92,7 @@ test('the server refuses bad connections and revoking a start preserves a child 
     assert(Date.now() - started >= HELLO_TIMEOUT_MS - 500, 'the silent connection was dropped at the hello timeout');
     // A failed start command must not cut a child that already connected and may still need the parent's off.
     server.revoke(address.token);
-    assert.equal(first.socket.destroyed, false, 'revoking a connected child leaves its connection open');
+    // The row and the state received below prove the connection stayed open; destroyed is not synchronous evidence.
     assert.equal(server.children().find(child => child.name === 'fix')?.status, 'connected');
     const received = jsonLines(first.text()).length;
     server.setState(state(false, 'still connected', 0));
@@ -108,12 +119,17 @@ test('every new off count is recorded as sent on a connection', async () => {
     client.socket.write(`${JSON.stringify({ type: 'hello', token: address.token })}\n`);
     await once(client.socket, 'data');
     server.setState(state(true, '', 1));
+    await waitFor(() => sent.length === 1, 'the first off write completed');
     server.setState(state(true, '', 2));
+    await waitFor(() => sent.length === 2, 'the second off write completed');
     assert.deepEqual(sent, ['fix', 'fix'], 'a repeated off with a new count is recorded again');
     server.setState(state(true, 'instructions only', 2));
+    await waitFor(() => jsonLines(client.text()).some(line => line.instructions.items[0]?.text === 'instructions only'), 'the instructions-only write arrived');
+    await new Promise(resolve => setImmediate(resolve));
     assert.deepEqual(sent, ['fix', 'fix'], 'the same off count is not recorded again');
     server.setState(state(false, '', 2));
     server.setState(state(true, '', 3));
+    await waitFor(() => sent.length === 3, 'the third off write completed');
     assert.deepEqual(sent, ['fix', 'fix', 'fix']);
     client.socket.destroy();
     await client.closed;
@@ -168,7 +184,7 @@ test('a line after the hello and a line over 256 KiB end the connection, on both
   const path = join(directory, 'fat.sock');
   const fat = createServer(socket => {
     socket.once('data', () => {
-      const line = JSON.stringify({ type: 'state', off: false, stops: 0, instructions: { items: [], omitted: 0 } });
+      const line = JSON.stringify({ type: 'state', off: false, stops: 0, pending: false, instructions: { items: [], omitted: 0 } });
       socket.write(`${line.slice(0, -1)}${' '.repeat(ROUTE_LINE_BYTES)}}\n`);
     });
   });
@@ -226,7 +242,7 @@ test('lines may arrive split across receives, several to one receive, and split 
     await new Promise(resolve => setTimeout(resolve, 100));
     const lines = jsonLines(client.text());
     assert.equal(lines.length, 2, client.text());
-    assert.deepEqual(lines[1], { type: 'state', off: true, stops: 1, instructions: { items: [{ text: '日本語の指示', at: new Date(0).toISOString() }], omitted: 0 } });
+    assert.deepEqual(lines[1], { type: 'state', off: true, stops: 1, pending: false, instructions: { items: [{ text: '日本語の指示', at: new Date(0).toISOString() }], omitted: 0 } });
     client.socket.destroy();
   } finally { server.close(); }
 
@@ -236,12 +252,12 @@ test('lines may arrive split across receives, several to one receive, and split 
   const path = join(directory, 'fake.sock');
   const fake = createServer(socket => {
     socket.once('data', () => {
-      const line = Buffer.from(`${JSON.stringify({ type: 'state', off: false, stops: 0, instructions: { items: [{ text: '日本語の指示', at: '2026-01-01T00:00:00.000Z' }], omitted: 0 } })}\n`, 'utf8');
+      const line = Buffer.from(`${JSON.stringify({ type: 'state', off: false, stops: 0, pending: false, instructions: { items: [{ text: '日本語の指示', at: '2026-01-01T00:00:00.000Z' }], omitted: 0 } })}\n`, 'utf8');
       // Split inside the first character of 日本語: the client must reassemble the bytes before decoding.
       const cut = line.indexOf(Buffer.from('日', 'utf8')) + 1;
       socket.write(line.subarray(0, cut));
       setTimeout(() => {
-        socket.write(Buffer.concat([line.subarray(cut), Buffer.from(`${JSON.stringify({ type: 'state', off: true, stops: 1, instructions: { items: [], omitted: 0 } })}\n`, 'utf8')]));
+        socket.write(Buffer.concat([line.subarray(cut), Buffer.from(`${JSON.stringify({ type: 'state', off: true, stops: 1, pending: false, instructions: { items: [], omitted: 0 } })}\n`, 'utf8')]));
       }, 20);
     });
   });
@@ -292,7 +308,7 @@ test('the client treats a broken state line as a disconnect, and a silent server
     silent.close();
     // A state whose instructions do not parse is broken too.
     const badInstructions = createServer(socket => {
-      socket.once('data', () => { socket.write('{"type":"state","off":false,"stops":0,"instructions":{"items":"no"}}\n'); });
+      socket.once('data', () => { socket.write('{"type":"state","off":false,"stops":0,"pending":false,"instructions":{"items":"no"}}\n'); });
     });
     badInstructions.unref();
     const badPath = join(directory, 'bad.sock');
@@ -305,7 +321,7 @@ test('the client treats a broken state line as a disconnect, and a silent server
     const secondPath = join(directory, 'second.sock');
     const secondBroken = createServer(socket => {
       socket.once('data', () => {
-        socket.write('{"type":"state","off":false,"stops":0,"instructions":{"items":[],"omitted":0}}\n');
+        socket.write('{"type":"state","off":false,"stops":0,"pending":false,"instructions":{"items":[],"omitted":0}}\n');
         setTimeout(() => socket.write('{"type":"state","off":"yes"}\n'), 20);
       });
     });
@@ -425,13 +441,14 @@ test('a client with nothing else to wait on stays alive until the first-state ti
   } finally { silent.close(); rmSync(directory, { recursive: true, force: true }); }
 });
 
-test('the state parser accepts a nonnegative integer off count and refuses every other shape', async () => {
+test('the state parser accepts an off count and a pending boolean and refuses every other shape', async () => {
   const directory = mkdtempSync(join(tmpdir(), 'hiraishi-route-test-'));
   const path = join(directory, 'state.sock');
   let stops: unknown = 0;
+  let pending: unknown = false;
   const fake = createServer(socket => {
     socket.once('data', () => {
-      socket.write(`${JSON.stringify({ type: 'state', off: false, stops, instructions: { items: [], omitted: 0 } })}\n`);
+      socket.write(`${JSON.stringify({ type: 'state', off: false, stops, pending, instructions: { items: [], omitted: 0 } })}\n`);
     });
   });
   fake.unref();
@@ -441,11 +458,18 @@ test('the state parser accepts a nonnegative integer off count and refuses every
     const valid = await connectRoute({ socket: path, token: 't' }, { onState: () => {}, onDisconnect: () => {} });
     assert(valid, 'zero is a valid initial count');
     assert.equal(valid.first.stops, 0);
+    assert.equal(valid.first.pending, false);
     valid.connection.close();
     for (const invalid of [-1, 1.5, '1', null, undefined]) {
       stops = invalid;
       const opened = await connectRoute({ socket: path, token: 't' }, { onState: () => {}, onDisconnect: () => {} });
       assert.equal(opened, undefined, `stops=${String(invalid)} is refused`);
+    }
+    stops = 0;
+    for (const invalid of [0, 1, 'false', null, undefined]) {
+      pending = invalid;
+      const opened = await connectRoute({ socket: path, token: 't' }, { onState: () => {}, onDisconnect: () => {} });
+      assert.equal(opened, undefined, `pending=${String(invalid)} is refused`);
     }
   } finally { fake.close(); rmSync(directory, { recursive: true, force: true }); }
 });
@@ -488,6 +512,152 @@ test('a client retries a hello that raced the parent close of the previous conne
     assert(opened, 'the client retried after the delayed parent close and connected');
     opened.connection.close();
   } finally { releaseClose(); old.socket.destroy(); server.close(); }
+});
+
+test('a failed start is hidden until its child connects late, then listed and announced', async () => {
+  const server = new RouteServer();
+  let connected = 0;
+  const address = await issue(server, 'fix', () => { connected++; });
+  try {
+    assert.deepEqual(server.children(), [{ name: 'fix', status: 'unconnected' }]);
+    server.retain(address.token);
+    assert.deepEqual(server.children(), [], 'the failed start row is hidden while the child is not connected');
+    const opened = await connectRoute(address, { onState: () => {}, onDisconnect: () => {} });
+    assert(opened, 'the retained token still accepts the late child');
+    assert.equal(connected, 1, 'the start owner hears about the late connection');
+    assert.deepEqual(server.children(), [{ name: 'fix', status: 'connected' }]);
+    opened.connection.close();
+    for (let attempt = 0; attempt < 200 && server.children()[0]?.status === 'connected'; attempt++)
+      await new Promise(resolve => setTimeout(resolve, 10));
+    assert.deepEqual(server.children(), [{ name: 'fix', status: 'disconnected' }], 'the row remains after the late child disconnects');
+  } finally { server.close(); }
+});
+
+test('a non-reading peer that closes reports one failure for two later states in the same tick', async () => {
+  const failed: string[] = [];
+  const server = new RouteServer({
+    onSendFailed: name => failed.push(name),
+  });
+  const address = await issue(server);
+  const client = connectSocket(address.socket);
+  client.pause();
+  client.on('error', () => {});
+  try {
+    client.write(`${JSON.stringify({ type: 'hello', token: address.token })}\n`);
+    // A paused socket does not keep the event loop alive and the parent side is unref'd; the polling timer does.
+    await waitFor(() => server.children()[0]?.status === 'connected', 'the child to connect');
+    const parent = [...(server as any).connections.keys()][0] as Socket | undefined;
+    assert(parent, 'the parent side of the connection exists');
+    for (let index = 0; index < 256 && !(parent.writableNeedDrain && parent.writableLength >= 1024 * 1024); index++) {
+      server.setState(state(false, `${index}:${'x'.repeat(ROUTE_LINE_BYTES - 1024)}`, 0));
+    }
+    assert(parent.writableNeedDrain && parent.writableLength > 0, 'the non-reading peer applies real backpressure');
+    const closed = closesWithin(parent);
+    client.destroy();
+    server.setState(state(false, 'after close one', 0));
+    server.setState(state(false, 'after close two', 0));
+    assert.equal(await closed, true, 'the failed connection is destroyed');
+    await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual(failed, ['fix'], 'all pending writes and both later states report one failure for the connection');
+  } finally {
+    client.destroy();
+    server.close();
+  }
+});
+
+test('an initial write failure is reported after onConnect', async () => {
+  const events: string[] = [];
+  const server = new RouteServer({
+    onConnect: name => events.push(`connect:${name}`),
+    onSendFailed: name => events.push(`failed:${name}`),
+  });
+  const address = await issue(server, 'fix', () => events.push('assigned'));
+  (server as any).server.on('connection', (socket: Socket) => {
+    (socket as any).write = () => { throw new Error('synthetic initial write failure'); };
+  });
+  const client = raw(address.socket);
+  try {
+    client.socket.write(`${JSON.stringify({ type: 'hello', token: address.token })}\n`);
+    await waitFor(() => events.includes('failed:fix'), 'the initial write failure');
+    assert.deepEqual(events, ['assigned', 'connect:fix', 'failed:fix']);
+  } finally {
+    client.socket.destroy();
+    server.close();
+  }
+});
+
+test('closing a route silences write callbacks that finish afterwards', async () => {
+  const sent: string[] = [];
+  const failed: string[] = [];
+  const server = new RouteServer({
+    onOffSent: name => sent.push(name),
+    onSendFailed: name => failed.push(name),
+  });
+  const address = await issue(server);
+  const client = connectSocket(address.socket);
+  client.pause();
+  client.on('error', () => {});
+  try {
+    client.write(`${JSON.stringify({ type: 'hello', token: address.token })}\n`);
+    // A paused socket does not keep the event loop alive and the parent side is unref'd; the polling timer does.
+    await waitFor(() => server.children()[0]?.status === 'connected', 'the child to connect');
+    const parent = [...(server as any).connections.keys()][0] as Socket | undefined;
+    assert(parent, 'the parent side of the connection exists');
+    for (let index = 0; index < 256 && !(parent.writableNeedDrain && parent.writableLength >= 1024 * 1024); index++) {
+      server.setState(state(false, `${index}:${'x'.repeat(ROUTE_LINE_BYTES - 1024)}`, 0));
+    }
+    assert(parent.writableNeedDrain && parent.writableLength > 0, 'the non-reading peer applies real backpressure');
+    server.setState(state(true, `close:${'x'.repeat(ROUTE_LINE_BYTES - 1024)}`, 1));
+    const parentClosed = closesWithin(parent);
+    server.close();
+    assert.equal(await parentClosed, true, 'the parent side closes with the route');
+    await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual(failed, [], 'a write that fails after close is not reported');
+    assert.deepEqual(sent, [], 'a write that finishes after close is not recorded as sent');
+  } finally {
+    client.destroy();
+    server.close();
+  }
+});
+
+test('setState drops a failed connection, reports it once, and keeps sending to the other worker', async () => {
+  const failed: string[] = [];
+  const server = new RouteServer({ onSendFailed: name => failed.push(name) });
+  const firstAddress = await issue(server, 'first');
+  const secondAddress = await issue(server, 'second');
+  const parents: Socket[] = [];
+  (server as any).server.on('connection', (socket: Socket) => parents.push(socket));
+  const first = raw(firstAddress.socket);
+  const second = raw(secondAddress.socket);
+  let parent: any;
+  let originalWrite: any;
+  try {
+    first.socket.write(`${JSON.stringify({ type: 'hello', token: firstAddress.token })}\n`);
+    await once(first.socket, 'data');
+    second.socket.write(`${JSON.stringify({ type: 'hello', token: secondAddress.token })}\n`);
+    await once(second.socket, 'data');
+    assert.equal(parents.length, 2);
+    parent = parents[0];
+    originalWrite = parent.write;
+    parent.write = () => { throw new Error('synthetic write failure'); };
+    const firstClosed = closesWithin(parent);
+    server.setState(state(false, 'after failure', 0));
+    assert.deepEqual(failed, ['first'], 'the synchronous exception is reported once');
+    assert.equal(await firstClosed, true, 'the failed connection is destroyed');
+    await waitFor(() => second.text().includes('after failure'), 'the other child still receives the state');
+    server.setState(state(false, 'next state', 0));
+    await waitFor(() => second.text().includes('next state'), 'the healthy child receives later states too');
+    await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual(failed, ['first'], 'later states do not report the destroyed connection again');
+    assert.equal(first.text().includes('after failure'), false, 'the failed connection receives no resend');
+    assert.equal(first.text().includes('next state'), false, 'the failed connection receives no later state');
+    assert.equal(jsonLines(second.text()).at(-1).instructions.items[0].text, 'next state');
+  } finally {
+    if (originalWrite) parent.write = originalWrite;
+    first.socket.destroy();
+    second.socket.destroy();
+    server.close();
+  }
 });
 
 test('closing a route does not throw when removing its directory fails', async () => {

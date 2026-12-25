@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from 'node:fs';
-import hiraishi, { commandSteps, executed, noteRefusal, restoreMode } from './hiraishi.ts';
+import hiraishi, { executed, noteRefusal } from './hiraishi.ts';
 import { Records } from './records.ts';
 import { onBranch, recordedInProcess } from './instructions.ts';
 import type { ExtensionAPI } from '@earendil-works/pi-coding-agent';
@@ -58,7 +58,8 @@ test('extension replaces all basic tools and exposes network changes only as a h
   assert.match(guidance,/never change permissions yourself/);
   assert(!h.tools.has('hiraishi_review'));
   assert(!h.tools.has('hiraishi-network'));
-  for(const event of ['session_before_switch','session_before_fork','session_before_tree','session_shutdown','session_start','session_tree','user_bash']) assert(h.handlers.has(event));
+  for(const event of ['session_shutdown','session_start','session_tree','user_bash']) assert(h.handlers.has(event));
+  for(const event of ['session_before_switch','session_before_fork','session_before_tree']) assert(!h.handlers.has(event));
 });
 test('missing session blocks custom tools and direct basic tool calls, including user shell', async () => {
   const h=harness();
@@ -167,11 +168,12 @@ test('configured path ceilings accept grants without a permission dialog', async
 });
 
 test('the session settings and the last mode are written to the session log, not to a session without one', async () => {
-  const root = mkdtempSync('/tmp/hiraishi-record-ext-');mkdirSync(`${root}/log`);mkdirSync(`${root}/cache`);
+  const root = mkdtempSync('/tmp/hiraishi-record-ext-');mkdirSync(`${root}/log`);mkdirSync(`${root}/cache`);mkdirSync(`${root}/project`);
   const old = process.env.HIRAISHI_CONFIG;process.env.HIRAISHI_CONFIG = `${root}/config`;
   writeFileSync(process.env.HIRAISHI_CONFIG, JSON.stringify({ networkMode: 'off', protectedNames: ['.git', '.pi'], readWrite: [`${root}/cache`] }));
   try {
     const h = harness({}, { file: `${root}/log/session.jsonl`, dir: `${root}/log` });
+    h.ctx.cwd = `${root}/project`;
     await h.handlers.get('session_start')({}, h.ctx);
     const settings = h.entries.find(entry => entry.data.kind === 'settings');
     assert(settings, 'the configuration file is recorded at start');
@@ -181,6 +183,7 @@ test('the session settings and the last mode are written to the session log, not
     assert.equal(end?.data.phase, 'end', 'the mode at the end of the session is recorded');
 
     const headless = harness();
+    headless.ctx.cwd = `${root}/project`;
     await headless.handlers.get('session_start')({}, headless.ctx);
     assert.equal(headless.entries.length, 0, 'a session without a log records nothing');
     await headless.handlers.get('session_shutdown')();
@@ -368,34 +371,6 @@ test('a refusal no command could claim reaches the judgment record and the recor
   assert.deepEqual(entries[0]!.items, [{ denied: 'network', target: 'blocked.invalid', reason: 'not-listed', count: 1 }]);
   assert.deepEqual(kept, [[{ kind: 'network', target: 'blocked.invalid', code: 'not-listed', count: 1 }]]);
 });
-test('on restores the mode the last off left, and never goes above the session ceiling', () => {
-  // The mode in force before the off is restored, including a ceiling that holds it.
-  assert.equal(restoreMode('off', 'http-get', 'http-all'), 'http-get');
-  assert.equal(restoreMode('off', 'http-get', 'http-get'), 'http-get');
-  // Nothing was remembered (the session started off): the default, inside the ceiling.
-  assert.equal(restoreMode('off', undefined, 'http-all'), 'allowlist');
-  assert.equal(restoreMode('off', undefined, 'allowlist'), 'allowlist');
-  // A session whose ceiling is off has nothing to restore: the command refrains instead of failing.
-  assert.equal(restoreMode('off', undefined, 'off'), undefined);
-  assert.equal(restoreMode('off', 'http-get', 'off'), undefined);
-  // An open mode is never lowered by a memory of an earlier off.
-  assert.equal(restoreMode('http-all', undefined, 'http-all'), 'http-all');
-  assert.equal(restoreMode('allowlist', 'http-get', 'http-all'), 'allowlist');
-  assert.equal(restoreMode('http-get', undefined, 'http-all'), 'http-get');
-});
-
-test('off stops the sandboxes the session started even when the mode is already off', () => {
-  // The user's stop must reach a child that was started while the session was off with an approved mode of its own.
-  assert.deepEqual(commandSteps('off', 'off', 'off'), { changing: false, stopChildren: true });
-  // Leaving another mode for off both stops them and changes the mode.
-  assert.deepEqual(commandSteps('off', 'off', 'http-get'), { changing: true, stopChildren: true });
-  assert.deepEqual(commandSteps('on', 'http-get', 'off'), { changing: true, stopChildren: true });
-  // A command that changes nothing stops nothing, and choosing a mode is not off.
-  assert.deepEqual(commandSteps(undefined, 'allowlist', 'allowlist'), { changing: false, stopChildren: false });
-  assert.deepEqual(commandSteps('on', 'allowlist', 'allowlist'), { changing: false, stopChildren: false });
-  assert.deepEqual(commandSteps(undefined, 'http-all', 'allowlist'), { changing: true, stopChildren: true });
-});
-
 test('the human network command opens the screen, and refuses an argument it does not know', async () => {
   const h = harness();
   const handler = h.commands.get('hiraishi').handler;
@@ -416,7 +391,7 @@ test('the human network command opens the screen, and refuses an argument it doe
   assert.equal(h.entries.length, before);
 });
 
-test('a command that never reached the session is recorded without a mode, not as a mode name', async () => {
+test('a command that never reached the session keeps the restore mode chosen at issue', async () => {
   const root = mkdtempSync('/tmp/hiraishi-command-record-'); const old = process.env.HIRAISHI_CONFIG;
   process.env.HIRAISHI_CONFIG = `${root}/config`;
   // A session log inside a read grant ends the session before it starts: nothing is reachable afterwards, but the record
@@ -429,8 +404,8 @@ test('a command that never reached the session is recorded without a mode, not a
     const before = h.entries.length;
     await h.commands.get('hiraishi').handler('on', h.ctx);
     const modes = h.entries.slice(before).map(entry => entry.data).filter(data => data.kind === 'grant' && data.grant === 'network-mode');
-    // A mode is not in force and the command was not 'on' a known mode, so the record says so and counts the failure.
-    assert.deepEqual(modes.map(data => [data.target, data.detail?.command, data.detail?.stopped, data.detail?.failed]), [['unknown', 'on', 0, true]]);
+    // The destination is fixed when the command is issued, even if the session refuses it before a mode is in force.
+    assert.deepEqual(modes.map(data => [data.target, data.detail?.command, data.detail?.stopped, data.detail?.failed]), [['off', 'on', 0, true]]);
     await h.handlers.get('session_shutdown')?.();
   } finally { if (old === undefined) delete process.env.HIRAISHI_CONFIG; else process.env.HIRAISHI_CONFIG = old; rmSync(root, { recursive: true, force: true }); }
 });

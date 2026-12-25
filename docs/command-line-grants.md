@@ -30,6 +30,6 @@ Fields of the JSON:
 
 - Interactive sessions ask the user: allow as requested, start with the baseline, or refuse.
 - "Start with the baseline" drops only what the request adds. Restrictions still apply: added `denyRead`, `noHostCommands`, `hostCommands` and `replace` narrowing, and a lowered ceiling.
-- Without an interactive UI, a refused or malformed request ends the process and prints the reason to stderr. Other startup failures leave the session running with tools unavailable.
+- Without an interactive UI, a refused or malformed request ends the process and prints the reason to stderr. Other startup failures print the reason to stderr too, and leave the session running with tools unavailable.
 
 Grant paths are canonicalized when loaded and merged. Moving a symlink over an approved path makes the next sandbox start fail. The resolved permissions become the ceiling for `/hiraishi` (alias `/hiraishi-network`), subagents and host commands.

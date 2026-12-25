@@ -5,13 +5,14 @@ import {
   createReadToolDefinition, createWriteToolDefinition, createEditToolDefinition, createBashToolDefinition, getAgentDir,
   type ExtensionAPI, type ExtensionContext, type ExtensionToolContext, type ToolDefinition,
 } from '@earendil-works/pi-coding-agent';
-import { canonicalPath, ceilingOf, ceilingViolations, configuredNetwork, isNetworkMode, loadConfig, mergeGrants, NETWORK_DENIAL_GUIDANCE, networkRank, ObsoleteSettingError, parseGrants, restrictGrants, startedByCaller, within, type Config, type FileConfig, type NetworkMode, type ParentRoute } from './policy.ts';
+import { canonicalPath, ceilingOf, ceilingViolations, configuredNetwork, isNetworkMode, loadConfig, mergeGrants, NETWORK_DENIAL_GUIDANCE, ObsoleteSettingError, parseGrants, restrictGrants, startedByCaller, within, type Config, type FileConfig, type NetworkMode, type ParentRoute } from './policy.ts';
 import { SandboxSession } from './session.ts';
 import { attachRefusalNotes, createOperations } from './tools.ts';
 import { installSubagent } from './subagent.ts';
 import { installHostBridge, HOST_TOOL } from './host-bridge.ts';
 import { installRequest, REQUEST_TOOL } from './request.ts';
 import { OperationStore } from './operations.ts';
+import { effectiveMode, heldByParent, initialControl, isStopped, next, offSince, resumeMode, turn, type Choice, type Control, type ControlEvent } from './control.ts';
 import { SubagentSandboxes } from './subagent-sandbox.ts';
 import { installFooter } from './footer.ts';
 import type { DenialCount, NetworkDenial, NetworkUse } from './protocol.ts';
@@ -46,39 +47,14 @@ export function noteRefusal(records: Records, request: Pick<ReturnType<typeof in
   request.noteDenials(session, [{ ...denial, count: 1 }]);
 }
 
-/**
- * The mode `on` restores. It only lifts an off: in an open mode it keeps the mode it finds, so a memory of an earlier off
- * never lowers a mode the user chose after it. The remembered mode was in force when it was recorded, so only the
- * `allowlist` fallback can sit above the ceiling; a session whose ceiling is off has nothing to restore, and says so
- * instead of a switch that would be refused.
- */
-export const restoreMode = (current: NetworkMode, remembered: NetworkMode | undefined, ceiling: NetworkMode): NetworkMode | undefined => {
-  if (current !== 'off') return current;
-  const target = remembered ?? 'allowlist';
-  return networkRank(target) <= networkRank(ceiling) ? target : undefined;
-};
-
-/**
- * What a mode command does to the session. `off` stops the sandboxes the session started even when the mode is already
- * off: a child started while off, with the user's approval, is still running, and off is the user's stop. Every other
- * mode change stops them as well, because they keep the mode they started with.
- */
-export const commandSteps = (command: 'off' | 'on' | undefined, target: NetworkMode, previous: NetworkMode) =>
-  ({ changing: target !== previous, stopChildren: target !== previous || command === 'off' });
-
 export default function hiraishi(pi: ExtensionAPI) {
   const configPath = resolve(process.env.HIRAISHI_CONFIG ?? join(getAgentDir(), 'hiraishi', 'config.json'));
   let session: SandboxSession | undefined;
   let error = 'Hiraishi session has not started';
+  let moving = 0;
   let lifecycle = {};
-  // The mode the last off left behind. `on` restores it, and the screen names it, so both read it through commandMode.
-  let modeBeforeOff: NetworkMode | undefined;
-  // Set by /hiraishi off and cleared by a later command that reaches another mode, unless another off was issued after
-  // that command: while it is set no host operation starts. It is the user's stop, not the mode, so a session that merely starts with the network off can still run them.
-  let halted = false;
-  // Counts the offs, so that a run decided across an off and the next on still does not start.
-  let stops = 0;
-  let stopsAtStop: number | undefined;
+  let control: Control = initialControl;
+  let acceptStartOff = false;
   let retirement = Promise.resolve();
   let hostCommands: Config['hostCommands'] = [];
   let hostBaseline: FileConfig | undefined;
@@ -101,9 +77,13 @@ export default function hiraishi(pi: ExtensionAPI) {
     return holder[PARENT_STATE_HEARD] ??= new Map();
   };
   // A switch destroys the old screen before pi builds the next one. The count survives that rebuild and is shown after
-  // the next start, including a failed one, or on the next input if the switch was cancelled.
+  // the next start, including a failed one.
   const ROUTE_WORKERS_NOTICE = Symbol.for('pi-hiraishi.route-workers-notice.v1');
   const routeNoticeHolder = globalThis as { [ROUTE_WORKERS_NOTICE]?: number };
+  // Pi keeps delivering commands to the ended instance until it switches to the next one.
+  // This holder carries offs issued during that gap so the next instance starts stopped.
+  const START_OFF = Symbol.for('pi-hiraishi.start-off.v1');
+  const startOffHolder = globalThis as { [START_OFF]?: number };
   const instructions = (ctx: ExtensionContext): InstructionSet => callerStarted()
     ? received ?? { items: [], omitted: 0 }
     : newest(onBranch(ctx.sessionManager.getBranch(), recorded));
@@ -112,8 +92,12 @@ export default function hiraishi(pi: ExtensionAPI) {
   let routeServer: RouteServer | undefined;
   let routeClient: RouteConnection | undefined;
   let routeStatus: 'connected' | 'disconnected' | undefined;
-  // Set while the parent is off: the child's on and mode names are refused, and its off still passes.
-  let parentOff = false;
+  const parentOffRecovery = () => routeStatus === 'connected'
+    ? '親のセッションが off の間は、/hiraishi on とモード名は断られます。親が on になるまで待ってください。'
+    : '親との経路につながっていないので、この作業者では戻せません。戻すには pi を再起動してください。';
+  // The parent typed human input that it has not recorded yet. The text itself never travels on the route.
+  let parentPending = false;
+  const parentPendingWarning = 'Hiraishi: 親で打たれた文が届かないまま、経路が切れました。監査役だけの許可では実行しません。親がまだ動いていれば、この作業者で /new か /reload をするとつなぎ直せます。つながらなければ、この作業者を起動し直してください。';
   // The last parent off count issued here. An instructions-only state with the same count is not another off.
   let parentOffStops = -1;
   // Set once the session has ended: no new route server is created for a child started from a finished session.
@@ -123,6 +107,43 @@ export default function hiraishi(pi: ExtensionAPI) {
   // not offer the session-log API at all) records nothing and has no log to protect.
   let sessionLog: string | undefined;
   let recordFailureShown = false;
+  type ModeRecord = { target: string; detail: Record<string, unknown> };
+  const pendingModeRecords = new Set<ModeRecord>();
+  let startOffNotice = false;
+  const addModeRecord = (target: string, detail: Record<string, unknown>): ModeRecord => {
+    const entry = { target, detail };
+    pendingModeRecords.add(entry);
+    return entry;
+  };
+  const writeModeRecord = (entry: ModeRecord, unfinished = false): void => {
+    if (!pendingModeRecords.has(entry)) return;
+    records.grant('network-mode', entry.target, { ...entry.detail, ...(unfinished ? { unfinished: true } : {}) });
+    pendingModeRecords.delete(entry);
+  };
+  const takeStartOff = (): void => {
+    const count = startOffHolder[START_OFF] ?? 0;
+    delete startOffHolder[START_OFF];
+    if (count > 0) startOffNotice = true;
+    const entries: ModeRecord[] = [];
+    for (let index = 0; index < count; index++) {
+      control = next(control, { type: 'off', by: 'user' });
+      entries.push(addModeRecord('off', { command: 'off', stopped: 0 }));
+    }
+    if (entries.length > 0) void enqueueCommand(async () => {
+      for (const entry of entries) writeModeRecord(entry);
+    });
+  };
+  let sessionStarted = false;
+  const recordSessionStart = (active: SandboxSession): void => {
+    records.session('start', active.mode, active.ceilingMode);
+    sessionStarted = true;
+  };
+  const recordSessionEnd = (active: SandboxSession | undefined): void => {
+    if (!active || !sessionStarted) return;
+    records.flush();
+    records.session('end', active.mode, active.ceilingMode);
+    sessionStarted = false;
+  };
   const children = new SubagentSandboxes(undefined, (_child, denial) => records.denial(denial.kind, denial.target, denial.code));
   const sourcePath = fileURLToPath(import.meta.url);
   const schemas = new Map<string, object>();
@@ -130,30 +151,41 @@ export default function hiraishi(pi: ExtensionAPI) {
     const info = pi.getAllTools().find(tool => tool.name === name);
     return !!info && info.parameters === schemas.get(name) && info.sourceInfo.path === sourcePath;
   };
-  const current = (ctx: ExtensionContext) => {
+  const currentSession = (ctx: ExtensionContext) => {
     if (!session || session.status !== 'ready') throw new Error(session ? `Hiraishi sandbox ${session.status}: ${session.failureReason}` : error);
     if (canonicalPath(ctx.cwd) !== session.cwd) throw new Error('Working directory changed; start a new session');
     return children.current(session);
+  };
+  const current = (ctx: ExtensionContext) => {
+    if (moving) throw new Error('Hiraishi sandbox moving: retry after the move finishes');
+    return currentSession(ctx);
   };
   const display = (ctx: ExtensionContext) => {
     ctx.ui.setStatus('hiraishi', session?.status === 'ready' ? `🛡️[sandbox:on,network:${session.mode}${session.ceilingMode !== session.mode ? `/max:${session.ceilingMode}` : ''}]` : `🛡️[sandbox:${session?.status ?? 'unavailable'},network:unavailable]`);
   };
   // The state the children are sent whole on every change, assembled in one place. issueRoute uses sendState directly:
-  // unlike later changes, a failure there must abort the child start before a token exists.
-  const sendState = (ctx: ExtensionContext) => routeServer?.setState({ off: halted, stops, instructions: instructions(ctx) });
-  const routeWarning = (ctx: ExtensionContext, message: string) => {
-    ctx.ui.notify(message, 'warning');
+  // an exception aborts the child start before a token exists, while a failed delivery only warns.
+  const sendState = (ctx: ExtensionContext): void => { routeServer?.setState({ off: isStopped(control), stops: control.stops, pending: capture.unrecorded, instructions: instructions(ctx) }); };
+  const notify = (ctx: ExtensionContext, message: string, level: 'warning' | 'error') => {
+    ctx.ui.notify(message, level);
     if (!ctx.hasUI) console.error(message);
+  };
+  const routeWarning = (ctx: ExtensionContext, message: string) => notify(ctx, message, 'warning');
+  const warnRouteState = (ctx: ExtensionContext) => {
+    try { routeWarning(ctx, 'Hiraishi: 経路の状態を作れませんでした。今の変更(off を含む)は作業者に届いていません。'); } catch {}
   };
   const publish = (ctx: ExtensionContext) => {
     try { sendState(ctx); }
-    catch { routeWarning(ctx, 'Hiraishi: 経路の状態を送れませんでした。作業者に off が届いていない可能性があります。'); }
+    catch { warnRouteState(ctx); }
   };
-  // Outside applyOff, which sends only after its stop processing, every change of halted goes through here.
-  const setHalted = (value: boolean, ctx: ExtensionContext) => {
-    if (halted === value) return;
-    halted = value;
-    publish(ctx);
+  const change = (event: ControlEvent, ctx: ExtensionContext) => {
+    const before = control;
+    control = next(control, event);
+    if (isStopped(before) !== isStopped(control) || offSince(before, control)) publish(ctx);
+  };
+  const shownRestoreMode = (): NetworkMode | undefined => {
+    const mode = resumeMode(control);
+    return mode === 'off' ? undefined : mode;
   };
   const showRouteNotice = (ctx: ExtensionContext) => {
     const workers = routeNoticeHolder[ROUTE_WORKERS_NOTICE];
@@ -169,24 +201,28 @@ export default function hiraishi(pi: ExtensionAPI) {
     routeClient = undefined;
     routeServer = undefined;
     routeStatus = undefined;
-    parentOff = false;
+    parentPending = false;
     parentOffStops = -1;
   };
   // The parent side of the route is created when the first child starts, and never in a session that starts none.
   // A route that cannot be created leaves the child without one; the user hears it once per session. A session that
   // has ended creates nothing: a child started from it is not started at all.
   let routeFailureShown = false;
-  const issueRoute = async (name: string, ctx: ExtensionToolContext): Promise<{ socket: string; token: string } | undefined> => {
+  const issueRoute = async (name: string, ctx: ExtensionToolContext, onConnected?: () => void): Promise<{ socket: string; token: string } | undefined> => {
     if (routeEnded) throw new Error('Hiraishi: this session has ended, so no child is started');
     const server = routeServer ??= new RouteServer({
       onConnect: child => records.grant('route-connect', child),
       onDisconnect: child => records.grant('route-disconnect', child),
       onOffSent: child => records.grant('route-off-sent', child),
+      onSendFailed: child => {
+        records.grant('route-send-failed', child);
+        try { routeWarning(ctx, `Hiraishi: 作業者 ${child} との接続が切れ、状態を送れませんでした。作業者がまだ動いているなら、その作業者が /new か /reload でつなぎ直すまで、off も後からの指示も届きません。止めるには、その作業者の画面で /hiraishi off を打つか、作業者を終了してください。`); } catch {}
+      },
     });
-    // Publish before issuing: if assembling the state throws, no token exists that the caller could fail to revoke.
-    sendState(ctx);
+    // Send before issuing: if assembling the state throws, no token exists that the caller could fail to revoke.
+    try { sendState(ctx); } catch (error) { warnRouteState(ctx); throw error; }
     let address: { socket: string; token: string } | undefined;
-    try { address = await server.issue(name); } catch { address = undefined; }
+    try { address = await server.issue(name, onConnected); } catch { address = undefined; }
     if (address === undefined) {
       // A server that closed while the issue waited means the session ended, not that no route could be made: the
       // child must not start from a finished session, and this is not the "could not create" notice.
@@ -300,19 +336,18 @@ export default function hiraishi(pi: ExtensionAPI) {
     } });
   }
   const ceilingNow = (parent: SandboxSession) => ceilingOf(parent.config, parent.cwd,
-    halted ? { ...parent.network, mode: 'off' as const } : parent.network);
+    isStopped(control) ? { ...parent.network, mode: 'off' as const } : parent.network);
   const subagent = installSubagent(pi, ctx => {
-    const parent = current(ctx), epoch = parent.epoch, stopsAtSnapshot = stops;
-    return () => parent === session && parent.status === 'ready' && parent.epoch === epoch && stops === stopsAtSnapshot;
+    const parent = current(ctx), epoch = parent.epoch, before = control;
+    return () => parent === session && parent.status === 'ready' && parent.epoch === epoch && !offSince(before, control);
   }, (ctx, permissions, signal, workspaceCwd) => children.open(current(ctx), ctx, permissions, signal, workspaceCwd),
-  ctx => ceilingNow(current(ctx)), records, () => parentOff);
+  ctx => ceilingNow(current(ctx)), records, () => heldByParent(control));
   const bridge = installHostBridge(pi, {
     hiraishiPath: sourcePath,
     commands: () => hostCommands ?? [],
     baseline: () => hostBaseline ?? loadConfig(configPath),
-    route: { issue: issueRoute, revoke: token => routeServer?.revoke(token) },
-    halted: () => halted,
-    stops: () => stops,
+    route: { issue: issueRoute, revoke: token => routeServer?.revoke(token), retain: token => routeServer?.retain(token) },
+    control: () => control,
     receivedToken: () => receivedRoute?.token,
     scope: ctx => {
       const parent = current(ctx);
@@ -334,10 +369,11 @@ export default function hiraishi(pi: ExtensionAPI) {
     session: ctx => current(ctx), caller: active => children.callerOf(active), records,
     operations: new OperationStore(join(getAgentDir(), 'hiraishi', 'operations.json')),
     // A subagent's call runs with its caller's context, so it is judged by the caller's instructions.
-    instructions, fromParent: callerStarted, run: bridge.runOperation, halted: () => halted, stops: () => stops,
+    instructions, fromParent: callerStarted, run: bridge.runOperation, control: () => control,
+    pendingInstructions: () => callerStarted() ? { pending: parentPending, texts: [] } : { pending: capture.unrecorded, texts: capture.unrecordedTexts },
     route: () => ({
       workers: routeServer?.children() ?? [],
-      ...(callerStarted() ? { parent: { status: routeStatus ?? 'none', off: parentOff } } : {}),
+      ...(callerStarted() ? { parent: { status: routeStatus ?? 'none', off: heldByParent(control) } } : {}),
     }),
   });
   pi.on('tool_call', (event, ctx) => {
@@ -362,35 +398,30 @@ export default function hiraishi(pi: ExtensionAPI) {
     const active = current(ctx);
     return createOperations(active).bash.exec(command, cwd, options);
   } } }));
-  // Everything an off changes besides the mode switch itself, in one place: a typed off, a parent off and a first
-  // state that is off all pass through here, so a later addition to the off processing cannot miss one of them. The
-  // caller owns the mode: a running session changes to off, a starting session starts off, and `remembered` is the
-  // mode an on returns to (undefined when the caller sets it later, after a successful switch).
-  const applyOff = (ctx: ExtensionContext, via: 'user' | 'parent', remembered: NetworkMode | undefined) => {
-    stops++;
-    halted = true;
+  const applyOff = (ctx: ExtensionContext, via: 'user' | 'parent') => {
+    control = next(control, { type: 'off', by: via });
     bridge.stopRuns();
-    if (via === 'parent') {
-      parentOff = true;
-      records.grant('route-off-received', 'parent');
-    }
-    if (remembered !== undefined && remembered !== 'off') modeBeforeOff = remembered;
-    // Sending last keeps a publish failure from preventing any stop processing. This also sends a repeated off's new count.
+    if (via === 'parent') records.grant('route-off-received', 'parent');
+    // Sending last keeps a publish failure from preventing any stop processing.
     publish(ctx);
   };
-  const stop = (notify: boolean) => {
-    stopsAtStop = stops;
+  const stop = (switching: boolean) => {
     lifecycle = {};
-    modeBeforeOff = undefined;
+    moving = 0;
     routeEnded = true;
-    // Count before the cleanup clears the server. The notice waits for the deferred start hook or the next input.
+    if (startGate.startup === undefined) {
+      const ended = Promise.resolve();
+      startGate.startup = ended;
+      startGate.resolve(ended);
+    }
+    acceptStartOff = switching;
+    // Count before the cleanup clears the server. The notice waits for the deferred start hook.
     const workers = routeServer?.children().filter(worker => worker.status === 'connected').length ?? 0;
-    if (notify && workers > 0) routeNoticeHolder[ROUTE_WORKERS_NOTICE] = workers;
+    if (switching && workers > 0) routeNoticeHolder[ROUTE_WORKERS_NOTICE] = workers;
     closeRoute();
     const active = session;
-    // The last mode of the session is what tells "ended while off" apart from "ended while open", and whatever was
-    // counted but not yet written goes with it.
-    if (active) records.session('end', active.mode, active.ceilingMode);
+    for (const entry of [...pendingModeRecords]) writeModeRecord(entry, true);
+    recordSessionEnd(active);
     records.flush();
     records.detach();
     session = undefined;
@@ -399,36 +430,35 @@ export default function hiraishi(pi: ExtensionAPI) {
     hostBaseline = undefined;
     bridge.reset();
     const ending = active?.stop();
-    // A child that could not be closed still has to be visible to later starts, the same way a failed teardown is.
+    // A child that could not be closed fails this shutdown, the same way a failed teardown does.
     const closing = children.stop().then(result => { if (result.failure) throw result.failure; });
     retirement = Promise.all([retirement, ending, closing]).then(() => {});
-    // Keep failed cleanup observable to subsequent starts even when pi catches hook errors.
+    // Pi reports the failure of this hook. A second start of this same instance would fail with it.
     void retirement.catch(() => {});
     return retirement;
   };
-  pi.on('session_before_switch', () => stop(true));
-  pi.on('session_before_fork', () => stop(true));
-  pi.on('session_before_tree', () => stop(true));
-  // /reload ends the old extension with session_shutdown alone. A quit, or a cleanup with no reason, has no next
-  // session to show a deferred count; a shutdown after a before_* hook finds the route already closed.
+  // Pi emits session_shutdown for every completed switch, fork and reload. Before-hooks can be cancelled or fail
+  // before that shutdown, so they must not stop a session that is still running.
   pi.on('session_shutdown', event => {
     const reason = (event as { reason?: string } | undefined)?.reason;
-    if (reason === undefined || reason === 'quit') delete routeNoticeHolder[ROUTE_WORKERS_NOTICE];
+    if (reason === undefined || reason === 'quit') {
+      delete routeNoticeHolder[ROUTE_WORKERS_NOTICE];
+      delete startOffHolder[START_OFF];
+    }
     return stop(reason !== undefined && reason !== 'quit');
   });
   const start = async (ctx: ExtensionContext) => {
+    takeStartOff();
+    acceptStartOff = false;
     installFooter(pi, ctx);
     refused = false;
-    // A session never inherits the memory of an earlier one, even if it starts without a stop of its own: a route left
-    // over from such a session is closed here rather than kept.
+    // A route left over from an earlier session is closed here even if that session had no stop of its own. Stops and
+    // choices start fresh because pi re-creates the extension for every session switch.
     closeRoute();
     routeEnded = false;
     routeFailureShown = false;
-    modeBeforeOff = undefined;
-    const offDuringSwitch = stopsAtStop !== undefined && stops > stopsAtStop;
-    stopsAtStop = undefined;
-    if (!offDuringSwitch) setHalted(false, ctx);
     const token = lifecycle;
+    let failedStart = false;
     // The startup finishes at the head of the mode-command queue: a command issued while the sandbox starts — a parent
     // off, a typed /hiraishi off — runs after it, in the order it arrived, instead of failing with "sandbox changing".
     const startup = (async () => {
@@ -460,6 +490,7 @@ export default function hiraishi(pi: ExtensionAPI) {
       // signal that survives into the child process; in-process children are made with `delegated` already set.
       const delegated = callerStarted();
       const config = await resolveGrants(ctx, baseline);
+      if (token !== lifecycle) return;
       // A log the sandbox could read or rewrite is not a record of what happened. Only a session that has one is
       // checked: with --no-session there is no log to protect.
       if (sessionLog !== undefined) {
@@ -476,18 +507,12 @@ export default function hiraishi(pi: ExtensionAPI) {
       hostCommands = config.hostCommands ?? [];
       // The route to the parent is connected before the sandbox starts, so a first state that is off starts the session
       // off and the network never opens even for a moment.
-      let startMode = config.networkMode;
-      if (offDuringSwitch) {
-        // An off typed after the old session stopped must survive this same-instance /tree start.
-        applyOff(ctx, 'user', config.networkMode);
-        startMode = 'off';
-        records.grant('network-mode', 'off', { command: 'off', stopped: 0 });
-      }
+      change({ type: 'configured', settings: { mode: config.networkMode, ceiling: config.maxNetworkMode } }, ctx);
       const route = receivedRoute;
       if (route) {
         const opened = await connectRoute(route, {
-          onState: state => { if (token === lifecycle) handleParentState(state, ctx); },
-          onDisconnect: () => { if (token === lifecycle) handleRouteDisconnect(); },
+          onState: state => { if (token === lifecycle && !failedStart) handleParentState(state, ctx); },
+          onDisconnect: () => { if (token === lifecycle && !failedStart) handleRouteDisconnect(ctx); },
         });
         if (token !== lifecycle) { opened?.connection.close(); return; }
         if (opened) {
@@ -495,37 +520,42 @@ export default function hiraishi(pi: ExtensionAPI) {
           routeStatus = 'connected';
           records.grant('route-connect', 'parent');
           received = opened.first.instructions;
+          parentPending = opened.first.pending;
           parentStateHeard().set(route.token, opened.first);
           parentOffStops = opened.first.off ? opened.first.stops : -1;
           if (opened.first.off) {
             // The same processing as a /hiraishi off typed here, except that the mode starts off instead of changing.
-            applyOff(ctx, 'parent', config.networkMode);
-            startMode = 'off';
+            applyOff(ctx, 'parent');
             records.grant('network-mode', 'off', { command: 'off', via: 'parent', stopped: 0 });
           }
         } else {
           // A route was passed but did not connect: the last whole state wins over the argv it started with.
           records.grant('route-absent', 'parent');
           const remembered = parentStateHeard().get(route.token);
-          if (remembered) received = remembered.instructions;
+          if (remembered) {
+            received = remembered.instructions;
+            parentPending = remembered.pending;
+          }
           let notice = 'Hiraishi: 親との経路につなげませんでした。経路なしで起動します。親の off と後から打たれた指示は届きません。';
           if (remembered?.off) {
             parentOffStops = remembered.stops;
-            applyOff(ctx, 'parent', config.networkMode);
-            startMode = 'off';
+            applyOff(ctx, 'parent');
             records.grant('network-mode', 'off', { command: 'off', via: 'parent', stopped: 0 });
             notice = 'Hiraishi: 親との経路につなげませんでした。親が off だったため、このセッションも off で起動します。戻すには pi を再起動してください。';
           }
           routeWarning(ctx, notice);
+          if (remembered?.pending) routeWarning(ctx, parentPendingWarning);
         }
       }
       const active = new SandboxSession(canonicalPath(ctx.cwd), configPath, config, getAgentDir(), delegated, config.maxNetworkMode);
       active.onDenial = denial => noteRefusal(records, request, active, denial);
       session = active;
-      await active.start(startMode);
-      records.session('start', active.mode, active.ceilingMode);
+      await active.start(effectiveMode(control));
+      if (token !== lifecycle) return;
+      recordSessionStart(active);
     } catch (e) {
       if (token !== lifecycle) return;
+      failedStart = true;
       // A session that failed to start holds no route: close it so the parent does not list the child as connected.
       const client = routeClient;
       routeClient = undefined;
@@ -534,27 +564,33 @@ export default function hiraishi(pi: ExtensionAPI) {
       // A removed setting and a log the sandbox could rewrite both end the session instead of leaving tools unarmed.
       if (e instanceof ObsoleteSettingError || e instanceof SessionLogError) refused = true;
       error = String((e as Error).message);
-      ctx.ui.notify(`Hiraishi unavailable: ${error}`, 'error');
+      notify(ctx, `Hiraishi unavailable: ${error}`, 'error');
       if (refused && !ctx.hasUI) {
         // Only a refused permission request ends the process; other startup failures keep the session with tools unavailable.
-        console.error(`Hiraishi unavailable: ${error}`);
         ctx.shutdown();
         return;
       }
     }
-    if (token === lifecycle) display(ctx);
+    if (token === lifecycle) {
+      display(ctx);
+    }
     })();
-    commandQueue = commandQueue.then(() => startup, () => startup).then(() => {}, () => {});
+    startGate.startup = startup;
+    startGate.resolve(startup.then(() => {}, () => {}));
     await startup;
-    // start itself is not in this queue; only startup is. Keep waiting while commands add a new tail.
     let seen: Promise<void> | undefined;
     while (seen !== commandQueue) { seen = commandQueue; await seen; }
-    // /tree clears the chat after this hook returns, so the notice goes out on the next turn, not into the old screen.
-    setTimeout(() => { if (token === lifecycle) showRouteNotice(ctx); }, 0);
+    setTimeout(() => {
+      try {
+        if (token !== lifecycle) return;
+        if (startOffNotice && isStopped(control) && !failedStart) ctx.ui.notify('Hiraishi: off にしました。off のまま始まります。', 'info');
+        showRouteNotice(ctx);
+      } catch {}
+    }, 0);
   };
   pi.on('input', (event, ctx) => {
     capture.input(event, ctx.mode, callerStarted(), ctx.sessionManager.getBranch().length);
-    showRouteNotice(ctx);
+    publish(ctx);
   });
   // The user message is saved before the reply starts, so its instruction is paired with it then. A run that ends with
   // nothing queued settles what never became a message.
@@ -577,94 +613,199 @@ export default function hiraishi(pi: ExtensionAPI) {
   pi.on('message_start', (event, ctx) => { if (event.message.role === 'assistant') flushInstructions(ctx, false); });
   pi.on('agent_end', (_event, ctx) => flushInstructions(ctx, !ctx.hasPendingMessages()));
   pi.on('session_start', (_event, ctx) => start(ctx));
-  pi.on('session_tree', (_event, ctx) => { capture.forget(); return start(ctx); });
+  pi.on('session_tree', (_event, ctx) => {
+    capture.forget();
+    change({ type: 'moved' }, ctx);
+    moving += 1;
+    bridge.reset();
+    const workers = routeServer?.children().filter(worker => worker.status === 'connected').length ?? 0;
+    if (workers > 0) routeNoticeHolder[ROUTE_WORKERS_NOTICE] = workers;
+    // Close only the parent-side route: instructions held only on the left branch must not be taken from workers.
+    routeServer?.close();
+    routeServer = undefined;
+    const token = lifecycle;
+    return enqueueCommand(async () => {
+      const active = session;
+      if (token !== lifecycle) return;
+      if (!active) {
+        moving -= 1;
+        // Shown after pi clears the screen, like the notices below.
+        setTimeout(() => { try { if (token === lifecycle) notify(ctx, `Hiraishi unavailable: ${error}`, 'error'); } catch {} }, 0);
+        return;
+      }
+      const replace = active.status === 'ready';
+      let failure: string | undefined = replace ? undefined : `Hiraishi unavailable: ${active.failureReason}`;
+      let childNotice: string | undefined;
+      try {
+        // Either side may fail or stall; neither may prevent the other from starting or finishing.
+        const ending = replace ? active.stop() : Promise.resolve();
+        const closing = children.stop();
+        const [closed, ended] = await Promise.allSettled([closing, ending]);
+        if (token !== lifecycle) return;
+        if (replace) recordSessionEnd(active);
+        const childFailure = closed.status === 'rejected' ? closed.reason as Error : closed.value.failure;
+        if (childFailure) childNotice = `Hiraishi: stopping a child sandbox failed: ${childFailure.message}`;
+        if (ended.status === 'rejected') throw ended.reason;
+        if (replace) {
+          routeFailureShown = false;
+          const moved = new SandboxSession(active.cwd, configPath, active.config, getAgentDir(), active.delegated, active.ceilingMode);
+          moved.onDenial = denial => noteRefusal(records, request, moved, denial);
+          session = moved;
+          await moved.start(effectiveMode(control));
+          if (token !== lifecycle) return;
+          recordSessionStart(moved);
+        }
+      } catch (error) { failure ??= `Hiraishi unavailable: ${(error as Error).message}`; }
+      if (token !== lifecycle) return;
+      moving -= 1;
+      display(ctx);
+      // Pi clears this screen after the hook returns, so the notice waits for the next turn.
+      setTimeout(() => {
+        try {
+          if (token !== lifecycle) return;
+          if (childNotice !== undefined) notify(ctx, childNotice, 'error');
+          if (failure !== undefined) notify(ctx, failure, 'error');
+          showRouteNotice(ctx);
+          if (moving === 0 && isStopped(control) && session?.status === 'ready') routeWarning(ctx, heldByParent(control)
+            ? `Hiraishi: off のまま移動しました。${parentOffRecovery()}`
+            : 'Hiraishi: off のまま移動しました。戻すには /hiraishi on を打ってください。');
+        } catch {}
+      }, 0);
+    });
+  });
 
-  // Mode-changing commands run one at a time, in the order they arrived: an off that arrives while an on is still
-  // switching waits its turn instead of failing with "sandbox changing" and leaving the network open. The immediate
-  // part of an off (halted, stops, stopRuns) happens at issue time, without waiting in line. A command that was still
-  // waiting when the session switched does not reach the next session.
-  let commandQueue: Promise<void> = Promise.resolve();
+  // The queue head is the one startup gate: start resolves it with its startup, and stop releases it if no start began.
+  const startGate = {} as { promise: Promise<void>; resolve: (startup: Promise<void>) => void; startup?: Promise<void> };
+  startGate.promise = new Promise(resolve => { startGate.resolve = resolve; });
+  let commandQueue = startGate.promise;
   const enqueueCommand = (work: () => Promise<void>): Promise<void> => {
     const mine = commandQueue.then(work);
     commandQueue = mine.then(() => {}, () => {});
     return mine;
   };
-  const issueModeCommand = (request: { arg: string; command: 'off' | 'on' | undefined; via: 'user' | 'parent' }, ctx: ExtensionContext): Promise<void> => {
+  const issueModeCommand = (arg: 'off' | Choice, via: 'user' | 'parent', ctx: ExtensionContext): Promise<void> => {
+    if (arg === 'off' && acceptStartOff) {
+      startOffHolder[START_OFF] = (startOffHolder[START_OFF] ?? 0) + 1;
+      control = next(control, { type: 'off', by: 'user' });
+      bridge.stopRuns();
+      return Promise.resolve();
+    }
+    const beforeStart = startGate.startup === undefined;
+    if (beforeStart) takeStartOff();
     const token = lifecycle;
-    // Off stops the host operations first, before anything that can fail or wait, and keeps new ones from starting.
-    if (request.arg === 'off') applyOff(ctx, request.via, undefined);
-    // A command may lift the stop only if no off was issued after it: an on that finishes after a later off must not.
-    const stopsAtIssue = stops;
-    return enqueueCommand(async () => {
+    if (arg === 'off') applyOff(ctx, via);
+    const stopsAtIssue = control.stops;
+    if (arg !== 'off') change({ type: 'choose', choice: arg }, ctx);
+    const record = addModeRecord(arg === 'on' ? resumeMode(control) : arg, {
+      ...(arg === 'off' || arg === 'on' ? { command: arg } : {}),
+      ...(via === 'parent' ? { via: 'parent' } : {}),
+      stopped: 0,
+    });
+    const done = enqueueCommand(async () => {
       if (token !== lifecycle) return;
       let previous: NetworkMode | undefined;
       let target: NetworkMode | undefined;
-      let stopped = 0;
       const failures: string[] = [];
-      try {
-        const active = current(ctx);
-        previous = active.mode;
-        // The one place the mode a command switches to is decided, so the screen's line and the switch cannot disagree.
-        target = request.command === 'on' ? restoreMode(previous, modeBeforeOff, active.ceilingMode) : request.arg as NetworkMode;
-        // The same judgment guards the queue wait and the last step before changeMode: an off can arrive during either.
-        const commandRefusal = (): string | undefined => {
-          if (target === 'off') return undefined;
-          if (token !== lifecycle) return 'the session changed while this command was waiting, so it does not switch the mode';
-          if (parentOff) return target === undefined
-            ? 'the parent is off, so this command does not lift the stop'
-            : `the parent is off, so this command does not switch the mode to ${target}`;
-          if (stops !== stopsAtIssue) return target === undefined
-            ? `an off was issued after this on, so host operations stay stopped (this session's ceiling is ${active.ceilingMode}, so there is no mode to restore)`
-            : `an off was issued after this command, so it does not switch the mode to ${target}`;
-          return undefined;
-        };
-        const refusal = commandRefusal();
-        if (refusal) throw new Error(refusal);
-        if (target === undefined) {
-          // With no later off and no parent off, on is still the user's word that host operations may run again.
-          setHalted(false, ctx);
-          throw new Error(`this session's ceiling is ${active.ceilingMode}, so there is no mode to restore; host operations may run again`);
-        }
-        const steps = commandSteps(request.command, target, previous);
-        if (steps.changing) ctx.ui.notify('Changing network mode stops running tools and downloads. Completed external effects cannot be undone.', 'warning');
-        // A child that fails to close is reported, but it must not leave the session open: the switch goes ahead.
-        if (steps.stopChildren) {
-          const closing = await children.stop();
-          stopped = closing.stopped;
-          if (closing.failure) failures.push(`stopping a child sandbox failed: ${closing.failure.message}`);
-        }
-        if (steps.changing) {
-          if (target !== 'off') {
-            const laterRefusal = commandRefusal();
-            if (laterRefusal) throw new Error(laterRefusal);
+      let childStopFailure: Error | undefined;
+      const recordStop = (closed: PromiseSettledResult<{ stopped: number; failure?: Error }>) => {
+        if (closed.status === 'fulfilled') {
+          record.detail.stopped = closed.value.stopped;
+          if (closed.value.failure) {
+            if (arg === 'off') failures.push(`stopping a child sandbox failed: ${closed.value.failure.message}`);
+            else childStopFailure = closed.value.failure;
           }
-          await active.changeMode(target);
-          modeBeforeOff = target === 'off' ? previous : undefined;
+        } else if (arg === 'off') failures.push(`stopping a child sandbox failed: ${(closed.reason as Error).message}`);
+        else childStopFailure = closed.reason as Error;
+      };
+      try {
+        const earlyClosing = arg === 'off' ? Promise.resolve().then(() => children.stop()) : undefined;
+        let active: ReturnType<typeof currentSession>;
+        try { active = arg === 'off' && session?.status === 'ready' ? session : currentSession(ctx); }
+        catch (error) {
+          if (earlyClosing) {
+            const [closed] = await Promise.allSettled([earlyClosing]);
+            recordStop(closed);
+          }
+          throw error;
         }
-        if (target !== 'off' && token === lifecycle && stops === stopsAtIssue) setHalted(false, ctx);
-      } catch (e) { failures.push((e as Error).message); }
-      // A run that was decided while the command waited is stopped as well.
-      if (halted) bridge.stopRuns();
-      // One record per command and none for the screen. It is written only while this is still the session that issued
-      // it: a switch during the awaits must not put the choice in the next session's log. The target is the mode in
-      // force after the command when it was reached, so a command that never reached the session is not recorded as a
-      // mode.
+        previous = active.mode;
+        if (arg === 'off') {
+          target = 'off';
+          const changing = target !== previous;
+          // A notice that throws must not keep the network open.
+          if (changing) try { ctx.ui.notify('Changing network mode stops running tools and downloads. Completed external effects cannot be undone.', 'warning'); } catch {}
+          // Either side may fail or stall; neither may prevent the other from starting or finishing.
+          const closing = earlyClosing!;
+          const switching = Promise.resolve().then(() => changing ? active.changeMode('off') : undefined);
+          const [closed, changed] = await Promise.allSettled([closing, switching]);
+          recordStop(closed);
+          if (changed.status === 'rejected') throw changed.reason;
+        } else {
+          const refusalText = (refused: 'parent-off' | 'later-off' | 'ceiling'): string => {
+            const shown = arg === 'on' ? resumeMode(control) : arg;
+            const nothing = arg === 'on' && shown === 'off';
+            if (refused === 'parent-off') return nothing
+              ? 'the parent is off, so this command does not lift the stop'
+              : `the parent is off, so this command does not switch the mode to ${shown}`;
+            if (refused === 'later-off') return nothing
+              ? `an off was issued after this on, so host operations stay stopped (this session's ceiling is ${active.ceilingMode}, so there is no mode to restore)`
+              : `an off was issued after this command, so it does not switch the mode to ${shown}`;
+            return `Network mode ${shown} exceeds this session's ceiling (${active.ceilingMode}); lower it with maxNetworkMode in the configuration`;
+          };
+          const decide = (): NetworkMode => {
+            if (token !== lifecycle) throw new Error('the session changed while this command was waiting, so it does not switch the mode');
+            const decision = turn(control, { choice: arg, stops: stopsAtIssue });
+            if ('refused' in decision) throw new Error(refusalText(decision.refused));
+            record.target = decision.mode;
+            if (arg === 'on' && decision.mode === 'off') {
+              change({ type: 'lifted', stops: stopsAtIssue }, ctx);
+              throw new Error(`this session's ceiling is ${active.ceilingMode}, so there is no mode to restore; host operations may run again`);
+            }
+            return decision.mode;
+          };
+          target = decide();
+          let changing = target !== previous;
+          if (changing) {
+            ctx.ui.notify('Changing network mode stops running tools and downloads. Completed external effects cannot be undone.', 'warning');
+            // A child that cannot be closed does not block the mode switch; its failure is reported after the switch.
+            const [closing] = await Promise.allSettled([children.stop()]);
+            recordStop(closing);
+            target = decide();
+            changing = target !== previous;
+          }
+          if (changing) await active.changeMode(target);
+          if (token === lifecycle) change({ type: 'lifted', stops: stopsAtIssue }, ctx);
+        }
+      } catch (error) {
+        failures.push((error as Error).message);
+      }
+      if (isStopped(control)) bridge.stopRuns();
+      if (failures.length) {
+        if (childStopFailure) failures.unshift(`stopping a child sandbox failed: ${childStopFailure.message}`);
+        record.detail.failed = true;
+      } else if (childStopFailure) record.detail.childStopFailed = true;
+      writeModeRecord(record);
       if (token === lifecycle) {
-        records.grant('network-mode', target ?? previous ?? (isNetworkMode(request.arg) ? request.arg : 'unknown'), {
-          ...(request.command ? { command: request.command } : {}),
-          ...(request.via === 'parent' ? { via: 'parent' } : {}),
-          stopped, ...(failures.length ? { failed: true } : {}),
-        });
-        if (failures.length) ctx.ui.notify(`Hiraishi: ${failures.join('; ')}`, 'error');
+        if (failures.length) notify(ctx, `Hiraishi: ${failures.join('; ')}`, 'error');
+        else if (childStopFailure) notify(ctx, `Hiraishi: 通信は ${target} ですが、子のサンドボックスを止められませんでした: ${childStopFailure.message}`, 'warning');
         display(ctx);
       }
     });
+    if (beforeStart) {
+      if (arg === 'off') {
+        startOffNotice = false;
+        ctx.ui.notify('Hiraishi: off にしました。off のまま始まります。', 'info');
+      }
+      return Promise.resolve();
+    }
+    return done;
   };
-  const issueParentOff = (ctx: ExtensionContext) => { void issueModeCommand({ arg: 'off', command: 'off', via: 'parent' }, ctx); };
+  const issueParentOff = (ctx: ExtensionContext) => { void issueModeCommand('off', 'parent', ctx); };
   // A state from the parent replaces the instructions this session holds, and an off in it is processed like a
   // /hiraishi off typed here. An on lifts only the prohibition: the session stays off until its own user types on.
   const handleParentState = (state: RouteState, ctx: ExtensionContext) => {
     received = state.instructions;
+    parentPending = state.pending;
     if (receivedRoute) parentStateHeard().set(receivedRoute.token, state);
     if (state.off) {
       if (state.stops === parentOffStops) return;
@@ -674,24 +815,24 @@ export default function hiraishi(pi: ExtensionAPI) {
       issueParentOff(ctx);
       return;
     }
-    if (!parentOff) return;
-    parentOff = false;
-    if (halted || session?.mode === 'off') {
-      const restore = session ? restoreMode(session.mode, modeBeforeOff, session.ceilingMode) : undefined;
-      ctx.ui.notify(restore
-        ? 'Hiraishi: 親のセッションは on になりました。このセッションは off のままです。/hiraishi on で元のモードに戻せます。'
-        : 'Hiraishi: 親のセッションは on になりました。このセッションは off のままです。戻るモードがないため、戻すにはこの作業者を起動し直してください。', 'info');
-    }
+    if (!heldByParent(control)) return;
+    change({ type: 'parent-on' }, ctx);
+    const restore = session ? shownRestoreMode() : undefined;
+    ctx.ui.notify(restore
+      ? 'Hiraishi: 親のセッションは on になりました。このセッションは off のままです。/hiraishi on で元のモードに戻せます。'
+      : 'Hiraishi: 親のセッションは on になりました。このセッションは off のままです。戻るモードがないため、戻すにはこの作業者を起動し直してください。', 'info');
   };
   // A closed connection changes nothing: the session keeps the state it had when the connection closed, and a
   // prohibition that was in force stays in force.
-  const handleRouteDisconnect = () => {
+  const handleRouteDisconnect = (ctx: ExtensionContext) => {
     routeStatus = 'disconnected';
-    records.grant('route-disconnect', 'parent');
+    records.grant('route-disconnect', 'parent', parentPending ? { pending: true } : undefined);
+    if (parentPending) routeWarning(ctx, parentPendingWarning);
   };
 
   // `/hiraishi` and its older name `/hiraishi-network` are one command: the same screen, the same mode names, and the
-  // off/on pair. A mode name goes through changeMode, which owns the ceiling; `on` restores the mode the last off left.
+  // off/on pair. A mode name goes through changeMode, which owns the ceiling; `on` restores the last mode selected,
+  // including a widening choice whose switch was interrupted by off.
   const networkCommand = async (args: string, ctx: ExtensionContext) => {
     const arg = args.trim();
     if (!arg) {
@@ -699,7 +840,7 @@ export default function hiraishi(pi: ExtensionAPI) {
         const active = current(ctx);
         const held = instructions(ctx);
         const source = callerStarted() ? '親から受け取ったもの' : 'このプロセスで打ったもの';
-        ctx.ui.notify(`${request.screen(active, restoreMode(active.mode, modeBeforeOff, active.ceilingMode))}\n利用者の指示: ${held.items.length} 件(${source}${held.omitted ? `、古い ${held.omitted} 件は省略` : ''})`, 'info');
+        ctx.ui.notify(`${request.screen(active, active.mode === 'off' ? shownRestoreMode() : active.mode)}\n利用者の指示: ${held.items.length} 件(${source}${held.omitted ? `、古い ${held.omitted} 件は省略` : ''})`, 'info');
       } catch (e) { ctx.ui.notify(`Hiraishi: ${(e as Error).message}`, 'error'); }
       return;
     }
@@ -708,19 +849,16 @@ export default function hiraishi(pi: ExtensionAPI) {
       try { ctx.ui.notify(await request.revoke(revoking[1] ?? ''), 'info'); } catch (e) { ctx.ui.notify(`Hiraishi: ${(e as Error).message}`, 'error'); }
       return;
     }
-    const command = arg === 'off' || arg === 'on' ? arg : undefined;
-    if (!command && !isNetworkMode(arg)) { ctx.ui.notify('Choose off, on, allowlist, http-get, http-all, or revoke <name>.', 'error'); return; }
+    if (arg !== 'off' && arg !== 'on' && !isNetworkMode(arg)) { notify(ctx, 'Choose off, on, allowlist, http-get, http-all, or revoke <name>.', 'error'); return; }
     // While the parent is off, this session cannot reopen itself: on and the mode names are refused with the reason,
     // and off still passes. The refusal is recorded: it is an attempt by whatever types into this session's tab.
-    if (parentOff && arg !== 'off') {
+    if (heldByParent(control) && arg !== 'off') {
       records.denial('network-mode', arg, 'parent-off');
       // While the route is connected the parent can still turn on; once it is cut, waiting would wait forever.
-      ctx.ui.notify(routeStatus === 'connected'
-        ? 'Hiraishi: 親のセッションが off の間は、/hiraishi on とモード名は断られます。親が on になるまで待ってください。'
-        : 'Hiraishi: 親との経路につながっていないので、この作業者では戻せません。戻すには pi を再起動してください。', 'error');
+      notify(ctx, `Hiraishi: ${parentOffRecovery()}`, 'error');
       return;
     }
-    await issueModeCommand({ arg, command, via: 'user' }, ctx);
+    await issueModeCommand(arg as 'off' | Choice, 'user', ctx);
   };
   pi.registerCommand('hiraishi', {
     description: 'Show this session network mode, its grants, the auditor quota and the dictionary of host operations; stop or restore all network access with /hiraishi off and /hiraishi on; remove a host operation from the dictionary with /hiraishi revoke <name>. Mode names are accepted too. Human command only.',
