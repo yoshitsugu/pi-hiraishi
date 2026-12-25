@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { chmodSync, existsSync, mkdtempSync, mkdirSync, readdirSync, readlinkSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
-import { runtimePolicy as buildRuntimePolicy, normalizeHost, networkVerdict, networkRefusalReport, networkDenialActions, NETWORK_DENIAL_GUIDANCE, SUBAGENT_NETWORK_DENIAL_GUIDANCE, INHERITED_LIST_LIMIT, validateConfig, parseJsonc, parseGrants, ceilingViolations, ceilingOf, configuredNetwork, exceedsNetworkCeiling, mergeGrants, networkRank, expand, restrictGrants, validateWorkspace, sandboxPaths, linkHomeGrants, startedByCaller, storeGrant, grantKey, SandboxPathError, ObsoleteSettingError, type HostCommand } from './policy.ts';
+import { chmodSync, existsSync, mkdtempSync, mkdirSync, readdirSync, readlinkSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { runtimePolicy as buildRuntimePolicy, normalizeHost, networkVerdict, networkRefusalReport, networkDenialActions, NETWORK_DENIAL_GUIDANCE, SUBAGENT_NETWORK_DENIAL_GUIDANCE, INHERITED_LIST_LIMIT, validateConfig, parseJsonc, parseGrants, ceilingViolations, ceilingOf, configuredNetwork, exceedsNetworkCeiling, mergeGrants, networkRank, expand, restrictGrants, validateWorkspace, sandboxPaths, linkHomeGrants, startedByCaller, storeGrant, grantKey, isLoadedFrom, SandboxPathError, ObsoleteSettingError, type HostCommand } from './policy.ts';
 
 // The runner always hands runtimePolicy the sets the session built; a policy test builds them the same way, from the same
 // input, so what is asserted about the SRT policy is what a session would launch.
@@ -984,4 +984,24 @@ test('the definitions a parent refused travel only in {grants}, as sha256 hashes
   for (const bad of ['x', ['A'.repeat(64)], ['a'.repeat(63)], Array.from({ length: 101 }, (_, i) => i.toString(16).padStart(64, '0'))])
     assert.throws(() => parseGrants(JSON.stringify({ refusedDefinitions: bad })), /refusedDefinitions/, JSON.stringify(bad).slice(0, 40));
   assert.throws(() => validateConfig({ refusedDefinitions: [hash] }), /unknown setting/);
+});
+
+test('a tool belongs to the file its source path leads to, and keeps belonging when an update moves the link or the file', () => {
+  const root = realpathSync(mkdtempSync('/tmp/hiraishi-loaded-from-'));
+  try {
+    const file = `${root}/v1.ts`, link = `${root}/current.ts`, other = `${root}/v2.ts`;
+    writeFileSync(file, ''); writeFileSync(other, ''); symlinkSync(file, link);
+    assert.equal(isLoadedFrom(link, file), true);
+    assert.equal(isLoadedFrom(other, file), false);
+    assert.equal(isLoadedFrom('<inline>', file), false);
+    symlinkSync(other, `${root}/next`); renameSync(`${root}/next`, link);
+    assert.equal(isLoadedFrom(link, file), true, 'the link now leads to the next version');
+    const late = `${root}/late.ts`; symlinkSync(other, late);
+    assert.equal(isLoadedFrom(late, file), false);
+    rmSync(late); symlinkSync(file, late);
+    assert.equal(isLoadedFrom(late, file), true, 'a path that led elsewhere is asked again');
+    rmSync(file);
+    assert.equal(isLoadedFrom(link, file), true);
+    assert.equal(isLoadedFrom(file, file), true);
+  } finally { rmSync(root, { recursive: true, force: true }); }
 });

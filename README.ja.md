@@ -15,7 +15,7 @@
 
 ## インストール
 
-必要なもの：Linux（x86-64またはARM64）、Node.js 22.19以上、pi 1.4.x、bubblewrap、socat、ripgrep。ユーザー名前空間を使える環境で動作します。SRTは0.0.81に固定しています。
+必要なもの：Linux（x86-64またはARM64）、Node.js 22.19以上、pi 1.11.x、bubblewrap、socat、ripgrep。ユーザー名前空間を使える環境で動作します。SRTは0.0.81に固定しています。
 
 ```sh
 pi install git:github.com/yoshitsugu/pi-hiraishi
@@ -63,7 +63,7 @@ pi install git:github.com/yoshitsugu/pi-hiraishi
 
 ## ツール
 
-`read`、`write`、`edit`、`bash`と`!` / `!!`コマンドは、同じサンドボックスで動きます。
+`read`、`write`、`edit`、`bash`と`!` / `!!`コマンドは、同じサンドボックスで動きます。`read`と`edit`は、書かれた名前のファイルだけを開きます。サンドボックスの中からは「無いファイル」と「隠されたファイル」を区別できない場合があるため、似た綴り（アクセント、引用符、Unicodeの空白）を探すpiの機能は働きません。
 未対応のカスタムツールは拒否します。
 
 - ファイル操作は1ファイル32 MiBまでです。

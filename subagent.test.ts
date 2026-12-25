@@ -2,10 +2,13 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtempSync, mkdirSync, rmSync, symlinkSync } from 'node:fs';
 import { installSubagent, runSubagent as executeSubagent } from './subagent.ts';
+import { installRequest, REQUEST_TOOL } from './request.ts';
+import { SandboxSession } from './session.ts';
 import { Records } from './records.ts';
 import type { OpenSubagentSandbox } from './subagent-sandbox.ts';
 import { ceilingOf, expand, validateConfig, type NetworkMode, type SessionNetwork } from './policy.ts';
 import type { ExtensionAPI, ExtensionToolContext } from '@earendil-works/pi-coding-agent';
+import { throughPi } from './pipeline-fixture.ts';
 
 const open: OpenSubagentSandbox = async ctx => ({ executeTool: (...args) => ctx.executeTool(...args), close: async () => {} });
 const network = (mode: NetworkMode, max: NetworkMode): SessionNetwork => ({ mode, max });
@@ -37,6 +40,16 @@ function harness(outputs: unknown[]) {
     },
   } as unknown as ExtensionToolContext;
   return { ctx, requests, forwarded, model };
+}
+
+function registered(h: ReturnType<typeof harness>, sandbox: OpenSubagentSandbox = open) {
+  const tools = new Map<string, any>();
+  const pi = {
+    registerTool: (tool: any) => { tools.set(tool.name, { ...tool, sourceInfo: { source: 'extension', path: '/repo/hiraishi.ts' } }); },
+    getAllTools: () => [...tools.values(), { name: 'read', sourceInfo: { source: 'extension', path: '/repo/hiraishi.ts' } }],
+  } as unknown as ExtensionAPI;
+  installSubagent(pi, () => () => true, sandbox, wide);
+  return tools.get('hiraishi_subagent');
 }
 
 test('review uses an independent conversation, reads and runs commands through parent tools, with the workspace read-only', async () => {
@@ -395,6 +408,37 @@ test('a work child with the request tool reads a network refusal itself and may 
   assert.doesNotMatch(review.requests[0]!.context.systemPrompt, /hiraishi_request/);
 });
 
+test('a work child continues after hiraishi_request drops optional nulls', async () => {
+  const session = new SandboxSession('/project', '/tmp/hiraishi-subagent-request-config', validateConfig({
+    networkMode: 'allowlist', network: { allow: ['docs.invalid'] },
+  }), '/tmp', true);
+  (session as unknown as { state: string }).state = 'ready';
+  session.mode = 'allowlist';
+  const tools = new Map<string, any>();
+  const sourceInfo = { source: 'extension', path: '/repo/hiraishi.ts' };
+  const pi = {
+    registerTool: (tool: any) => { tools.set(tool.name, { ...tool, sourceInfo }); },
+    getAllTools: () => [...tools.values(), { name: 'read', sourceInfo }],
+  } as unknown as ExtensionAPI;
+  installRequest(pi, { session: () => session });
+  const definition = tools.get(REQUEST_TOOL);
+  const h = harness([
+    response([call(REQUEST_TOOL, { effect: 'get docs.invalid', reason: 'read', minutes: null, extendMinutes: null, addHosts: null, definition: null, args: null })], 'toolUse'),
+    response([text('Done.')]),
+  ]);
+  (h.ctx.tools as unknown[]).push({ name: REQUEST_TOOL, description: definition.description, parameters: definition.parameters });
+  h.ctx.executeTool = (async (name: string, args: unknown, options: unknown) => {
+    h.forwarded.push({ name, args, options });
+    assert.equal(name, REQUEST_TOOL);
+    return throughPi(definition, h.ctx, args);
+  }) as any;
+  const result = await runSubagent({ task: 'Read docs.', mode: 'work' }, h.ctx, () => true);
+  assert.equal(result.details.status, 'complete', JSON.stringify(result));
+  assert.equal(h.requests.length, 2);
+  assert.deepEqual(h.forwarded.map(entry => entry.name), [REQUEST_TOOL]);
+  assert.match(h.requests[1]!.context.messages.at(-1).content[0].text, /already admits/);
+});
+
 test('a refused command that exits non-zero still comes back to a work child, and a request only the caller can resolve ends the run as blocked', async () => {
   const h = harness([
     response([call('bash', { command: 'curl https://docs.invalid/' })], 'toolUse'),
@@ -430,21 +474,27 @@ test('permission dialog shows normalized grants before a bounded single-line rea
   const h = harness([response([text('Done.')])]);
   h.ctx.hasUI = true;
   const { homedir } = await import('node:os');
-  h.ctx.ui = { select: async (title: string) => {
-    assert.match(title, /^Subagent permissions\nNetwork: http-all\nRead: /);
-    assert(title.includes(`${homedir()}/reference`));
-    assert.equal(title.split('\n').length, 6);
-    assert(!title.includes('\x1b'));
-    assert(!title.includes('\u009b'));
-    assert(title.includes('\\u{9b}'));
-    assert(!title.includes('\u202e'));
-    assert(title.split('Reason: ')[1]!.length <= 200);
+  const dialogs: { title: string; options?: { blockedKind?: string } }[] = [];
+  h.ctx.ui = { select: async (title: string, _choices: string[], options?: { blockedKind?: string }) => {
+    dialogs.push({ title, options });
     return 'Allow requested permissions';
   } } as any;
   const result = await runSubagent({ task: 'Review.', permissions: { approval: 'user', networkMode: 'http-all', readOnly: ['~/reference', '/reference/\u009b31m'], reason: '\x1b[2J\nNetwork: off\n\u202e' + '\n'.repeat(3900) } }, h.ctx, () => true);
   assert.equal(result.details.status, 'complete');
+  assert.equal(dialogs.length, 1);
+  const { title, options } = dialogs[0]!;
+  assert.equal(options?.blockedKind, 'permission');
+  assert.match(title, /^Subagent permissions\nNetwork: http-all\nRead: /);
+  assert(title.includes(`${homedir()}/reference`));
+  assert.equal(title.split('\n').length, 6);
+  assert(!title.includes('\x1b'));
+  assert(!title.includes('\u009b'));
+  assert(title.includes('\\u{9b}'));
+  assert(!title.includes('\u202e'));
+  assert(title.split('Reason: ')[1]!.length <= 200);
   const tooLarge = await runSubagent({ task: 'Review.', permissions: { approval: 'user', readOnly: ['/' + 'a'.repeat(1100)], reason: 'Large grant' } }, h.ctx, () => true);
   assert.equal(tooLarge.details.status, 'blocked');
+  assert.equal(dialogs.length, 1);
 });
 
 test('user choice does not consume the subagent execution timeout', async t => {
@@ -636,6 +686,61 @@ test('a directory swapped for a symlink while the permission dialog is open is r
   rmSync(root, { recursive: true, force: true });
 });
 
+test('hiraishi_subagent refuses meaning-changing conversions before starting a child', async t => {
+  const cases: { name: string; input: unknown; error: string }[] = [
+    { name: 'a fractional integer number', input: { task: 'Review.', timeoutSeconds: 1.5 }, error: 'Invalid timeoutSeconds: expected an integer' },
+    { name: 'a fractional integer string', input: { task: 'Review.', timeoutSeconds: '1.5' }, error: 'Invalid timeoutSeconds: expected an integer' },
+    { name: 'a word for a number', input: { task: 'Review.', timeoutSeconds: 'true' }, error: 'Invalid timeoutSeconds: expected an integer' },
+    { name: 'a boolean for a number', input: { task: 'Review.', timeoutSeconds: true }, error: 'Invalid timeoutSeconds: expected an integer' },
+    { name: 'a single readOnly value', input: { task: 'Review.', permissions: { readOnly: '/reference', reason: 'Docs' } }, error: 'Invalid permissions.readOnly: expected an array' },
+    { name: 'a single readWrite value', input: { task: 'Review.', permissions: { readWrite: '/cache', reason: 'Docs' } }, error: 'Invalid permissions.readWrite: expected an array' },
+    { name: 'a single denyRead value', input: { task: 'Review.', permissions: { denyRead: '/secret', reason: 'Docs' } }, error: 'Invalid permissions.denyRead: expected an array' },
+    { name: 'null in a required root field', input: { task: null }, error: 'Invalid task: expected a string, not null' },
+    { name: 'null in a required nested field', input: { task: 'Review.', model: { provider: null, id: 'model' } }, error: 'Invalid model.provider: expected a string, not null' },
+    { name: 'null in a required permissions field', input: { task: 'Review.', permissions: { reason: null } }, error: 'Invalid permissions.reason: expected a string, not null' },
+    { name: 'null in an array item', input: { task: 'Review.', permissions: { readOnly: [null], reason: 'Docs' } }, error: 'Invalid permissions.readOnly.0: expected a string, not null' },
+  ];
+  for (const item of cases) await t.test(item.name, async () => {
+    const h = harness([]);
+    let opened = 0;
+    const definition = registered(h, async ctx => { opened++; return { executeTool: ctx.executeTool, close: async () => {} }; });
+    const outcome = await throughPi(definition, h.ctx, item.input);
+    assert.equal(outcome.isError, true, JSON.stringify(outcome));
+    assert.ok(outcome.result.content[0].text.includes(item.error), outcome.result.content[0].text);
+    assert.equal(h.requests.length, 0, 'the child model is not called');
+    assert.equal(opened, 0, 'the child sandbox is not opened');
+  });
+  await t.test('broken JSON keeps the pi validation error', async () => {
+    const h = harness([]);
+    const definition = registered(h);
+    const outcome = await throughPi(definition, h.ctx, {}, 'Unexpected token } in JSON');
+    assert.equal(outcome.isError, true);
+    assert.equal(outcome.result.content[0].text, 'Invalid arguments for tool "hiraishi_subagent": Unexpected token } in JSON');
+    assert.equal(h.requests.length, 0);
+  });
+});
+
+test('hiraishi_subagent runs a child with the values pi converted', async () => {
+  const direct = harness([response([text('Done.')])]);
+  const piped = harness([response([text('Done.')])]);
+  const directGrants: unknown[] = [];
+  const pipedGrants: unknown[] = [];
+  const directSandbox: OpenSubagentSandbox = async (ctx, permissions) => { directGrants.push(permissions); return { executeTool: ctx.executeTool, close: async () => {} }; };
+  const pipedSandbox: OpenSubagentSandbox = async (ctx, permissions) => { pipedGrants.push(permissions); return { executeTool: ctx.executeTool, close: async () => {} }; };
+  const expected = await executeSubagent({ task: '42', mode: 'work', timeoutSeconds: 300, permissions: { networkMode: 'http-get', reason: 'Docs' } }, direct.ctx, () => true, undefined, directSandbox, wide);
+  const definition = registered(piped, pipedSandbox);
+  const outcome = await throughPi(definition, piped.ctx, {
+    task: 42, mode: 'work', timeoutSeconds: '300', model: null,
+    permissions: { networkMode: 'http-get', reason: 'Docs', readOnly: null, readWrite: null, denyRead: null, workspace: null, approval: null },
+  });
+  assert.equal(outcome.isError, false, JSON.stringify(outcome));
+  assert.deepEqual(outcome.result.content, expected.content);
+  assert.deepEqual(outcome.result.details, expected.details);
+  const sent = (h: typeof direct) => h.requests[0]!.context.messages.map(({ role, content }: any) => ({ role, content }));
+  assert.deepEqual(sent(piped), sent(direct));
+  assert.deepEqual(pipedGrants, directGrants);
+});
+
 test('the registered tool accepts the same child request shape a host-launched child test uses', async () => {
   // The shape the integration test sends: a task, a mode and permissions with a reason.
   const entries: Record<string, any>[] = [];
@@ -649,10 +754,15 @@ test('the registered tool accepts the same child request shape a host-launched c
   const h = harness([response([call('bash', { command: 'curl -sS https://example.com' })], 'toolUse'), response([text('Done.')])]);
   h.ctx.hasUI = true;
   h.ctx.ui = { select: async () => 'Allow requested permissions' } as any;
-  const sandbox = async (ctx: ExtensionToolContext) => ({ executeTool: ctx.executeTool, close: async () => {} });
+  let opened = 0;
+  const sandbox = async (ctx: ExtensionToolContext) => { opened++; return { executeTool: ctx.executeTool, close: async () => {} }; };
   installSubagent(pi, () => () => true, sandbox, wide, records);
-  const outcome = await tools.get('hiraishi_subagent').execute('call-1', { task: 'Fetch it.', mode: 'work', permissions: { networkMode: 'http-get', reason: 'Docs' } }, undefined, undefined, h.ctx);
+  const completed = await throughPi(tools.get('hiraishi_subagent'), h.ctx, { task: 'Fetch it.', mode: 'work', permissions: { networkMode: 'http-get', reason: 'Docs' } });
+  const outcome = completed.result;
+  assert.equal(completed.isError, false, JSON.stringify(outcome));
   assert.equal(outcome.details.status, 'complete', JSON.stringify(outcome.content));
   assert.equal(h.forwarded[0]!.name, 'bash');
   assert.equal(entries.filter(entry => entry.kind === 'grant').length, 1);
+
+  assert.equal(opened, 1);
 });

@@ -14,7 +14,7 @@ import { createOperations } from './tools.ts';
 import { SubagentSandboxes } from './subagent-sandbox.ts';
 import { installHostBridge, HOST_TOOL } from './host-bridge.ts';
 import { connectRoute, RouteServer, type RouteState } from './route.ts';
-import type { ExtensionAPI, ExtensionToolContext } from '@earendil-works/pi-coding-agent';
+import { createEditToolDefinition, createReadToolDefinition, SessionManager, type ExtensionAPI, type ExtensionToolContext } from '@earendil-works/pi-coding-agent';
 
 const socatPath = process.env.HIRAISHI_TEST_SOCAT;
 const dependencyErrors = SandboxManager.checkDependencies().errors.filter(e => !(socatPath && e === 'socat not installed'));
@@ -361,6 +361,19 @@ integration('pi adapters execute through SRT, refuse replacements, and reset per
     assert(f.statuses.at(-1)?.includes('off'), f.notices.join('\n'));
     assert.equal(f.handlers.get('tool_call')({ toolName: 'write' }, f.ctx), undefined);
     assert(f.handlers.get('tool_call')({ toolName: 'external-custom' }, f.ctx).block);
+    const missing = await f.nested.execute('missing', 'not-registered', {});
+    assert.equal(missing.isError, true);
+    assert.match((missing.result.content[0] as any).text, /Tool not-registered not found/);
+    let lateExecuted = false;
+    f.tools.push({ name: 'late-custom', label: 'Late custom', description: '', parameters: { type: 'object', additionalProperties: false }, execute: async () => {
+      lateExecuted = true;
+      return { content: [{ type: 'text', text: 'must not run' }], details: {} };
+    } });
+    const late = await f.nested.execute('late', 'late-custom', {});
+    assert.equal(late.isError, true);
+    assert.match((late.result.content[0] as any).text, /Hiraishi refuses unadapted tool late-custom/);
+    assert.equal(lateExecuted, false);
+    assert(f.entries.some(entry => entry.data.kind === 'denial' && entry.data.tool === 'late-custom'));
     await f.nested.execute('w', 'write', { path: 'sample', content: 'through SRT' });
     assert.equal(readFileSync(`${f.root}/project/sample`, 'utf8'), 'through SRT');
     await f.commands.get('hiraishi-network').handler('http-get', f.ctx);
@@ -418,6 +431,59 @@ integration('pi adapters execute through SRT, refuse replacements, and reset per
     await f.cleanup();
   }
 });
+integration('an extension loaded through a link keeps its tools, and another source is still refused', async () => {
+  const root = mkdtempSync('/tmp/hiraishi-linked-extension-');
+  const linked = `${root}/linked-hiraishi.ts`;
+  const other = `${root}/other.ts`;
+  symlinkSync(new URL('./hiraishi.ts', import.meta.url).pathname, linked);
+  writeFileSync(other, 'another extension');
+  let f: Awaited<ReturnType<typeof extensionFixture>> | undefined;
+  try {
+    f = await extensionFixture({ networkMode: 'off', hostCommands: [
+      { name: 'echo', path: '/bin/echo', operations: [{ name: 'run', argv: ['linked-host'] }] },
+    ] }, {}, { root, sourcePath: linked });
+    // An update moves the link before the first tool call.
+    rmSync(linked); symlinkSync(other, linked);
+    writeFileSync(`${root}/project/sample`, 'linked read');
+    const read = await f.nested.execute('linked-read', 'read', { path: 'sample' });
+    assert.equal(read.isError, false, JSON.stringify(read));
+    assert.match((read.result.content[0] as any).text, /linked read/);
+    const host = await f.nested.execute('linked-host', 'hiraishi_host', { command: 'echo', operation: 'run' });
+    assert.equal(host.isError, false, JSON.stringify(host));
+    assert.match((host.result.content[0] as any).text, /linked-host/);
+    for (const name of ['read', 'hiraishi_host']) {
+      const original = f.definitions.get(name);
+      f.definitions.set(name, { ...original, sourceInfo: { ...original.sourceInfo, path: other } });
+      assert(f.handlers.get('tool_call')({ toolName: name }, f.ctx).block, name);
+      const input = name === 'read' ? { path: 'sample' } : { command: 'echo', operation: 'run' };
+      await assert.rejects(original.execute('other-source', input, undefined, undefined, f.ctx), /replaced/);
+      f.definitions.set(name, original);
+    }
+  } finally {
+    if (f) await f.cleanup();
+    else rmSync(root, { recursive: true, force: true });
+  }
+});
+
+integration('a read or an edit of a name that is not there fails, and never moves to a file with a similar name', async () => {
+  const f = await fixture();
+  try {
+    const project = f.session.cwd, ctx = { cwd: project } as any;
+    const operations = createOperations(f.session);
+    const read = createReadToolDefinition(project, { operations: operations.read });
+    const edit = createEditToolDefinition(project, { operations: operations.edit });
+    // The names pi would try next: a decomposed accent, and a curly quote. The straight-quoted one is a link out of reach.
+    writeFileSync(`${project}/cafe\u0301.txt`, 'similar');
+    writeFileSync(`${project}/it\u2019s.txt`, 'similar');
+    symlinkSync(`${f.root}/outside/secret`, `${project}/it's.txt`);
+    for (const path of ['caf\u00e9.txt', "it's.txt"]) {
+      await assert.rejects(read.execute('read', { path }, undefined, undefined, ctx), /ENOENT/, path);
+      await assert.rejects(edit.execute('edit', { path, edits: [{ oldText: 'similar', newText: 'changed' }] }, undefined, undefined, ctx), /ENOENT/, path);
+    }
+    for (const name of ['cafe\u0301.txt', 'it\u2019s.txt']) assert.equal(readFileSync(`${project}/${name}`, 'utf8'), 'similar');
+  } finally { await f.cleanup(); }
+});
+
 integration('runner failures reject pending operations, including failures during a permission transition', async () => {
   const f=await fixture();
   try {
@@ -724,7 +790,8 @@ type FixtureEnvironment = {
 };
 type FixtureOptions = {
   hasUI?: boolean; selectAnswer?: string; errors?: string[]; autoStart?: boolean;
-  root?: string; configText?: string; environment?: FixtureEnvironment;
+  root?: string; configText?: string; environment?: FixtureEnvironment; sourcePath?: string;
+  sessionManager?: SessionManager;
 };
 
 async function extensionFixture(config: Record<string, unknown>, flags: Record<string, string> = {}, options: FixtureOptions = {}) {
@@ -755,13 +822,13 @@ async function extensionFixture(config: Record<string, unknown>, flags: Record<s
     const { NestedToolCallRunner } = await import('./node_modules/@earendil-works/pi-coding-agent/dist/core/nested-tool-calls.js');
     const { runToolCall } = await import('@earendil-works/pi-agent-core');
     const handlers = new Map<string, any>();const definitions = new Map<string, any>();const entries: any[] = [];const branch: any[] = [];const recorded: any[] = [];const commands = new Map<string, any>();const notices: string[] = [];const statuses: string[] = [];
-    const source = new URL('./hiraishi.ts', import.meta.url).pathname;
+    const source = fixtureOptions.sourcePath ?? new URL('./hiraishi.ts', import.meta.url).pathname;
     const pi = {
       on: (name: string, handler: unknown) => handlers.set(name, handler),
       registerTool: (tool: any) => definitions.set(tool.name, { ...tool, sourceInfo: { source: 'extension', path: source } }),
       getAllTools: () => [...definitions.values()],
       registerCommand: (name: string, command: unknown) => commands.set(name, command), registerFlag() {}, getFlag: (name: string) => flags[name],
-      appendEntry: (type: string, data: unknown) => { entries.push({ type, data }); const entry = { type: 'custom', customType: type, data }; branch.push(entry); recorded.push(entry); },
+      appendEntry: (type: string, data: unknown) => { entries.push({ type, data }); const entry = { type: 'custom', customType: type, data }; branch.push(entry); recorded.push(entry); fixtureOptions.sessionManager?.appendCustomEntry(type, data); },
     };
     const responses: any[] = [];
     const completions: any[] = [];
@@ -773,7 +840,7 @@ async function extensionFixture(config: Record<string, unknown>, flags: Record<s
       cwd: `${root}/project`,
       ui: { setStatus: (_key: string, text: string) => statuses.push(text), notify: (text: string) => notices.push(text), ...(fixtureOptions.hasUI ? { select: async (title: string, choices: string[]) => { selects.push({ title, choices }); return fixtureOptions.selectAnswer ?? '拒否'; } } : {}) },
       ...(fixtureOptions.hasUI ? { hasUI: true } : {}),
-      sessionManager: { getSessionFile: () => `${root}/logs/session.jsonl`, getSessionDir: () => `${root}/logs`, getBranch: () => branch, getEntries: () => recorded },
+      sessionManager: fixtureOptions.sessionManager ?? { getSessionFile: () => `${root}/logs/session.jsonl`, getSessionDir: () => `${root}/logs`, getBranch: () => branch, getEntries: () => recorded },
       mode: 'print', hasPendingMessages: () => false,
       model,
       modelRegistry: {
@@ -795,7 +862,7 @@ async function extensionFixture(config: Record<string, unknown>, flags: Record<s
     });
     if (fixtureOptions.autoStart ?? true) await handlers.get('session_start')({}, ctx);
     let cleaned = false;
-    return { root, configPath, handlers, definitions, entries, branch, commands, notices, statuses, ctx, responses, completions, auditorAnswers, selects, assistant, nested, flags, options: fixtureOptions, environment, cleanup: async () => {
+    return { root, configPath, handlers, definitions, entries, branch, commands, notices, statuses, ctx, responses, completions, auditorAnswers, selects, assistant, nested, tools, flags, options: fixtureOptions, environment, cleanup: async () => {
       if (cleaned) return;
       cleaned = true;
       try { await handlers.get('session_shutdown')?.(); }
@@ -1794,6 +1861,59 @@ integration('tree uses the loaded configuration without reading the file or aski
   }
 });
 
+integration('a session that ran with --hiraishi-grants has no tools and cannot be copied when it is opened without the flag', async () => {
+  const logs = mkdtempSync('/tmp/hiraishi-marked-');
+  const flag = '{"networkMode":"off","maxNetworkMode":"off"}';
+  const say = (manager: SessionManager, text: string) => manager.appendMessage({ role: 'user', content: text, timestamp: Date.now() });
+  const marks = (manager: SessionManager) => manager.getEntries().filter(entry => entry.type === 'custom' && entry.customType === 'hiraishi-started-with-grants').length;
+  // One pi process on a session, with or without the flag: whether bash runs in it, and whether /clone and /fork may copy it.
+  const open = async (manager: SessionManager, raw?: string, configText?: string) => {
+    const f = await extensionFixture({ networkMode: 'http-get' }, raw === undefined ? {} : { 'hiraishi-grants': raw }, { errors: [], hasUI: true, sessionManager: manager, configText });
+    try {
+      const { isError } = await f.nested.execute('call', 'bash', { command: 'echo ran' }, {});
+      const copied = !(await f.handlers.get('session_before_fork')({}, f.ctx))?.cancel;
+      return { ran: !isError, copied, notices: f.notices.join('\n') };
+    } finally { await f.cleanup(); }
+  };
+  const again = (manager: SessionManager) => SessionManager.open(manager.getSessionFile()!, logs);
+  const denials = (manager: SessionManager) => JSON.stringify(manager.getEntries()).split('"denied":"session"').length - 1;
+  const refused = async (manager: SessionManager, what: string) => {
+    const before = denials(manager);
+    const { ran, copied, notices } = await open(manager);
+    assert.equal(denials(manager), before + 1, `${what}: the refused call is in the log`);
+    assert.deepEqual({ ran, copied }, { ran: false, copied: false }, what);
+    assert.match(notices, /ran with --hiraishi-grants and was opened without the flag/, what);
+    assert.match(notices, /cannot be copied without a valid flag/, what);
+  };
+  try {
+    const own = SessionManager.create(logs, logs);
+    const first = say(own, 'one'); say(own, 'two');
+    const plain = await open(own);
+    assert.deepEqual([plain.ran, plain.copied], [true, true]);
+    assert.equal((await open(own, '{"networkMode":"off"')).ran, false);
+    assert.equal(marks(own), 0, 'neither a plain start nor a flag that is not JSON marks the log');
+
+    const restricted = await open(own, flag);
+    assert.deepEqual([restricted.ran, restricted.copied], [true, true]);
+    say(own, 'three');
+    await refused(again(own), 'the marked branch');
+    assert.equal((await open(again(own), '{bad')).copied, false, 'a copy that would get no mark is refused');
+    const moved = again(own);
+    moved.branchWithSummary(first, 'what the restricted branch did'); say(moved, 'four');
+    await refused(again(own), 'a branch without the mark, in a log that has it');
+    assert.equal((await open(again(own), '{}')).ran, true);
+    assert.equal(marks(again(own)), 1, 'the mark is written once');
+
+    const failed = SessionManager.create(logs, logs);
+    assert.equal((await open(failed, flag, '{')).ran, false);
+    say(failed, 'one');
+    await refused(again(failed), 'a start that failed on the configuration');
+    const invalid = SessionManager.create(logs, logs);
+    assert.equal((await open(invalid, '{"unknown":true}')).ran, false);
+    assert.equal(marks(invalid), 1, 'a flag Hiraishi refuses still came from a caller');
+  } finally { rmSync(logs, { recursive: true, force: true }); }
+});
+
 integration('a worker tree keeps its parent route connected', async () => {
   const server = new RouteServer();
   const address = await issueRoute(server);
@@ -2124,7 +2244,7 @@ integration('a child whose route closes keeps the state it had, and the prohibit
     await waitFor(async () => { await f.commands.get('hiraishi').handler('', f.ctx); return /親との経路: 切断/.test(f.notices.at(-1)!); }, 'the disconnect to show');
     assert.equal(f.notices.some(text => text.includes('親で打たれた文が届かないまま')), false, 'a disconnect without pending input gives no pending notice');
     await f.commands.get('hiraishi').handler('on', f.ctx);
-    assert.match(f.notices.at(-1)!, /再起動/, 'the prohibition stays after the disconnect, and says the route is cut');
+    assert.match(f.notices.at(-1)!, /親からこの作業者を起動し直してください/, 'the prohibition stays after the disconnect, and says the route is cut');
     await f.commands.get('hiraishi').handler('', f.ctx);
     assert.match(f.notices.at(-1)!, /^hiraishi: 通信 off /m);
     assert(f.entries.some(entry => entry.data.kind === 'grant' && entry.data.grant === 'route-disconnect'));
@@ -2541,9 +2661,9 @@ integration('a parent off heard before the route cut still starts the child off 
     assert.match(f.notices.at(-1)!, /親との経路: なし/);
     assert.doesNotMatch(f.notices.at(-1)!, /戻す/, 'a child whose parent is off is not offered the on line');
     assert(f.entries.some(entry => entry.data.kind === 'grant' && entry.data.grant === 'route-absent'), 'the absent route is recorded');
-    assert.deepEqual(errors, ['Hiraishi: 親との経路につなげませんでした。親が off だったため、このセッションも off で起動します。戻すには pi を再起動してください。']);
+    assert.deepEqual(errors, ['Hiraishi: 親との経路につなげませんでした。親が off だったため、このセッションも off で起動します。戻すには、親からこの作業者を起動し直してください。']);
     await f.commands.get('hiraishi').handler('on', f.ctx);
-    assert.match(f.notices.at(-1)!, /再起動/, 'on is refused with the restart reason, not a wait');
+    assert.match(f.notices.at(-1)!, /親からこの作業者を起動し直してください/, 'on is refused with the restart reason, not a wait');
     assert(JSON.stringify(f.entries).includes('parent-off'), 'the refusal is recorded');
     assert.deepEqual(errors.slice(1), [f.notices.at(-1)], 'without a UI the refusal also reaches standard error');
   } finally { server.close(); await f.cleanup(); }
@@ -4435,7 +4555,7 @@ integration('a parent pending flag survives disconnect with a notice, a record, 
   const errors: string[] = [];
   let f = await extensionFixture({ networkMode: 'http-get' }, { 'hiraishi-grants': routeGrants(address) }, { errors });
   const heard = (globalThis as any)[Symbol.for('pi-hiraishi.parent-state.v1')] as Map<string, RouteState>;
-  const notice = 'Hiraishi: 親で打たれた文が届かないまま、経路が切れました。監査役だけの許可では実行しません。親がまだ動いていれば、この作業者で /new か /reload をするとつなぎ直せます。つながらなければ、この作業者を起動し直してください。';
+  const notice = 'Hiraishi: 親で打たれた文が届かないまま、経路が切れました。監査役だけの許可では実行しません。親がまだ動いていれば、この作業者で /new か /reload をするとつなぎ直せます。つながらなければ、親からこの作業者を起動し直してください。';
   const pendingNotices = () => f.notices.filter(text => text.includes('親で打たれた文が届かないまま'));
   try {
     server.setState({ off: false, stops: 0, pending: false, instructions });

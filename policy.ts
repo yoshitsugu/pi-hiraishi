@@ -84,6 +84,19 @@ export function canonicalPath(path: string): string {
     return join(canonicalPath(dirname(absolute)), basename(absolute));
   }
 }
+const loadedFrom = new Map<string, Set<string>>();
+/**
+ * Whether a tool's source path names the extension file at `file`. Pi loads an extension by its real path but reports the
+ * path it was given, which may be a link. A path that led here once keeps doing so, so an update that moves the link or
+ * the file does not disown the tools of a running session.
+ */
+export function isLoadedFrom(source: string, file: string): boolean {
+  if (source === file) return true;
+  if (loadedFrom.get(file)?.has(source)) return true;
+  try { if (realpathSync(source) !== file) return false; } catch { return false; }
+  loadedFrom.set(file, (loadedFrom.get(file) ?? new Set()).add(source));
+  return true;
+}
 /** The most destinations one configuration list may carry. The bridge and the parser use this same number. */
 export const HOST_LIST_LIMIT = 64;
 /**

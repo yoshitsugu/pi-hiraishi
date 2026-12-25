@@ -162,9 +162,9 @@ export class InstructionCapture {
           pairs.push({ item, index: found.index, id: found.id, key: found.key });
         }
       }
-      // pi puts an entry in the branch before it writes the file, so an append that throws may still have landed: each
-      // pair is settled first and never written twice. Every instruction counts from here, even when an append throws
-      // and the ones after it never reach the log.
+      // Pi puts an entry on the branch before writing it and removes it when the write fails. Each pair is settled first
+      // so an append cannot be written twice. The instruction still counts in memory when its log entry is removed;
+      // pairs after a throwing append are not written.
       this.pending = this.pending.filter(item => !pairs.some(pair => pair.item === item));
       const records: InstructionRecord[] = [];
       for (const pair of pairs.sort((a, b) => a.index - b.index)) {

@@ -1,4 +1,5 @@
 import { basename, isAbsolute, resolve } from 'node:path';
+import { checkArgumentShapes, type ArgumentSchema } from './argument-shapes.ts';
 import type { ExtensionAPI, ExtensionToolContext, ToolInfo } from '@earendil-works/pi-coding-agent';
 import { AUDITOR_HOST_LIMIT, canonicalPath, DEFAULT_DEFINITION_REPEATS, networkDenialActions, networkVerdict, normalizeHost, QUOTA_STEP_LIMIT, type AuditorThinking, type NetworkDenialCode, type NetworkMode, type NetworkVerdict, within } from './policy.ts';
 import { recordedResult, type Admitter, type AuditorFailure, type Decider, type DenialReason, type ReasonFor, type RequestStatus, type RunOutcome, type Stage } from './decision.ts';
@@ -77,7 +78,7 @@ const parameters = {
     extendMinutes: { type: 'number', exclusiveMinimum: 0, description: 'Extend the grant of a get by this many minutes, up to the end of the session. Only a destination the auditor already admitted can be extended, and the reason is checked against this session\'s record of use.' },
     addHosts: { type: 'integer', minimum: 1, maximum: QUOTA_STEP_LIMIT, description: 'Ask the auditor to admit this many more destinations in this session. Only after the destinations it may admit are used up, and only with a reason that says what they are for, which hosts are needed and how many.' },
   },
-};
+} satisfies ArgumentSchema;
 
 // Fixed. The auditor sees one JSON object and nothing else: no conversation, no task, no commands, no reason unless a
 // marker attaches one as a claim it must check rather than follow.
@@ -446,7 +447,7 @@ type UserAnswer = { chosen: string } | { deadline: true } | { cancelled: true };
  **/
 const askByDeadline = (ctx: ExtensionToolContext, title: string, choices: readonly string[], deadline: number,
   signal: AbortSignal | undefined, records: Records | undefined, dialog: string, dialogKind: 'view' | 'read' = 'view'): Promise<UserAnswer> =>
-  waitByDeadline(closing => ctx.ui.select(title, [...choices], { signal: closing }), deadline, signal, records, dialog, dialogKind);
+  waitByDeadline(closing => ctx.ui.select(title, [...choices], { signal: closing, blockedKind: 'permission' }), deadline, signal, records, dialog, dialogKind);
 
 /** Any dialog under the request's deadline: `open` shows it and closes it when the signal it is given aborts. */
 const waitByDeadline = async (open: (closing: AbortSignal) => Promise<string | undefined>, deadline: number,
@@ -611,7 +612,7 @@ export function installRequest(pi: ExtensionAPI, options: {
     info.sourceInfo.source !== 'builtin' && info.sourceInfo.path === pi.getAllTools().find(tool => tool.name === 'read')?.sourceInfo.path;
 
   pi.registerTool({
-    name: REQUEST_TOOL, label: 'Hiraishi request', parameters, executionMode: 'sequential',
+    name: REQUEST_TOOL, label: 'Hiraishi request', parameters, prepareArguments: (input: unknown) => checkArgumentShapes(input, parameters) as any, executionMode: 'sequential',
     description: 'Ask for one bounded network effect over HTTPS on port 443, add a host operation to the dictionary, or run one from it. "get <host>" admits GET and HEAD to one host until the returned expiry or the end of the session; the auditor decides, or the user when the auditor is disabled or unsure. "send <host>" admits every HTTP method to one host and can change data on the remote; the user alone decides it in a dialog, never the auditor. A get may carry one marker: extendMinutes extends the grant the auditor already made for that destination, and addHosts raises the destinations the auditor may admit after they are used up; either way the reason is the explanation the auditor checks against this session\'s record, and a get without a marker never gives it the reason. A dialog that decides an effect waits at most 300 seconds: after that the request is refused, and the effect is left unused and unresolved. (The dialog that offers a way to continue after an auditor failure is not a decision about an effect and has no deadline.) A refused request must not be repeated, and a destination the user refused is refused again without asking. "define <name>" with a definition adds a host operation to the dictionary every project shares: the auditor reviews the definition alone (never the reason), and the user decides when the auditor is unsure or disabled. A definition the user or the auditor refused is refused again without asking for the rest of the session, under any name. A name already in the dictionary is never replaced. A subagent cannot define. "run <name>" with args runs that operation on the host, outside the sandbox, in this session\'s working directory: the auditor checks it against the instructions the user typed (never the conversation or the reason) and it runs without asking when they ask for it; otherwise the user decides in a dialog, or it is refused where nobody can be asked. The result quotes the instruction it relied on and returns the last 16 KiB of the output.' + dictionaryText(options.operations),
     promptGuidelines: ['Use hiraishi_request only when a command was refused for a destination outside the allow list, and ask for one host at a time. Ask for "get <host>" to read and "send <host>" for anything that changes the remote: the auditor decides a get without seeing the conversation or the reason, and your user alone decides a send. When a grant the auditor made is about to expire in the middle of long work, ask for the same get with extendMinutes and say what you will keep using it for; when the auditor\'s destinations are all used, ask with addHosts and say what they are for, which hosts and how many. Neither marker opens a destination the rules refuse. Do not repeat a refused request; a destination the user refused stays refused for the session. Ask for "define <name>" with a definition only to add a host operation that every project can use. Ask for "run <name>" to do what the user asked for on the host, such as a commit or a push, with the operation from the dictionary that does it; do not run one the user did not ask for.'],
     async execute(id, input, signal, _onUpdate, ctx) {
