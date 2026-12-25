@@ -858,7 +858,8 @@ export function installRequest(pi: ExtensionAPI, options: {
           const held = options.instructions?.(ctx) ?? { items: [], omitted: 0 };
           // A refusal stands until the user types something new: the same run is not judged again to fish for an allow,
           // and a later instruction is judged afresh.
-          const runKey = JSON.stringify([reviewed.sha256, cwd, args, held.omitted, held.items.length, held.items.at(-1)?.at ?? '']);
+          const instructionKey = (current: InstructionSet) => [current.omitted, current.items.length, current.items.at(-1)?.at ?? ''];
+          const runKey = JSON.stringify([reviewed.sha256, cwd, args, ...instructionKey(held)]);
           // The parents' write roots too: a host command child cannot write them, but the sandbox that started it could.
           const writable = [...new Set([judge.cwd, session.cwd, ...judge.config.readWrite, ...judge.config.maxReadWrite, ...session.config.readWrite,
             ...judge.config.parentWriteRoots ?? [], ...session.config.parentWriteRoots ?? []])]
@@ -879,6 +880,11 @@ export function installRequest(pi: ExtensionAPI, options: {
             try { real = canonicalPath(cwd); } catch { real = undefined; }
             if (real !== cwd) return done('denied', `${cwd} now resolves to another directory. Nothing ran.`, 'cwd-changed', 'rules', 'rules');
             if (options.halted?.() || options.stops?.() !== stopsAtStart) return modeOff();
+            if (decider === 'auditor') {
+              const current: InstructionSet = options.instructions?.(ctx) ?? { items: [], omitted: 0 };
+              if (JSON.stringify(instructionKey(current)) !== JSON.stringify(instructionKey(held)))
+                return done('denied', `The user's instructions changed while the run of ${name} was being decided. Nothing ran. Ask again so it is judged against the current instructions.`, 'instructions-changed', 'rules', 'rules');
+            }
             const path = hostPath(writable);
             // With an empty PATH, bash looks a bare command up in the working directory, which the sandbox can write.
             if (!path.kept.length)

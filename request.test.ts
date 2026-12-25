@@ -17,7 +17,7 @@ const aborted = { role: 'assistant', content: [], stopReason: 'aborted', timesta
 
 // The tool, its registration, a stopped session in a chosen mode, and a model registry that never calls a model. The
 // session is only used for its mode, its config, its grant list and its `delegated` flag, so it does not need a runner.
-function harness(options: { mode?: NetworkMode; allow?: string[]; deny?: string[]; auditor?: false | { model?: string; thinking?: string }; hasUI?: boolean; delegated?: boolean; grants?: Record<string, unknown>; deadlineMs?: number; hold?: boolean; holdView?: boolean; custom?: false; caller?: { auditor?: false | { model?: string; thinking?: string } }; operations?: OperationStore; repeats?: { count?: number; minutes?: number }; instructions?: InstructionSet; runner?: (script: string, run: any, signal?: AbortSignal) => Promise<ScriptRun>; halted?: () => boolean; stops?: () => number; fromParent?: () => boolean } = {}) {
+function harness(options: { mode?: NetworkMode; allow?: string[]; deny?: string[]; auditor?: false | { model?: string; thinking?: string }; hasUI?: boolean; delegated?: boolean; grants?: Record<string, unknown>; deadlineMs?: number; hold?: boolean; holdView?: boolean; custom?: false; caller?: { auditor?: false | { model?: string; thinking?: string } }; operations?: OperationStore; repeats?: { count?: number; minutes?: number }; instructions?: InstructionSet | (() => InstructionSet); runner?: (script: string, run: any, signal?: AbortSignal) => Promise<ScriptRun>; halted?: () => boolean; stops?: () => number; fromParent?: () => boolean } = {}) {
   const root = mkdtempSync('/tmp/hiraishi-request-');
   mkdirSync(`${root}/project`);
   const network = options.allow !== undefined || options.deny !== undefined ? { ...(options.allow !== undefined ? { allow: options.allow } : {}), ...(options.deny !== undefined ? { deny: options.deny } : {}) } : undefined;
@@ -40,7 +40,11 @@ function harness(options: { mode?: NetworkMode; allow?: string[]; deny?: string[
   const entries: { type: string; data: any }[] = [];
   const records = new Records();
   records.attach((type, data) => entries.push({ type, data }));
-  const installed = installRequest(pi as any, { session: () => session, caller: active => active === session ? caller : undefined, records, ...(options.deadlineMs !== undefined ? { deadlineMs: options.deadlineMs } : {}), ...(options.operations ? { operations: options.operations } : {}), ...(options.instructions ? { instructions: () => options.instructions! } : {}), ...(options.runner ? { run: options.runner } : {}), ...(options.halted ? { halted: options.halted } : {}), ...(options.stops ? { stops: options.stops } : {}), ...(options.fromParent ? { fromParent: options.fromParent } : {}) });
+  const instructed = () => {
+    const current = options.instructions;
+    return typeof current === 'function' ? current() : current!;
+  };
+  const installed = installRequest(pi as any, { session: () => session, caller: active => active === session ? caller : undefined, records, ...(options.deadlineMs !== undefined ? { deadlineMs: options.deadlineMs } : {}), ...(options.operations ? { operations: options.operations } : {}), ...(options.instructions ? { instructions: instructed } : {}), ...(options.runner ? { run: options.runner } : {}), ...(options.halted ? { halted: options.halted } : {}), ...(options.stops ? { stops: options.stops } : {}), ...(options.fromParent ? { fromParent: options.fromParent } : {}) });
   const outputs: any[] = [];
   const answers: (string | undefined)[] = [];
   const selects: { title: string; choices: string[] }[] = [];
@@ -1946,6 +1950,72 @@ test('a run decided across an off and an on does not start', async () => {
     answer(judged('allow', 'push して'));
     assert.equal(((await pending).details as any).reason, 'mode-off');
     assert.equal(h.ran.length, 0);
+  } finally { h.close(); }
+});
+
+test('an auditor allow is rechecked against the current instructions before the run starts', async () => {
+  let held = said('PR #3 を直して push して');
+  const original = held;
+  const h = await runHarness({ instructions: () => held });
+  try {
+    let answer!: (value: unknown) => void;
+    h.outputs.push(new Promise(resolve => { answer = resolve; }));
+    const pending = h.run(push());
+    while (!h.requests.length) await pause(5);
+    held = { items: [{ text: 'PR #3 は push しないで', at: '2026-12-11T01:00:00.000Z' }], omitted: 0 };
+    answer(judged('allow', 'PR #3'));
+    const changed = await pending;
+    assert.equal(status(changed), 'denied');
+    assert.equal((changed.details as any).reason, 'instructions-changed');
+    assert.match(changed.content[0].text, /instructions changed while the run of push-branch was being decided\. Nothing ran\. Ask again/);
+    assert.equal(h.ran.length, 0);
+    assert.equal(runs(h)[0]!.reason, 'instructions-changed');
+
+    // The same request is judged afresh with the replacement instructions, not refused as the old run key.
+    h.outputs.push(judged('deny', 'push しないで'));
+    const next = await h.run(push());
+    assert.equal((next.details as any).reason, 'run-denied');
+    assert.equal(h.requests.length, 2);
+    assert.deepEqual(JSON.parse(h.requests[1]!.context.messages[0].content).instructions, held);
+    assert.equal(h.ran.length, 0);
+
+    // Restoring the old instructions also asks again: the changed-instruction refusal was not put in refusedRuns.
+    held = original;
+    h.outputs.push(judged('allow', 'push して'));
+    assert.equal(status(await h.run(push())), 'granted');
+    assert.equal(h.requests.length, 3);
+    assert.equal(h.ran.length, 1);
+  } finally { h.close(); }
+});
+
+test('an auditor allow with unchanged instructions still runs', async () => {
+  const h = await runHarness();
+  try {
+    let answer!: (value: unknown) => void;
+    h.outputs.push(new Promise(resolve => { answer = resolve; }));
+    const pending = h.run(push());
+    while (!h.requests.length) await pause(5);
+    answer(judged('allow', 'push して'));
+    assert.equal(status(await pending), 'granted');
+    assert.equal(h.ran.length, 1);
+  } finally { h.close(); }
+});
+
+test('a user dialog allow still runs after the instructions change', async () => {
+  let held = said('PR #3 を直して push して');
+  const h = await runHarness({ instructions: () => held });
+  try {
+    h.outputs.push(judged('escalate', 'push して'));
+    let choose!: (value: string) => void;
+    h.answers.push(new Promise<string>(resolve => { choose = resolve; }) as any);
+    const pending = h.run(push());
+    while (!h.selects.length) await pause(5);
+    held = { items: [{ text: 'push しないで', at: '2026-12-11T01:00:00.000Z' }], omitted: 0 };
+    choose('実行する');
+    const outcome = await pending;
+    assert.equal(status(outcome), 'granted');
+    assert.equal(runs(h).at(-1)!.decider, 'user');
+    assert.equal(h.ran.length, 1);
   } finally { h.close(); }
 });
 
