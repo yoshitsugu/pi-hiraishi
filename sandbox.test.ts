@@ -109,7 +109,8 @@ integration('protected names cannot be created or written below a writable root'
   mkdirSync(nested, { recursive: true }); git(nested, 'init', '-q');
   mkdirSync(`${root}/project/.pi/extensions`, { recursive: true });
   mkdirSync(bare, { recursive: true });
-  const describe = (path: string) => !existsSync(path) ? 'absent' : statSync(path).isDirectory() ? 'a directory' : 'not a directory';
+  // One look at the path: the mount point may be cleaned up between two.
+  const kind = (path: string) => { const entry = statSync(path, { throwIfNoEntry: false }); return !entry ? 'absent' : entry.isDirectory() ? 'a directory' : 'not a directory'; };
   const session = new SandboxSession(project, `${root}/config.json`, validateConfig({ ...(socatPath ? { socatPath } : {}), readWrite: [extra, bare] }));
   try {
     await session.start();
@@ -129,7 +130,7 @@ integration('protected names cannot be created or written below a writable root'
       assert.notEqual(result.code, 0, `${command}: ${result.output}`);
     }
     assert.equal(existsSync(`${root}/project/.pi/extensions/evil.ts`), false);
-    assert(!existsSync(`${root}/bare/.git`) || !statSync(`${root}/bare/.git`).isDirectory(), `bare/.git is ${describe(`${root}/bare/.git`)}`);
+    assert.notEqual(kind(`${root}/bare/.git`), 'a directory');
     assert.equal(readFileSync(`${root}/project/.git/config`, 'utf8'), configBefore);
     // Everything that is not a protected name stays writable.
     assert.equal((await run('mkdir plain-directory')).code, 0);
@@ -140,7 +141,7 @@ integration('protected names cannot be created or written below a writable root'
       await withHg.start();
       assert.notEqual((await createOperations(withHg).bash.exec('mkdir .hg && echo x > .hg/store', project, { onData: () => {}, timeout: 15 })).exitCode, 0);
       assert.equal(existsSync(`${root}/project/.hg/store`), false);
-      assert(!existsSync(`${root}/project/.hg`) || !statSync(`${root}/project/.hg`).isDirectory(), `project/.hg is ${describe(`${root}/project/.hg`)}`);
+      assert.notEqual(kind(`${root}/project/.hg`), 'a directory');
     } finally { await withHg.stop(); }
   } finally { await session.stop().catch(() => {}); rmSync(root, { recursive: true, force: true }); }
 });

@@ -1503,10 +1503,10 @@ test('a run returns the end of a long output and is stopped at its limit with wh
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
 
-// Gone, or a zombie that only waits for whoever adopted it to reap it: either way it runs nothing any more. A zombie still
+// Gone, or a zombie (Z) being reaped (X) by whoever adopted it: either way it runs nothing any more. A zombie still
 // answers kill(pid, 0), so this reads /proc, and the tests that use it run on Linux only, as the sandbox does.
 async function gone(pid: number) {
-  const running = () => { try { return !/^State:\s+Z/m.test(readFileSync(`/proc/${pid}/status`, 'utf8')); } catch { return false; } };
+  const running = () => { try { return !/^State:\s+[ZX]/m.test(readFileSync(`/proc/${pid}/status`, 'utf8')); } catch { return false; } };
   for (let i = 0; i < 60 && running(); i++) await new Promise(resolve => setTimeout(resolve, 50));
   return !running();
 }
