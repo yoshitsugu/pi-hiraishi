@@ -9,6 +9,7 @@ import { numberedScript, ScriptView } from './script-view.ts';
 import { ARG_TYPE_MEANINGS, ARG_TYPES, byName, checkArgs, DEFAULT_TIMEOUT_SECONDS, DESCRIPTION_LIMIT, dictionaryLines, digest, GIT_RUN_CONFIG, MAX_TIMEOUT_SECONDS, parseDefinition, RUN_ARG_BYTES, sameDefinition, SCRIPT_BYTES, scriptDigest, validName, type Definition, type Operation, type OperationStore } from './operations.ts';
 import type { InstructionSet } from './instructions.ts';
 import { RUN_OUTPUT_BYTES, type ScriptRun } from './host-bridge.ts';
+import type { RouteWorker } from './route.ts';
 
 export const REQUEST_TOOL = 'hiraishi_request';
 const INVALID_EFFECT_TARGET = 'invalid-effect';
@@ -537,15 +538,24 @@ const askAuditor = async (ctx: ExtensionToolContext, model: NonNullable<Extensio
  * The screen `/hiraishi` opens: this session's mode, how many destinations the auditor may still admit, and every grant
  * in force with its remaining time. It is built here because the quota and the extension counts live in this module,
  * and it reads this session only. A grant that has run out is not listed (the record keeps it), and only a get grant can
- * be extended, so only its row carries the count.
+ * be extended, so only its row carries the count. The route lines name the children this session started and, in a
+ * child, the link to its parent; they describe the route, they grant nothing.
  */
-const screenFor = (session: SandboxSession, state: RequestState, restore: NetworkMode | undefined, operations: OperationStore | undefined, halted: boolean): string => {
+export interface RouteScreen {
+  workers: RouteWorker[];
+  parent?: { status: 'connected' | 'disconnected' | 'none'; off: boolean };
+}
+const workerStatus = { unconnected: '未接続', connected: '接続中', disconnected: '切断' } as const;
+const screenFor = (session: SandboxSession, state: RequestState, restore: NetworkMode | undefined, operations: OperationStore | undefined, halted: boolean, route?: RouteScreen): string => {
   const now = Date.now();
   const quota = session.config.auditor === false ? '監査役なし' : `監査役の許可 ${state.quota.hosts.size}/${state.quota.limit}`;
   const lines = [`hiraishi: 通信 ${session.mode} / ${quota}`];
   if (session.mode === 'off') {
-    lines.push(`off: 何も通さない（一覧も期限内の付与も止まる${halted ? '。ホストの操作も実行しない' : ''}。ホストコマンドで起動済みの作業者には届かない）`,
-      restore ? `戻す: /hiraishi on（${restore} に戻る）` : `戻す先なし（上限 ${session.ceilingMode}）`);
+    // The off reaches only the workers still connected, and a child whose parent is off is not offered the on that
+    // the prohibition refuses: the parent line below says what holds instead.
+    const parentOff = route?.parent?.off === true;
+    lines.push(`off: 何も通さない（一覧も期限内の付与も止まる${halted ? '。ホストの操作も実行しない' : ''}${halted && route?.workers.some(worker => worker.status === 'connected') ? '。経路のある作業者にも届く' : ''}）`,
+      ...(parentOff ? [] : [restore ? `戻す: /hiraishi on（${restore} に戻る）` : `戻す先なし（上限 ${session.ceilingMode}）`]));
   } else if (halted) lines.push('ホストの操作: /hiraishi off で止めている（/hiraishi on で再開）');
   const grants = session.activeGrants(now).sort((a, b) => a.host.localeCompare(b.host) || a.effect.localeCompare(b.effect));
   if (!grants.length) lines.push('付与なし');
@@ -566,6 +576,11 @@ const screenFor = (session: SandboxSession, state: RequestState, restore: Networ
         lines.push(`- ${name}: ${operation.description}（確認を通ったプロジェクト: ${operation.projects.length ? operation.projects.join(', ') : 'なし'}）`);
     } catch (error) { lines.push(`ホストの操作の定義: 読めない（${(error as Error).message}）`); }
   }
+  for (const worker of route?.workers ?? []) lines.push(`作業者: ${worker.name}(${workerStatus[worker.status]})`);
+  if (route?.parent) {
+    lines.push(`親との経路: ${route.parent.status === 'connected' ? '接続中' : route.parent.status === 'disconnected' ? '切断' : 'なし'}`);
+    if (route.parent.off) lines.push('親が off の間: /hiraishi on とモード名は断られる（/hiraishi off は通る）');
+  }
   return lines.join('\n');
 };
 
@@ -578,10 +593,14 @@ export function installRequest(pi: ExtensionAPI, options: {
   operations?: OperationStore;
   /** The user's instructions the session of this call holds. A subagent's call is made with its caller's context. */
   instructions?: (ctx: ExtensionToolContext) => InstructionSet;
+  /** Whether those instructions arrived from the parent session rather than being typed in this one. */
+  fromParent?: () => boolean;
   /** True while the user has stopped everything with /hiraishi off: no host operation starts. */
   halted?: () => boolean;
   /** How many times the user typed /hiraishi off: a run decided across an off does not start, even after an on. */
   stops?: () => number;
+  /** The route of this session: the children it started, or the parent that started it. */
+  route?: () => RouteScreen;
   /** Runs a host operation's script on the host. Without it, a run is refused as unavailable. */
   run?: (script: string, run: { name: string; cwd: string; env: Record<string, string>; timeout: number }, signal?: AbortSignal) => Promise<ScriptRun>;
 }) {
@@ -886,7 +905,10 @@ export function installRequest(pi: ExtensionAPI, options: {
               : outcome === 'cancelled' ? 'was stopped before it finished; what it did before that may have taken effect, so check before asking for it again'
               : outcome === 'timeout' ? `was stopped after its limit of ${reviewed.timeoutSeconds} seconds`
               : ran.signal ? `was ended by the signal ${ran.signal}` : `ended with exit code ${ran.exitCode ?? 'none'}`;
-            const basis = instruction !== undefined ? ` The user's instruction it follows: "${recordText(instruction, 300)}".`
+            const basis = instruction !== undefined
+              ? options.fromParent?.()
+                ? ` The instruction it follows, typed by the user in the session that started this one: "${recordText(instruction, 300)}".`
+                : ` The user's instruction it follows: "${recordText(instruction, 300)}".`
               : ' The user allowed this one run in a dialog; that is not an instruction, and it covers no other run.';
             const output = ran.output ? `\n\nOutput${ran.truncated ? ` (the last ${RUN_OUTPUT_BYTES / 1024} KiB)` : ''}:\n${ran.output}` : '\n\nNo output.';
             return done('granted', `${name} ran in ${cwd} and ${how}.${basis}${note}${output}`, decider, stage, decider,
@@ -1269,5 +1291,5 @@ export function installRequest(pi: ExtensionAPI, options: {
     ...(session.config.refusedDefinitions ?? []),
     ...[...stateFor(session).judged].filter(([, entry]) => entry.verdict !== 'unsure').map(([sha256]) => sha256),
   ])];
-  return { owns, noteUses, noteDenials, revoke, refusedDefinitions, screen: (session: SandboxSession, restore?: NetworkMode) => screenFor(session, stateFor(session), restore, options.operations, !!options.halted?.()) };
+  return { owns, noteUses, noteDenials, revoke, refusedDefinitions, screen: (session: SandboxSession, restore?: NetworkMode) => screenFor(session, stateFor(session), restore, options.operations, !!options.halted?.(), options.route?.()) };
 }

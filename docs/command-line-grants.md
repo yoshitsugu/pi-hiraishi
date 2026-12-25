@@ -21,6 +21,7 @@ Fields of the JSON:
 | `noHostCommands` | `true` drops every host command. Combined with `hostCommands`, only those names stay. |
 
 - Every field either narrows the session or stays inside the configured ceilings. `socatPath`, `maxReadOnly` and `maxReadWrite` are rejected.
+- `parent` is written by the Hiraishi host bridge that started the session, not by a person: it carries what the child keeps of its parent (protected names, write roots, expected directory) and `parent.route`, the [route back to the parent](host-commands.md#the-route-to-the-parent) over which the parent's off and later instructions arrive. A `parent` written into a host command's `{grants}` by the caller is rebuilt by the bridge and never reaches the child; written directly on a command line, it is the person's own choice, like `instructions`.
 - `{"networkMode":"off","maxNetworkMode":"http-get"}` starts with the network off and allows raising it up to `http-get`. A `networkMode` above `maxNetworkMode` is rejected. A value above the configured `maxNetworkMode` needs the user's approval, and the approved value becomes the ceiling.
 - An empty `hostCommands: []` drops everything, like `noHostCommands: true`.
 - A session started with a non-empty `--hiraishi-grants` never asks its user about a [host operation run](host-operations.md#running-an-operation): a run that would need a person is refused. When the session was started by another Hiraishi session, it runs operations only in that session's working directory.

@@ -17,7 +17,7 @@ const aborted = { role: 'assistant', content: [], stopReason: 'aborted', timesta
 
 // The tool, its registration, a stopped session in a chosen mode, and a model registry that never calls a model. The
 // session is only used for its mode, its config, its grant list and its `delegated` flag, so it does not need a runner.
-function harness(options: { mode?: NetworkMode; allow?: string[]; deny?: string[]; auditor?: false | { model?: string; thinking?: string }; hasUI?: boolean; delegated?: boolean; grants?: Record<string, unknown>; deadlineMs?: number; hold?: boolean; holdView?: boolean; custom?: false; caller?: { auditor?: false | { model?: string; thinking?: string } }; operations?: OperationStore; repeats?: { count?: number; minutes?: number }; instructions?: InstructionSet; runner?: (script: string, run: any, signal?: AbortSignal) => Promise<ScriptRun>; halted?: () => boolean; stops?: () => number } = {}) {
+function harness(options: { mode?: NetworkMode; allow?: string[]; deny?: string[]; auditor?: false | { model?: string; thinking?: string }; hasUI?: boolean; delegated?: boolean; grants?: Record<string, unknown>; deadlineMs?: number; hold?: boolean; holdView?: boolean; custom?: false; caller?: { auditor?: false | { model?: string; thinking?: string } }; operations?: OperationStore; repeats?: { count?: number; minutes?: number }; instructions?: InstructionSet; runner?: (script: string, run: any, signal?: AbortSignal) => Promise<ScriptRun>; halted?: () => boolean; stops?: () => number; fromParent?: () => boolean } = {}) {
   const root = mkdtempSync('/tmp/hiraishi-request-');
   mkdirSync(`${root}/project`);
   const network = options.allow !== undefined || options.deny !== undefined ? { ...(options.allow !== undefined ? { allow: options.allow } : {}), ...(options.deny !== undefined ? { deny: options.deny } : {}) } : undefined;
@@ -40,7 +40,7 @@ function harness(options: { mode?: NetworkMode; allow?: string[]; deny?: string[
   const entries: { type: string; data: any }[] = [];
   const records = new Records();
   records.attach((type, data) => entries.push({ type, data }));
-  const installed = installRequest(pi as any, { session: () => session, caller: active => active === session ? caller : undefined, records, ...(options.deadlineMs !== undefined ? { deadlineMs: options.deadlineMs } : {}), ...(options.operations ? { operations: options.operations } : {}), ...(options.instructions ? { instructions: () => options.instructions! } : {}), ...(options.runner ? { run: options.runner } : {}), ...(options.halted ? { halted: options.halted } : {}), ...(options.stops ? { stops: options.stops } : {}) });
+  const installed = installRequest(pi as any, { session: () => session, caller: active => active === session ? caller : undefined, records, ...(options.deadlineMs !== undefined ? { deadlineMs: options.deadlineMs } : {}), ...(options.operations ? { operations: options.operations } : {}), ...(options.instructions ? { instructions: () => options.instructions! } : {}), ...(options.runner ? { run: options.runner } : {}), ...(options.halted ? { halted: options.halted } : {}), ...(options.stops ? { stops: options.stops } : {}), ...(options.fromParent ? { fromParent: options.fromParent } : {}) });
   const outputs: any[] = [];
   const answers: (string | undefined)[] = [];
   const selects: { title: string; choices: string[] }[] = [];
@@ -1470,7 +1470,7 @@ test('the screen shows the mode, the quota and every grant in force, counting ex
     h.session.mode = 'off';
     const off = h.installed.screen(h.session, 'http-get');
     assert.match(off, /^hiraishi: 通信 off \/ 監査役の許可 1\/20$/m);
-    assert.match(off, /^off: 何も通さない（一覧も期限内の付与も止まる。ホストコマンドで起動済みの作業者には届かない）$/m);
+    assert.match(off, /^off: 何も通さない（一覧も期限内の付与も止まる）$/m);
     assert.match(off, /^戻す: \/hiraishi on（http-get に戻る）$/m);
     assert.match(off, /^- send https:\/\/first\.invalid\//m);
     // A ceiling of off leaves nothing to restore, and the screen says that instead of naming a mode on refuses.
@@ -1769,6 +1769,19 @@ test('a run the instructions ask for runs the reviewed copy without asking, and 
     h.outputs.push(judged('allow', 'push して'));
     await h.run(push());
     assert.equal(JSON.parse(h.requests[1]!.context.messages[0].content).firstUse, false);
+  } finally { process.env.PATH = path; h.close(); }
+});
+
+test('a run judged by an instruction received from the parent names that source', async () => {
+  const h = await runHarness({ fromParent: () => true });
+  const path = process.env.PATH;
+  try {
+    process.env.PATH = '/usr/bin:/bin';
+    h.outputs.push(judged('allow', 'push して'));
+    const outcome = await h.run(push());
+    assert.equal(status(outcome), 'granted', JSON.stringify(outcome));
+    assert.match(outcome.content[0].text, /The instruction it follows, typed by the user in the session that started this one: "push して"/);
+    assert.doesNotMatch(outcome.content[0].text, /The user's instruction it follows/);
   } finally { process.env.PATH = path; h.close(); }
 });
 

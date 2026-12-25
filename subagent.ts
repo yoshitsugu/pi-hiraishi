@@ -74,11 +74,11 @@ async function abortable<T>(work: Promise<T>, signal: AbortSignal): Promise<T> {
 }
 
 export async function runSubagent(input: unknown, ctx: ExtensionToolContext, current: () => boolean, signal: AbortSignal | undefined,
-    open: OpenSubagentSandbox | undefined, ceiling: () => Ceiling, records?: Records) {
-    return runSubagentBody(input, ctx, current, signal, open, ceiling, records);
+    open: OpenSubagentSandbox | undefined, ceiling: () => Ceiling, records?: Records, parentOff?: () => boolean) {
+    return runSubagentBody(input, ctx, current, signal, open, ceiling, records, parentOff);
 }
 
-async function runSubagentBody(input: unknown, ctx: ExtensionToolContext, current: () => boolean, signal: AbortSignal | undefined, open: OpenSubagentSandbox | undefined, ceiling: () => Ceiling, records?: Records) {
+async function runSubagentBody(input: unknown, ctx: ExtensionToolContext, current: () => boolean, signal: AbortSignal | undefined, open: OpenSubagentSandbox | undefined, ceiling: () => Ceiling, records?: Records, parentOff?: () => boolean) {
   const p = request(input);
   const model = p.model ? ctx.modelRegistry.find(p.model.provider, p.model.id) : ctx.model;
   if (!model) return result('unavailable', p.model ? `Model not registered: ${p.model.provider}/${p.model.id}` : 'No parent model is selected.');
@@ -129,6 +129,11 @@ async function runSubagentBody(input: unknown, ctx: ExtensionToolContext, curren
       // parent's own approval is not enough and a session without an interactive UI refuses the request. The ceiling
       // itself was checked above, so the paths are what is left to check against it.
       const networkBeyond = exceedsNetworkCeiling(requested.networkMode, limit.network.mode);
+      // While the parent session is off, a subagent asking for more network than the session has is refused without a
+      // dialog, the same judgment as a host command child: the parent's off stops it anyway, so the answer would
+      // decide nothing. The user's own /hiraishi off is not this check.
+      if (networkBeyond && parentOff?.())
+        return refusal(JSON.stringify({ reason: `The parent session is off, so a subagent asking for network mode ${requested.networkMode}, above this session's current mode ${limit.network.mode}, is refused without a dialog.`, nextStep: 'Wait until the parent session turns on, or request the current mode or less.' }), 'network');
       const violations = [
         ...(networkBeyond ? [`networkMode ${requested.networkMode} exceeds the session's current mode ${limit.network.mode}`] : []),
         ...ceilingViolations(requested, limit),
@@ -228,7 +233,7 @@ async function runSubagentBody(input: unknown, ctx: ExtensionToolContext, curren
 }
 
 export function installSubagent(pi: ExtensionAPI, snapshot: (ctx: ExtensionToolContext) => () => boolean, open: OpenSubagentSandbox,
-  ceiling: (ctx: ExtensionToolContext) => Ceiling, records?: Records) {
+  ceiling: (ctx: ExtensionToolContext) => Ceiling, records?: Records, parentOff?: () => boolean) {
   const owns = (info: ToolInfo | undefined) => !!info && info.name === SUBAGENT_TOOL && info.parameters === parameters &&
     info.sourceInfo.source !== 'builtin' && info.sourceInfo.path === pi.getAllTools().find(tool => tool.name === 'read')?.sourceInfo.path;
   pi.registerTool({
@@ -240,7 +245,7 @@ export function installSubagent(pi: ExtensionAPI, snapshot: (ctx: ExtensionToolC
       if (!owns(pi.getAllTools().find(tool => tool.name === SUBAGENT_TOOL))) throw new Error('Hiraishi subagent tool was replaced; execution refused');
       records?.enter(id, SUBAGENT_TOOL);
       try {
-        const outcome = await runSubagent(input, ctx, snapshot(ctx), signal, open, () => ceiling(ctx), records);
+        const outcome = await runSubagent(input, ctx, snapshot(ctx), signal, open, () => ceiling(ctx), records, parentOff);
         const denial = (outcome.details as { denial?: { target: string } }).denial;
         if (outcome.details.status === 'blocked') records?.denial('subagent', denial?.target ?? 'request', 'blocked');
         return outcome;
