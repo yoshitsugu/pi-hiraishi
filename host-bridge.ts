@@ -578,6 +578,7 @@ export function installHostBridge(pi: ExtensionAPI, options: HostOptions) {
       if (now.ceiling.network.mode !== scope.ceiling.network.mode)
         throw new Refused(`The session network mode changed from ${scope.ceiling.network.mode} to ${now.ceiling.network.mode} while the request was waiting; ask again with the current session.`);
       scope = now;
+      try { check(); } catch (error) { throw new Refused(`${(error as Error).message} This changed while the request was waiting.`); }
       for (const path of checkedPaths) {
         if (canonicalPath(path) !== path) throw new Refused(`${path} changed while the request was waiting; ask again with the current path.`);
       }

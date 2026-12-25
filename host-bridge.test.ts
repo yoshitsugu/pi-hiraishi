@@ -357,6 +357,31 @@ test('only children started in this session can be controlled, per configured co
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
 
+test('a child that connects while its retry waits for approval is not started twice', async () => {
+  const { root, roots, baseline } = setup();
+  let connect: () => void = () => {};
+  let issued = 0;
+  const revoked: string[] = [];
+  const route = {
+    issue: async (_name: string, _ctx: ExtensionToolContext, onConnected?: () => void) => {
+      if (issued === 0) connect = onConnected!;
+      return { socket: '/tmp/hiraishi-route-test/route.sock', token: String(++issued).repeat(64) };
+    },
+    revoke: (token: string) => { revoked.push(token); },
+    retain: () => {},
+  };
+  const ctx = uiContext(async () => { connect(); return '実行'; });
+  const h = harness(commands, roots, { baseline, route, ctx, exec: async (_bin, args) => { starts.push(args); return { output: '', failed: true }; } });
+  const starts: string[][] = [];
+  try {
+    assert.equal((await h.run({ command: 'hc', operation: 'run', name: 'a', cwd: `${root}/workspace`, task: 't' })).details.status, 'failed');
+    const retry = await h.run({ command: 'hc', operation: 'run', name: 'a', cwd: `${root}/other`, task: 't' });
+    assert.match(retry.content[0]!.text, /already exists for hc\. This changed while the request was waiting/, JSON.stringify(retry));
+    assert.equal(starts.length, 1, 'the retry started nothing');
+    assert.deepEqual(revoked, ['2'.repeat(64)], 'the route issued for the retry is revoked');
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
 test('a late connection does not overwrite names registered by another start', async () => {
   const failures: string[] = [];
   for (const duringStart of [false, true]) {

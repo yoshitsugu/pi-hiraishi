@@ -2870,7 +2870,7 @@ integration('the deferred worker notice is shown even when the next startup fail
     writeFileSync(f.configPath, originalConfig);
     assert(f.notices.some(text => text.includes('Hiraishi unavailable')), 'the next startup failed');
     await waitFor(() => f.notices.filter(text => text.includes('1 人の作業者との経路が切れました')).length === 1, 'the deferred notice after the failed start');
-    assert.deepEqual(errors, ['Hiraishi: 1 人の作業者との経路が切れました。以後の off と指示は届きません。']);
+    assert.deepEqual(errors.map(text => text.startsWith('Hiraishi unavailable: ') ? 'unavailable' : text), ['unavailable', 'Hiraishi: 1 人の作業者との経路が切れました。以後の off と指示は届きません。']);
   } finally { writeFileSync(f.configPath, originalConfig); await f.cleanup(); rmSync(dir, { recursive: true, force: true }); }
 });
 
@@ -3647,6 +3647,26 @@ integration('a tree startup failure waits for the deferred notice', async () => 
     SandboxSession.prototype.start = originalStart;
     await f.cleanup();
   }
+});
+
+integration('a session that could not start reports it at startup and after tree, without recovering', async () => {
+  const errors: string[] = [];
+  let f = await extensionFixture({ networkMode: 'http-get', maxNetworkMode: 'http-all' }, {}, { errors });
+  const config = readFileSync(f.configPath, 'utf8');
+  const unavailable = () => errors.filter(text => text.startsWith('Hiraishi unavailable: '));
+  try {
+    f = await recreateExtension(f, 'new', () => writeFileSync(f.configPath, '{'));
+    assert.equal(unavailable().length, 1, 'without a UI the startup failure reaches standard error once');
+    writeFileSync(f.configPath, config);
+    const before = f.notices.length;
+    await f.handlers.get('session_tree')({}, f.ctx);
+    assert.equal(f.notices.length, before, 'the notice waits for the redraw after the hook');
+    await waitFor(() => unavailable().length === 2, 'the notice after tree');
+    assert.equal(unavailable()[1], unavailable()[0], 'tree repeats the startup reason');
+    const run = await f.nested.execute('call-after-failed-start', 'bash', { command: 'true' });
+    assert.equal(run.isError, true, 'tree does not recover the session');
+    assert.equal(unavailable()[0], `Hiraishi unavailable: ${(run.result.content[0] as { text: string }).text}`, 'the tool refuses with the startup reason');
+  } finally { writeFileSync(f.configPath, config); await f.cleanup(); }
 });
 
 integration('a non-tree startup failure keeps its immediate notice', async () => {

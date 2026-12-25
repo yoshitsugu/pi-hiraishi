@@ -535,10 +535,7 @@ test('a failed start is hidden until its child connects late, then listed and an
 
 test('a non-reading peer that closes reports one failure for two later states in the same tick', async () => {
   const failed: string[] = [];
-  let markConnected: () => void = () => {};
-  const connected = new Promise<void>(resolve => { markConnected = resolve; });
   const server = new RouteServer({
-    onConnect: () => markConnected(),
     onSendFailed: name => failed.push(name),
   });
   const address = await issue(server);
@@ -547,7 +544,8 @@ test('a non-reading peer that closes reports one failure for two later states in
   client.on('error', () => {});
   try {
     client.write(`${JSON.stringify({ type: 'hello', token: address.token })}\n`);
-    await connected;
+    // A paused socket does not keep the event loop alive and the parent side is unref'd; the polling timer does.
+    await waitFor(() => server.children()[0]?.status === 'connected', 'the child to connect');
     const parent = [...(server as any).connections.keys()][0] as Socket | undefined;
     assert(parent, 'the parent side of the connection exists');
     for (let index = 0; index < 256 && !(parent.writableNeedDrain && parent.writableLength >= 1024 * 1024); index++) {
@@ -591,10 +589,7 @@ test('an initial write failure is reported after onConnect', async () => {
 test('closing a route silences write callbacks that finish afterwards', async () => {
   const sent: string[] = [];
   const failed: string[] = [];
-  let markConnected: () => void = () => {};
-  const connected = new Promise<void>(resolve => { markConnected = resolve; });
   const server = new RouteServer({
-    onConnect: () => markConnected(),
     onOffSent: name => sent.push(name),
     onSendFailed: name => failed.push(name),
   });
@@ -604,7 +599,8 @@ test('closing a route silences write callbacks that finish afterwards', async ()
   client.on('error', () => {});
   try {
     client.write(`${JSON.stringify({ type: 'hello', token: address.token })}\n`);
-    await connected;
+    // A paused socket does not keep the event loop alive and the parent side is unref'd; the polling timer does.
+    await waitFor(() => server.children()[0]?.status === 'connected', 'the child to connect');
     const parent = [...(server as any).connections.keys()][0] as Socket | undefined;
     assert(parent, 'the parent side of the connection exists');
     for (let index = 0; index < 256 && !(parent.writableNeedDrain && parent.writableLength >= 1024 * 1024); index++) {

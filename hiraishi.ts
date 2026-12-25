@@ -564,10 +564,9 @@ export default function hiraishi(pi: ExtensionAPI) {
       // A removed setting and a log the sandbox could rewrite both end the session instead of leaving tools unarmed.
       if (e instanceof ObsoleteSettingError || e instanceof SessionLogError) refused = true;
       error = String((e as Error).message);
-      ctx.ui.notify(`Hiraishi unavailable: ${error}`, 'error');
+      notify(ctx, `Hiraishi unavailable: ${error}`, 'error');
       if (refused && !ctx.hasUI) {
         // Only a refused permission request ends the process; other startup failures keep the session with tools unavailable.
-        console.error(`Hiraishi unavailable: ${error}`);
         ctx.shutdown();
         return;
       }
@@ -628,7 +627,12 @@ export default function hiraishi(pi: ExtensionAPI) {
     return enqueueCommand(async () => {
       const active = session;
       if (token !== lifecycle) return;
-      if (!active) { moving -= 1; return; }
+      if (!active) {
+        moving -= 1;
+        // Shown after pi clears the screen, like the notices below.
+        setTimeout(() => { try { if (token === lifecycle) notify(ctx, `Hiraishi unavailable: ${error}`, 'error'); } catch {} }, 0);
+        return;
+      }
       const replace = active.status === 'ready';
       let failure: string | undefined = replace ? undefined : `Hiraishi unavailable: ${active.failureReason}`;
       let childNotice: string | undefined;
