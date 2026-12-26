@@ -109,13 +109,11 @@ What this check does not know:
 
 ## Environment variables (`env`)
 
-What `~/.bashrc` sets is not among them: Hiraishi keeps the shells it starts, for a host command and for the sandbox, from reading it. Set a variable where pi itself is started.
-
 An allowlist of variable names to pass from the host `pi` process to that command.
 
 - They are added to the fixed environment (`HOME`, `PATH` [as above](#where-the-programs-may-be), `TERM`, locale, XDG and D-Bus entries). `PATH` in `env` changes nothing.
 - Names must match `[A-Za-z_][A-Za-z0-9_]*` and are checked when the configuration loads.
-- A value is passed only if the host process has it.
+- A value is passed only if the host process has it. Setting it in `~/.bashrc` alone is not enough: the shells that start a host command or the sandbox do not read that file. Set it where pi is started.
 - Configuration only; rejected in `--hiraishi-grants`.
 - Hiraishi adds no tool-specific variables. If a program needs an inherited variable, such as the caller's identity for a terminal control client, name it here.
 
