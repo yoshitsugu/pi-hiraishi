@@ -48,7 +48,7 @@ export function createOperations(session: SandboxSession, signal?: AbortSignal, 
     const soon = () => {
       // The effect is named: a host can hold a get grant and a send grant with different expiries.
       const ending = [...session.activeGrants().map(grant => ({ name: `${grant.host} (${grant.effect})`, expiresAt: grant.expiresAt })),
-        ...session.activeReads().map(grant => ({ name: `${JSON.stringify(grant.path)} (read)`, expiresAt: grant.expiresAt }))]
+        ...(session.stopped() ? [] : session.activeReads()).map(grant => ({ name: `${JSON.stringify(grant.path)} (read)`, expiresAt: grant.expiresAt }))]
         .filter(grant => grant.expiresAt - Date.now() < GRANT_WARNING_MS);
       if (!ending.length) return '';
       return ending.length === 1

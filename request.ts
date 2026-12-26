@@ -12,7 +12,7 @@ import type { InstructionSet } from './instructions.ts';
 import { RUN_OUTPUT_BYTES, type ScriptRun } from './host-bridge.ts';
 import type { RouteWorker } from './route.ts';
 import { initialControl, isStopped, stoppedSince, type Control } from './control.ts';
-import { describeRequest, type HeldDecision, type HeldRequest } from './held.ts';
+import { describeRequest, targetOf, type HeldDecision, type HeldRequest } from './held.ts';
 
 export const REQUEST_TOOL = 'hiraishi_request';
 /** The message that starts the agent again when a held request is allowed. */
@@ -631,7 +631,7 @@ export function installRequest(pi: ExtensionAPI, options: {
 
   pi.registerTool({
     name: REQUEST_TOOL, label: 'Hiraishi request', parameters, prepareArguments: (input: unknown) => checkArgumentShapes(input, parameters) as any, executionMode: 'sequential',
-    description: 'Ask for one bounded network effect over HTTPS on port 443, open one directory for reading, add a host operation to the dictionary, or run one from it. "get <host>" admits GET and HEAD to one host until the returned expiry or the end of the session; the auditor decides, or the user when the auditor is disabled or unsure. "send <host>" admits every HTTP method to one host and can change data on the remote; the user alone decides it in a dialog, never the auditor. In a host-command worker, every dialog appears on the parent session\'s screen, one at a time, never in the worker\'s tab; if the route or parent screen is unavailable, the request is refused without remembering a user refusal. A get may carry one marker: extendMinutes extends the grant the auditor already made for that destination, and addHosts raises the destinations the auditor may admit after they are used up; either way the reason is the explanation the auditor checks against this session\'s record, and a get without a marker never gives it the reason. A dialog that decides an effect waits at most 300 seconds: after that the request is refused, and the effect is left unused and unresolved. "read <directory>" opens one directory outside the session\'s own for reading, from the next command on, until the returned expiry or the end of the session: without asking inside the path ceiling of the configuration (maxReadOnly and maxReadWrite), and otherwise by the user\'s decision in a dialog, never the auditor\'s. HOME itself, pi\'s own state, credentials and denyRead are refused without asking. A subagent cannot open a directory. A get, a send or a read that ran out of time is held, so the user may still allow it later; a message then says so. (The dialog that offers a way to continue after an auditor failure is not a decision about an effect. It has a 300-second timeout for workers and no deadline otherwise.) A refused request must not be repeated, and a destination the user refused is refused again without asking. "define <name>" with a definition adds a host operation to the dictionary every project shares: the auditor reviews the definition alone (never the reason), and the user decides when the auditor is unsure or disabled. A definition the user or the auditor refused is refused again without asking for the rest of the session, under any name. A name already in the dictionary is never replaced. A subagent cannot define. "run <name>" with args runs that operation on the host, outside the sandbox, in this session\'s working directory: the auditor checks it against the instructions the user typed (never the conversation or the reason) and it runs without asking when they ask for it; otherwise the user decides in a dialog, or it is refused where nobody can be asked. The result quotes the instruction it relied on and returns the last 16 KiB of the output.' + dictionaryText(options.operations),
+    description: 'Ask for one bounded network effect over HTTPS on port 443, open one directory for reading, add a host operation to the dictionary, or run one from it. "get <host>" admits GET and HEAD to one host until the returned expiry or the end of the session; the auditor decides, or the user when the auditor is disabled or unsure. "send <host>" admits every HTTP method to one host and can change data on the remote; the user alone decides it in a dialog, never the auditor. In a host-command worker, every dialog appears on the parent session\'s screen, one at a time, never in the worker\'s tab; if the route or parent screen is unavailable, the request is refused without remembering a user refusal. A get may carry one marker: extendMinutes extends the grant the auditor already made for that destination, and addHosts raises the destinations the auditor may admit after they are used up; either way the reason is the explanation the auditor checks against this session\'s record, and a get without a marker never gives it the reason. A dialog that decides an effect waits at most 300 seconds: after that the request is refused, and the effect is left unused and unresolved. "read <directory>" opens one directory outside the session\'s own for reading, from the next command on, until the returned expiry or the end of the session: without asking inside the path ceiling of the configuration (maxReadOnly and maxReadWrite; a host-command worker has none), and otherwise by the user\'s decision in a dialog, never the auditor\'s. HOME itself, pi\'s own state, credentials and denyRead are refused without asking. A subagent cannot open a directory. A get, a send or a read that ran out of time is held, so the user may still allow it later; a message then says so. (The dialog that offers a way to continue after an auditor failure is not a decision about an effect. It has a 300-second timeout for workers and no deadline otherwise.) A refused request must not be repeated, and a destination the user refused is refused again without asking. "define <name>" with a definition adds a host operation to the dictionary every project shares: the auditor reviews the definition alone (never the reason), and the user decides when the auditor is unsure or disabled. A definition the user or the auditor refused is refused again without asking for the rest of the session, under any name. A name already in the dictionary is never replaced. A subagent cannot define. "run <name>" with args runs that operation on the host, outside the sandbox, in this session\'s working directory: the auditor checks it against the instructions the user typed (never the conversation or the reason) and it runs without asking when they ask for it; otherwise the user decides in a dialog, or it is refused where nobody can be asked. The result quotes the instruction it relied on and returns the last 16 KiB of the output.' + dictionaryText(options.operations),
     promptGuidelines: ['Use hiraishi_request for a destination only when a command was refused for one outside the allow list, and ask for one host at a time. Ask for "get <host>" to read and "send <host>" for anything that changes the remote: the auditor decides a get without seeing the conversation or the reason, and the user on this session\'s screen (the parent session\'s screen for a host-command worker) alone decides a send. When a grant the auditor made is about to expire in the middle of long work, ask for the same get with extendMinutes and say what you will keep using it for; when the auditor\'s destinations are all used, ask with addHosts and say what they are for, which hosts and how many. Neither marker opens a destination the rules refuse. Ask for "read <directory>" only when the task needs files outside the working directory, for the narrowest directory that holds them, and use the absolute path in the result. Do not repeat a refused request; a destination or a directory the user refused stays refused for the session. Ask for "define <name>" with a definition only to add a host operation that every project can use. Ask for "run <name>" to do what the user asked for on the host, such as a commit or a push, with the operation from the dictionary that does it; do not run one the user did not ask for.'],
     async execute(id, input, signal, _onUpdate, ctx) {
       if (!owns(pi.getAllTools().find(tool => tool.name === REQUEST_TOOL))) throw new Error('Hiraishi request tool was replaced; execution refused');
@@ -1078,7 +1078,6 @@ export function installRequest(pi: ExtensionAPI, options: {
             const expiresAt = openDirectory(session, path, minutes, stage, reasonText);
             return result('granted', readableText(path, expiresAt), { effect: 'read', path, expiresAt, stage, decider: reasonText === 'user' ? 'user' : 'rules' });
           };
-          requireReady();
           const verdict = session.readVerdict(path);
           if (verdict.allow && verdict.by === 'readable') return readable(verdict.expiresAt);
           if (!verdict.allow && verdict.code !== 'read-not-granted') return byRules(verdict.code);
@@ -1100,7 +1099,7 @@ export function installRequest(pi: ExtensionAPI, options: {
             return latest.allow || latest.code === 'read-not-granted' ? open('user', 'user') : byRules(latest.code);
           }
           rememberReadRefusal(session, path);
-          return deny(`The user refused ${subject}. Do not ask for it, or for a directory in it, again in this session.`, 'user-denied-read', 'user', 'user');
+          return deny(`The user refused ${subject}. Do not ask for it, for a directory in it or for one around it again in this session.`, 'user-denied-read', 'user', 'user');
         };
         if (command.kind === 'read') return await openRead(command.asked, command.marked);
         const { effect, host, marker } = command;
@@ -1439,12 +1438,12 @@ export function installRequest(pi: ExtensionAPI, options: {
    * the one the dialog makes when it is closed. No call of this session made the answer, so its records name none.
    */
   const decideHeld = (session: SandboxSession, request: HeldRequest, allow: boolean): HeldDecision => {
-    const ruled = (target: string, reason: NetworkDenialCode | ReadDenialCode): HeldDecision => {
-      options.records?.request(request.effect, target, { stage: 'rules', decider: 'rules', result: 'deny', reason }, {});
+    const ruled = (reason: NetworkDenialCode | ReadDenialCode): HeldDecision => {
+      options.records?.request(request.effect, targetOf(request), { stage: 'rules', decider: 'rules', result: 'deny', reason }, {});
       return { outcome: 'rules', code: reason };
     };
-    const refused = (target: string, reason: 'user-denied' | 'user-denied-send' | 'user-denied-read'): HeldDecision => {
-      options.records?.request(request.effect, target, { stage: 'user', decider: 'user', result: 'deny', reason }, {});
+    const refused = (reason: 'user-denied' | 'user-denied-send' | 'user-denied-read'): HeldDecision => {
+      options.records?.request(request.effect, targetOf(request), { stage: 'user', decider: 'user', result: 'deny', reason }, {});
       return { outcome: 'denied' };
     };
     if (allow && isStopped(controlNow())) return { outcome: 'stopped' };
@@ -1454,9 +1453,9 @@ export function installRequest(pi: ExtensionAPI, options: {
     let now: string;
     if (request.effect === 'read') {
       const { path } = request;
-      if (!allow) { rememberReadRefusal(session, path); return refused(path, 'user-denied-read'); }
+      if (!allow) { rememberReadRefusal(session, path); return refused('user-denied-read'); }
       const verdict = session.readVerdict(path);
-      if (!verdict.allow && verdict.code !== 'read-not-granted') return ruled(path, verdict.code);
+      if (!verdict.allow && verdict.code !== 'read-not-granted') return ruled(verdict.code);
       if (verdict.allow && verdict.by === 'readable') {
         already = verdict.by;
         now = `This session can already read ${JSON.stringify(path)}, so no new grant was made.`;
@@ -1465,17 +1464,17 @@ export function installRequest(pi: ExtensionAPI, options: {
       const { effect, host } = request;
       if (!allow) {
         rememberRefusal(session, effect === 'send' ? 'send' : 'host', host);
-        return refused(host, effect === 'send' ? 'user-denied-send' : 'user-denied');
+        return refused(effect === 'send' ? 'user-denied-send' : 'user-denied');
       }
       const verdict = verdictOf(session, effect, host, Date.now());
       if (!verdict.allow && verdict.code === 'mode-off') return { outcome: 'stopped' };
-      if (!verdict.allow && !userMayOpen(effect, verdict.code)) return ruled(host, verdict.code);
+      if (!verdict.allow && !userMayOpen(effect, verdict.code)) return ruled(verdict.code);
       if (verdict.allow) {
         already = verdict.by;
         now = `This session already admits ${effectText(effect, host)} by its current network mode or a grant, so no new grant was made.`;
       } else now = grantedText(effect, host, openHost(session, request, 'user', 'user', {}));
     }
-    if (already) options.records?.request(request.effect, request.effect === 'read' ? request.path : request.host, { stage: 'rules', decider: 'rules', result: 'allow', reason: already }, {});
+    if (already) options.records?.request(request.effect, targetOf(request), { stage: 'rules', decider: 'rules', result: 'allow', reason: already }, {});
     // A custom message is never recorded as an instruction of the user, so it cannot make the auditor allow a host operation.
     try { pi.sendMessage({ customType: HELD_MESSAGE, content: heldAllowedText(now), display: true }, { triggerTurn: true }); }
     catch { /* pi reports a run that fails to start by itself; the grant stands either way */ }

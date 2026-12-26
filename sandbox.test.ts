@@ -1044,6 +1044,28 @@ integration('denyRead, credentials and the write protection win over a read gran
     assert.deepEqual(session.activeReads().map(grant => grant.path), [`${root}/tree`]);
   } finally { process.env.HOME = previousHome; await session.stop(); rmSync(root, { recursive: true, force: true }); }
 });
+integration('the log directories SRT makes writable stay read-only under a read grant on what is around them', async () => {
+  const root = realpathSync(mkdtempSync('/tmp/hiraishi-read-logs-'));
+  const home = `${root}/home`, previousHome = process.env.HOME;
+  // The working directory next to one of them makes a grant on their parent open entry by entry.
+  for (const name of ['.claude/projects/app', '.claude/debug', '.claude/skills', '.npm/_logs']) mkdirSync(`${home}/${name}`, { recursive: true });
+  for (const name of ['.claude/debug/log', '.claude/skills/one', '.npm/_logs/log']) writeFileSync(`${home}/${name}`, 'original');
+  process.env.HOME = home;
+  const session = new SandboxSession(`${home}/.claude/projects/app`, `${root}/config.json`, validateConfig(socatPath ? { socatPath } : {}));
+  try {
+    await session.start();
+    for (const name of ['.claude', '.npm']) {
+      assert.deepEqual(session.readVerdict(`${home}/${name}`), { allow: false, code: 'read-not-granted' });
+      session.grantRead(`${home}/${name}`, soon());
+    }
+    assert.match((await shell(session, `cat ${home}/.claude/skills/one`)).output, /^original/);
+    assert.notEqual((await shell(session, `cat ${home}/.claude/debug/log`)).exitCode, 0);
+    for (const name of ['.claude/debug', '.npm/_logs']) {
+      await shell(session, `echo x > ${home}/${name}/new; echo x > ${home}/${name}/log`);
+      assert.deepEqual([readdirSync(`${home}/${name}`), readFileSync(`${home}/${name}/log`, 'utf8')], [['log'], 'original'], name);
+    }
+  } finally { process.env.HOME = previousHome; await session.stop(); rmSync(root, { recursive: true, force: true }); }
+});
 integration('a stop closes the read grants without losing them, and a mode change keeps them', async () => {
   const f = await fixture();
   try {
@@ -1054,7 +1076,10 @@ integration('a stop closes the read grants without losing them, and a mode chang
     await f.session.changeMode('off');
     assert.match((await shell(f.session, read)).output, /outside fixture/, 'the network mode alone does not matter');
     stopped = true;
-    assert.notEqual((await shell(f.session, read)).exitCode, 0);
+    const closed = await shell(f.session, read);
+    assert.notEqual(closed.exitCode, 0);
+    assert.match(closed.output, /^\[Hiraishi: the user stopped everything with \/hiraishi off, so the read grants open nothing until \/hiraishi on\.\]/);
+    await assert.rejects(createOperations(f.session).read.readFile(`${f.root}/outside/secret`), /ENOENT[\s\S]*the user stopped everything/);
     stopped = false;
     assert.match((await shell(f.session, read)).output, /outside fixture/);
   } finally { await f.cleanup(); }

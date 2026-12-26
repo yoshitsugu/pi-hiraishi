@@ -914,11 +914,11 @@ export type ReadGrant = { path: string; expiresAt: number };
 export type ReadDenialCode = 'read-path' | 'read-not-directory' | 'read-changed' | 'read-protected' | 'read-too-wide' | 'user-denied-read' | 'read-not-granted';
 export const readDenialActions: Record<ReadDenialCode, string> = {
   'read-path': 'not a path this request takes. Name one directory by its absolute path or by ~/, without *, ?, [, ], { or }.',
-  'read-not-directory': 'not an existing directory. For a file, ask for the directory that holds it.',
+  'read-not-directory': 'not a directory that exists and can be opened. For a file, ask for the directory that holds it.',
   'read-changed': 'no longer the directory that was asked for. Ask again if it is still needed.',
   'read-protected': "never opened for reading: HOME itself and what is above it, pi's own state, this session's private files, credentials, denyRead, /proc, /sys and /dev, and the log directories that the sandbox would make writable (~/.npm/_logs, ~/.claude/debug) stay closed whoever asks. Do not ask for it again; if it only contains one of these, ask for a narrower directory.",
   'read-too-wide': 'too wide to open around a directory this session can write: it holds too many entries. Ask for a narrower directory.',
-  'user-denied-read': 'refused by the user in this session. Do not ask for it, or for a directory in it, again.',
+  'user-denied-read': 'refused by the user in this session, or it holds a directory the user refused. Do not ask for it, for a directory in it or for one around it again.',
   'read-not-granted': 'outside what this session may read.',
 };
 export type ReadVerdict =
@@ -950,6 +950,7 @@ export interface ReadQuery {
 const kernelDirectories = ['/proc', '/sys', '/dev'];
 /** Directories in HOME that SRT makes writable when a read grant names exactly them. */
 export const runtimeWritableDirectories = ['.npm/_logs', '.claude/debug'];
+const isRuntimeWritable = (path: string): boolean => runtimeWritableDirectories.some(name => path === join(canonicalPath(homedir()), name));
 /**
  * The one place a directory is judged. Asking, answering a dialog, deciding a held request and starting a command all come
  * here, so a path that was swapped or hidden since the last time is refused again.
@@ -961,14 +962,14 @@ export function readVerdict(query: ReadQuery): ReadVerdict {
   if ('code' in target) return refuse(target.code);
   if (target.path !== path) return refuse('read-changed');
   const agentDirs = agentDirectories(query.agentDir);
-  if (readRootError(path, agentDirs) || kernelDirectories.some(root => within(path, root)) || runtimeWritableDirectories.some(name => path === join(canonicalPath(homedir()), name)) ||
+  if (readRootError(path, agentDirs) || kernelDirectories.some(root => within(path, root)) || isRuntimeWritable(path) ||
       query.privatePaths.some(secret => overlaps(path, canonicalPath(secret))) ||
       hiddenPaths(config, agentDirs, query.configPath).some(hidden => within(path, hidden) || within(path, canonicalPath(hidden)))) return refuse('read-protected');
   if ([query.cwd, ...config.readOnly, ...config.readWrite, ...systemReadPaths].some(root => within(path, root))) return { allow: true, by: 'readable' };
   const inForce = query.grants.filter(grant => grant.expiresAt > query.now);
   const covering = inForce.filter(grant => within(path, grant.path));
   if (covering.length) return { allow: true, by: 'readable', expiresAt: Math.max(...covering.map(grant => grant.expiresAt)) };
-  if (query.denied.some(root => within(path, root))) return refuse('user-denied-read');
+  if (query.denied.some(root => overlaps(path, root))) return refuse('user-denied-read');
   if (!readBinds([...inForce.map(grant => grant.path), path], query.writable)) return refuse('read-too-wide');
   // The ceiling is compared as it was resolved when the session started: resolved again, a root swapped for a link would
   // carry the ceiling to wherever the link leads.
@@ -978,12 +979,13 @@ export function readVerdict(query: ReadQuery): ReadVerdict {
 export const READ_BIND_LIMIT = 1000;
 /**
  * What SRT binds to open these directories, or undefined when that is too much or cannot be listed. A directory around a
- * writable root is opened entry by entry, without its links: SRT binds what a link entry leads to, which can lie outside.
+ * writable root is opened entry by entry, without its links, because SRT binds what a link leads to, which can lie
+ * outside, and without the directories that SRT would make writable.
  */
 export function readBinds(paths: readonly string[], writable: readonly string[]): string[] | undefined {
   try {
-    const binds = [...new Set(paths.flatMap(path => expandReadGrant(path, [...writable])))].filter(isRealPath);
-    return binds.length <= READ_BIND_LIMIT ? binds : undefined;
+    const entries = [...new Set(paths.flatMap(path => expandReadGrant(path, [...writable])))];
+    return entries.length <= READ_BIND_LIMIT ? entries.filter(path => isRealPath(path) && !isRuntimeWritable(path)) : undefined;
   } catch { return undefined; }
 }
 /**
@@ -991,14 +993,15 @@ export function readBinds(paths: readonly string[], writable: readonly string[])
  * their path as it is now.
  */
 export function openReads(query: Omit<ReadQuery, 'path'>): { binds: string[]; closed: { path: string; code: ReadDenialCode }[] } {
-  const binds = new Set<string>(), closed: { path: string; code: ReadDenialCode }[] = [];
+  const open: string[] = [], closed: { path: string; code: ReadDenialCode }[] = [];
+  let binds: string[] = [];
   for (const { path } of query.grants.filter(grant => grant.expiresAt > query.now)) {
     const verdict = readVerdict({ ...query, path });
-    const own = verdict.allow ? readBinds([path], query.writable) : undefined;
-    if (!own || binds.size + own.length > READ_BIND_LIMIT) closed.push({ path, code: verdict.allow ? 'read-too-wide' : verdict.code });
-    else for (const bind of own) binds.add(bind);
+    const wider = verdict.allow ? readBinds([...open, path], query.writable) : undefined;
+    if (!wider) closed.push({ path, code: verdict.allow ? 'read-too-wide' : verdict.code });
+    else { open.push(path); binds = wider; }
   }
-  return { binds: [...binds], closed };
+  return { binds, closed };
 }
 export const isRealPath = (path: string): boolean => { try { return realpathSync(path) === path; } catch { return false; } };
 // A tool that looks for its files from $HOME runs against the fresh home, so a grant inside the user's real home has to

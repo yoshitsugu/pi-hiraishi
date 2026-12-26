@@ -1027,6 +1027,24 @@ test('the grants of one command open real directories only, and a wide one never
     rmSync(`${root}/wide/one-more`);
     assert.deepEqual(readVerdict({ ...query, path: `${root}/wide`, grants: [] }), { allow: false, code: 'read-not-granted' });
     assert.deepEqual(readVerdict({ ...query, path: `${root}/wide`, grants: [grant('small')] }), { allow: false, code: 'read-too-wide' }, 'the grants in force count too');
+    // What the rules let the user open, the next command opens: grants that share entries count them once.
+    for (let index = 0; index < READ_BIND_LIMIT / 2 + 100; index++) writeFileSync(`${root}/tree/project/${index}`, '');
+    const nested = { ...query, writable: [`${root}/tree/project/deep`] };
+    mkdirSync(`${root}/tree/project/deep`);
+    assert.deepEqual(readVerdict({ ...nested, cwd: `${root}/small`, path: `${root}/tree`, grants: [grant('tree/project')] }), { allow: false, code: 'read-not-granted' });
+    assert.deepEqual(openReads({ ...nested, cwd: `${root}/small`, grants: [grant('tree/project'), grant('tree')] }).closed, []);
+    // Together over the limit: the later one is dropped, the earlier one stays.
+    const both = openReads({ ...nested, cwd: `${root}/small`, writable: [...nested.writable, `${root}/wide/project`], grants: [grant('tree/project'), grant('wide')] });
+    assert.deepEqual([both.binds.length, both.closed], [READ_BIND_LIMIT / 2 + 100, [{ path: `${root}/wide`, code: 'read-too-wide' }]]);
+    // Credentials kept elsewhere behind a link are credentials there too.
+    const previousHome = process.env.HOME;
+    process.env.HOME = `${root}/home`;
+    try {
+      mkdirSync(`${root}/home`);
+      assert.deepEqual(readVerdict({ ...query, path: `${root}/outside`, grants: [] }), { allow: false, code: 'read-not-granted' });
+      symlinkSync(`${root}/outside`, `${root}/home/.ssh`);
+      assert.deepEqual(readVerdict({ ...query, path: `${root}/outside`, grants: [] }), { allow: false, code: 'read-protected' });
+    } finally { process.env.HOME = previousHome; }
     assert.deepEqual(readVerdict({ ...query, path: `${root}/tree/lib`, grants: [grant('tree', now + 5), grant('tree/lib', now + 9)] }), { allow: true, by: 'readable', expiresAt: now + 9 });
   } finally { rmSync(root, { recursive: true, force: true }); }
 });

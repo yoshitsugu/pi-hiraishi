@@ -3381,8 +3381,9 @@ test('a directory outside the ceiling is the user decision, shown by its real pa
     assert.deepEqual(h.status(await h.run({ effect: `read ${h.root}/docs`, reason: 'more' })), ['denied', 'user-denied-read']);
     const shown = h.selects.length;
     mkdirSync(`${h.root}/docs/other`);
-    for (const path of [`${h.root}/docs`, `${h.root}/link`, `${h.root}/docs/other`]) assert.deepEqual(h.status(await h.run({ effect: `read ${path}`, reason: 'again' })), ['denied', 'user-denied-read'], path);
-    assert.equal(h.selects.length, shown, 'a refusal covers the directory and what is below it, under any name');
+    for (const path of [`${h.root}/docs`, `${h.root}/link`, `${h.root}/docs/other`, h.root]) assert.deepEqual(h.status(await h.run({ effect: `read ${path}`, reason: 'again' })), ['denied', 'user-denied-read'], path);
+    assert.equal(h.selects.length, shown, 'a refusal covers the directory, what is below it and what is around it, under any name');
+    assert.deepEqual(h.requested().at(-1), { ...h.requested().at(-1), effect: 'read', target: h.root, decider: 'user', result: 'deny', reason: 'user-denied-read' });
     assert.match((await h.run({ effect: `read ${h.root}/docs/api`, reason: 'again' })).content[0].text, /can already read/, 'what the user opened before stays open');
     assert.deepEqual(h.installed.screen(h.session).split('\n').filter(line => line.startsWith('- read')), [`- read "${h.root}/docs/api"（残り 30分）`]);
   } finally { h.close(); }
@@ -3429,6 +3430,56 @@ test('a directory that is swapped, hidden or removed while the user decides is n
       assert.deepEqual(h.reads(), []);
     } finally { h.close(); }
   }
+});
+
+test('a read that is cancelled, or allowed on a session that is no longer ready, opens nothing and refuses nothing', async () => {
+  const h = readHarness();
+  const select = h.ctx.ui.select;
+  const during = (step: () => void) => { (h.ctx.ui as any).select = async (...args: Parameters<typeof select>) => { step(); return select(...args); }; };
+  const state = (value: string) => { (h.session as unknown as { state: string }).state = value; };
+  const ask = (signal?: AbortSignal) => h.run({ effect: `read ${h.root}/docs`, reason: 'look' }, signal);
+  try {
+    const controller = new AbortController();
+    during(() => controller.abort());
+    h.answers.push('許可');
+    await assert.rejects(ask(controller.signal), /Hiraishi request cancelled/);
+    during(() => state('switching'));
+    h.answers.push('許可');
+    await assert.rejects(ask(), /the sandbox was changing or had ended/);
+    state('ready');
+    assert.deepEqual(h.reads(), []);
+    during(() => {});
+    h.answers.push('許可');
+    assert.deepEqual(h.status(await ask()), ['granted', 'user'], 'neither was remembered as a refusal');
+  } finally { h.close(); }
+});
+
+test('an answer never shortens what was opened meanwhile', async () => {
+  const h = readHarness({ deadlineMs: 40, hold: true });
+  try {
+    const later = Date.now() + 100 * 60_000;
+    assert.deepEqual(h.status(await h.run({ effect: `read ${h.root}/docs`, reason: 'look', minutes: 5 })), ['denied', 'deadline']);
+    h.session.grantRead(`${h.root}/docs`, later);
+    h.held.answer('k1', true);
+    assert.equal(h.session.activeReads()[0]!.expiresAt, later);
+    assert.match(h.messages[0]!.message.content, /can already read/);
+  } finally { h.close(); }
+  const open = readHarness();
+  try {
+    const later = Date.now() + 100 * 60_000, select = open.ctx.ui.select;
+    (open.ctx.ui as any).select = async (...args: Parameters<typeof select>) => { open.session.grantRead(`${open.root}/docs`, later); return select(...args); };
+    open.answers.push('許可');
+    assert.match((await open.run({ effect: `read ${open.root}/docs`, reason: 'look', minutes: 5 })).content[0].text, /can already read/);
+    assert.equal(open.session.activeReads()[0]!.expiresAt, later);
+  } finally { open.close(); }
+});
+
+test('a directory around the ceiling is not inside it', async () => {
+  const h = readHarness({ hasUI: false });
+  try {
+    h.session.config.maxReadOnly.splice(0, 1, `${h.root}/docs/api`);
+    assert.deepEqual(h.status(await h.run({ effect: `read ${h.root}/docs`, reason: 'look' })), ['denied', 'user-required']);
+  } finally { h.close(); }
 });
 
 test('a ceiling entry that was swapped for a link does not carry the ceiling along', async () => {

@@ -245,8 +245,8 @@ export class SandboxSession {
    * `told` drops those once the agent has read it.
    */
   private startReads(): { reads: string[]; ended: string; told: () => void } {
-    if (!this.reads.size || this.stopped()) return { reads: [], ended: '', told: () => {} };
     const now = Date.now();
+    if (this.stopped()) return { reads: [], ended: this.activeReads(now).length ? '[Hiraishi: the user stopped everything with /hiraishi off, so the read grants open nothing until /hiraishi on.]' : '', told: () => {} };
     const { binds, closed } = openReads(this.readQuery(now));
     const lines = [
       ...[...this.reads.values()].filter(grant => grant.expiresAt <= now).map(({ path }) => ({ path, why: 'the read grant for it has expired. Ask hiraishi_request for it again if it is still needed.' })),

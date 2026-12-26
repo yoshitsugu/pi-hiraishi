@@ -23,7 +23,7 @@ export type HeldRequest = Asked & (
   | { readonly effect: 'send'; readonly host: string; readonly ceiling?: NetworkMode }
   | { readonly effect: 'read'; readonly path: string });
 /** What a request is about, for the record and to find the request for the same thing. */
-const targetOf = (request: HeldRequest): string => request.effect === 'read' ? request.path : request.host;
+export const targetOf = (request: HeldRequest): string => request.effect === 'read' ? request.path : request.host;
 /** What the user decides, on one line. The dialog and the held list both show this, so neither says less than the other. */
 export const describeRequest = (request: HeldRequest, worker?: HeldRow['worker']): string => {
   const what = request.effect === 'read' ? exact(request.path) : `https://${request.host}/`;
@@ -66,8 +66,6 @@ export function parseHeldDecision(value: unknown): HeldDecision | undefined {
   return value.code === undefined && (value.outcome === 'granted' || value.outcome === 'open' || value.outcome === 'denied' || value.outcome === 'stopped' || value.outcome === 'not-ready')
     ? { outcome: value.outcome } : undefined;
 }
-
-const describe = ({ request, worker }: HeldRow): string => describeRequest(request, worker);
 
 export interface HeldOptions {
   records?: Records;
@@ -180,7 +178,7 @@ export class HeldRequests {
     if (!this.count) return [];
     const worker = this.options.worker();
     return [`保留: ${this.count} 件(${worker ? '親の画面で決める' : '許可: /hiraishi allow <符号>、拒否: /hiraishi deny <符号>'})`,
-      ...this.rows.map(row => `- ${worker ? '' : `${row.code}: `}${describe(row)}、${Math.max(0, Math.floor((now - row.at) / 60_000))}分前、理由: ${recordText(row.request.reason, REASON_CHARACTERS)}`)];
+      ...this.rows.map(row => `- ${worker ? '' : `${row.code}: `}${describeRequest(row.request, row.worker)}、${Math.max(0, Math.floor((now - row.at) / 60_000))}分前、理由: ${recordText(row.request.reason, REASON_CHARACTERS)}`)];
   }
 
   private find(peer: HeldPeer | undefined, id: string): HeldRow | undefined { return this.rows.find(row => row.id === id && row.peer === peer); }
@@ -198,7 +196,7 @@ export class HeldRequests {
     this.record(row, 'held');
     this.options.changed();
     if (!this.options.worker())
-      this.options.notify(`Hiraishi: 時間切れの要求を保留にしました。${row.code}: ${describe(row)}。許可: /hiraishi allow ${row.code}、拒否: /hiraishi deny ${row.code}`);
+      this.options.notify(`Hiraishi: 時間切れの要求を保留にしました。${row.code}: ${describeRequest(row.request, row.worker)}。許可: /hiraishi allow ${row.code}、拒否: /hiraishi deny ${row.code}`);
   }
 
   private drop(row: HeldRow, outcome: string): void {
@@ -235,12 +233,12 @@ export class HeldRequests {
     }
     const where = row.peer ? '親と作業者の両方で ' : '';
     const target = request.effect === 'read' ? `${exact(request.path)} の読み取り` : request.effect === 'send' ? `https://${request.host}/ への送信` : `https://${request.host}/`;
-    this.options.notify(`Hiraishi: ${decision.outcome === 'granted' ? `保留 ${code} を許可しました: ${describe(row)}。エージェントに知らせを送りました。`
+    this.options.notify(`Hiraishi: ${decision.outcome === 'granted' ? `保留 ${code} を許可しました: ${describeRequest(row.request, row.worker)}。エージェントに知らせを送りました。`
       : decision.outcome === 'denied' ? `保留 ${code} を拒否しました。このあとも ${target} を拒否し続けます。`
       : decision.outcome === 'stopped' ? `off の間は許可できません。保留 ${code} は残っています。${where}/hiraishi on を打ってから、もう一度許可してください。`
       : decision.outcome === 'open' ? `保留 ${code} の${request.effect === 'read' ? 'フォルダは、すでに読めます' : '宛先は、今のモードか付与ですでに通ります'}。新しい付与は作っていません。エージェントに知らせを送りました。`
       : decision.outcome === 'not-ready' ? `今は受け取れません。会話の要約中、エージェントの応答の切れ目、サンドボックスの切り替え中か、サンドボックスが使えない状態です。保留 ${code} は残っています。少し待ってから、もう一度決めてください。`
-      : `保留 ${code} は許可できません。今の規則が ${describe(row)} を拒否します(${decision.outcome === 'rules' ? decision.code : ''})。一覧から外しました。`}`);
+      : `保留 ${code} は許可できません。今の規則が ${describeRequest(row.request, row.worker)} を拒否します(${decision.outcome === 'rules' ? decision.code : ''})。一覧から外しました。`}`);
   }
 
   private record(row: HeldRow, outcome: string): void {
