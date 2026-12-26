@@ -6,12 +6,14 @@ import { join } from 'node:path';
 import { parseInstructionSet, type InstructionSet } from './instructions.ts';
 import { validRouteSocket } from './policy.ts';
 import {
-  DIALOG_LINE_BYTES, DIALOG_CHOICE_CHARACTERS, DIALOG_PENDING_LIMIT, dialogView, dialogQuestionError, type DialogEvents, type DialogQuestion, type DialogResult,
+  DIALOG_LINE_BYTES, DIALOG_CHOICE_CHARACTERS, DIALOG_PENDING_LIMIT, dialogView, dialogQuestionError, keysOnly, object, type DialogEvents, type DialogQuestion, type DialogResult,
   type PendingDialog, type RemoteDialog,
 } from './dialogs.ts';
 
 /** One line is at most 256 KiB on both sides; a line that grows past it ends the connection. */
 export const ROUTE_LINE_BYTES = DIALOG_LINE_BYTES;
+/** Both sides name the version in their first line, so sessions that would misread a later line never connect. */
+export const ROUTE_VERSION = 2;
 /** The server drops a connection that does not say hello within this long. */
 export const HELLO_TIMEOUT_MS = 5_000;
 /** The client treats a route whose first state does not arrive within this long as absent. */
@@ -35,8 +37,6 @@ export interface RouteWorker { name: string; status: 'unconnected' | 'connected'
 interface Connection { answered: Set<string>; failed: boolean; name: string; offStops: number; peer: RemoteDialog['peer']; pending: Set<string> }
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-const object = (value: unknown): value is Record<string, unknown> => !!value && typeof value === 'object' && !Array.isArray(value);
-const keysOnly = (value: Record<string, unknown>, keys: readonly string[]) => Object.keys(value).every(key => keys.includes(key));
 function parseAsk(value: unknown): { id: string; question: DialogQuestion } | undefined {
   if (!object(value) || !keysOnly(value, ['type', 'id', 'dialog', 'title', 'choices', 'continuation']) || value.type !== 'ask' ||
       typeof value.id !== 'string' || !UUID.test(value.id)) return undefined;
@@ -69,13 +69,13 @@ class LineBuffer {
   }
 }
 
-const stateLine = (state: RouteState) => `${JSON.stringify({ type: 'state', off: state.off, stops: state.stops, pending: state.pending, instructions: state.instructions, hasUI: state.hasUI })}\n`;
+const stateLine = (state: RouteState) => `${JSON.stringify({ type: 'state', v: ROUTE_VERSION, off: state.off, stops: state.stops, pending: state.pending, instructions: state.instructions, hasUI: state.hasUI })}\n`;
 
 function parseState(value: unknown): RouteState {
   const fail = (): never => { throw new Error('Invalid route state'); };
   if (!value || typeof value !== 'object' || Array.isArray(value)) fail();
   const record = value as Record<string, unknown>;
-  if (Object.keys(record).some(key => !['type', 'off', 'stops', 'pending', 'instructions', 'hasUI'].includes(key)) || record.type !== 'state' || typeof record.off !== 'boolean' ||
+  if (Object.keys(record).some(key => !['type', 'v', 'off', 'stops', 'pending', 'instructions', 'hasUI'].includes(key)) || record.type !== 'state' || record.v !== ROUTE_VERSION || typeof record.off !== 'boolean' ||
       typeof record.stops !== 'number' || !Number.isInteger(record.stops) || record.stops < 0 || typeof record.hasUI !== 'boolean' || typeof record.pending !== 'boolean') fail();
   return { off: record.off as boolean, stops: record.stops as number, pending: record.pending as boolean, instructions: parseInstructionSet(record.instructions), hasUI: record.hasUI as boolean };
 }
@@ -341,9 +341,9 @@ export class RouteServer {
           socket.destroy();
           return;
         }
-        const hello = message as Record<string, unknown> | null;
-        if (!hello || typeof hello !== 'object' || Array.isArray(hello) || hello.type !== 'hello' || typeof hello.token !== 'string' ||
-            Object.keys(hello).some(key => key !== 'type' && key !== 'token')) { socket.destroy(); return; }
+        const hello = message;
+        if (!object(hello) || !keysOnly(hello, ['type', 'v', 'token']) || hello.type !== 'hello' || hello.v !== ROUTE_VERSION ||
+            typeof hello.token !== 'string') { socket.destroy(); return; }
         const row = this.tokens.get(hello.token);
         // An unknown token, and a token whose previous connection is still up, are refused without an answer. A token
         // whose connection closed may connect again: the child's /reload and /new reconnect with the same token.
@@ -535,7 +535,7 @@ export function connectRoute(address: RouteAddress, events: RouteClientEvents): 
       next.on('connect', () => {
         if (settled) return;
         connected = true;
-        next.write(`${JSON.stringify({ type: 'hello', token: address.token })}\n`);
+        next.write(`${JSON.stringify({ type: 'hello', v: ROUTE_VERSION, token: address.token })}\n`);
       });
       next.on('data', chunk => {
         const received = lines.feed(chunk);

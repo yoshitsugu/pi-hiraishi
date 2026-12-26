@@ -515,7 +515,7 @@ test('a send in a session that cannot ask the user is refused, and a delegated s
       const outcome = await h.run({ effect: 'send upload.invalid', reason: 'post' });
       assert.equal((outcome.details as any).status, 'denied', JSON.stringify(options));
       assert.equal((outcome.details as any).reason, 'user-required');
-      assert.match((outcome.content[0] as any).text, /Nothing was sent/);
+      assert.match((outcome.content[0] as any).text, /could not be asked about sending to https:\/\/[^ ]+, so it is refused and nothing changed/);
       assert.equal(h.selects.length, 0, JSON.stringify(options));
       assert.deepEqual(h.session.activeGrants(), []);
     } finally { h.close(); }
@@ -2245,7 +2245,7 @@ test('a deny, an escalate without a user and an allow that quotes nothing the us
     h.outputs.push(judged('escalate', '', ['main is not named']));
     const unsure = await h.run(push({ REMOTE: 'origin', BRANCH: 'main' }));
     assert.equal((unsure.details as any).reason, 'user-required');
-    assert.match(unsure.content[0].text, /It is not clear that the user's instructions include this run, and this session cannot ask the user/);
+    assert.match(unsure.content[0].text, /It is not clear that the user's instructions include this run\. The user could not be asked about the run of push-branch, so it is refused and nothing changed/);
 
     h.outputs.push(judged('allow', 'push to main please'));
     const unquoted = await h.run(push({ REMOTE: 'origin', BRANCH: 'fix-4' }));
