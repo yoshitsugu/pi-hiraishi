@@ -6,7 +6,7 @@ import { once } from 'node:events';
 import { dirname, join } from 'node:path';
 import { createServer } from 'node:net';
 import { getDefaultWritePaths, SandboxManager } from '@anthropic-ai/sandbox-runtime';
-import { ceilingOf, loadConfig, mergeGrants, parseGrants, validateConfig, type Config, type NetworkMode } from './policy.ts';
+import { ceilingOf, loadConfig, mergeGrants, parseGrants, sandboxReach, validateConfig, type Config, type NetworkMode } from './policy.ts';
 import { SandboxSession } from './session.ts';
 import { Records } from './records.ts';
 import { INSTRUCTION_ENTRY, recordedInProcess } from './instructions.ts';
@@ -1814,6 +1814,61 @@ integration('a grant inside the real home is reached through the temporary home 
   } finally { await f.cleanup(); }
 });
 
+integration('the programs that start the sandbox are not looked up where a subagent or a parent sandbox can write', async () => {
+  const root = realpathSync(mkdtempSync('/tmp/hiraishi-lookup-'));
+  const previous = process.env.PATH;
+  const [project, ceiling, parent, own, outside] = ['project', 'ceiling', 'parent', 'own', 'outside'].map(name => `${root}/${name}`) as [string, string, string, string, string];
+  for (const dir of [project, ceiling, parent, own, outside]) mkdirSync(dir);
+  process.env.PATH = [project, ceiling, parent, own, outside, previous].join(':');
+  const config = { ...validateConfig({ ...(socatPath ? { socatPath } : {}), readWrite: [own], maxReadWrite: [ceiling] }), parentWriteRoots: [parent] };
+  const session = new SandboxSession(project, `${root}/config.json`, config);
+  try {
+    await session.start();
+    const runnerPath = (of: SandboxSession) => readFileSync(`/proc/${(of as unknown as { runner: { pid: number } }).runner.pid}/environ`, 'utf8')
+      .split('\0').find(entry => entry.startsWith('PATH='))!.slice(5).split(':');
+    const found = (path: string[]) => [project, ceiling, parent, own, outside].filter(dir => path.includes(dir));
+    assert.deepEqual(found(runnerPath(session)), [outside]);
+    // Inside the sandbox a program from there runs with the sandbox's own permissions, so it can still be found.
+    const inside = (await shellIn(session, 'printf %s "$PATH"')).output.split(':');
+    assert.deepEqual(found(inside), [ceiling, parent, outside]);
+    // A subagent that holds none of these grants starts its own sandbox on the host just the same.
+    let child: SandboxSession | undefined;
+    const children = new SubagentSandboxes((from, childConfig, cwd) => child = new SandboxSession(cwd, from.configPath, childConfig, from.agentDir, true));
+    mkdirSync(`${project}/sub`);
+    const opened = await children.open(session, {} as ExtensionToolContext, { networkMode: 'off', readOnly: [], readWrite: [], workspace: `${project}/sub` }, new AbortController().signal);
+    try { assert.deepEqual(found(runnerPath(child!)), [outside]); } finally { await opened.close(); }
+  } finally {
+    if (previous === undefined) delete process.env.PATH; else process.env.PATH = previous;
+    await session.stop();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+integration('the shell startup files of the user neither run nor reach the sandbox', async () => {
+  const root = realpathSync(mkdtempSync('/tmp/hiraishi-startup-'));
+  const previous = process.env.HOME;
+  for (const dir of ['home', 'project']) mkdirSync(`${root}/${dir}`);
+  writeFileSync(`${root}/home/.bashrc`, `touch ${root}/ran\nexport HIRAISHI_TEST_SECRET=exported PATH=${root}/home/bin:$PATH\n`);
+  symlinkSync('/usr/bin', `${root}/link`);
+  const path = process.env.PATH;
+  process.env.HOME = `${root}/home`;
+  process.env.PATH = `${root}/link:/usr/bin`;
+  const session = new SandboxSession(`${root}/project`, `${root}/config.json`, validateConfig(socatPath ? { socatPath } : {}));
+  try {
+    await session.start();
+    const seen = await shellIn(session, 'printf "%s|%s" "$HIRAISHI_TEST_SECRET" "$PATH"');
+    assert.match(seen.output, /^\|/);
+    assert(!seen.output.includes(`${root}/home/bin`), seen.output);
+    assert(seen.output.split(':').includes(`${root}/link`), 'an entry arrives as pi has it, a link included');
+    assert.equal(existsSync(`${root}/ran`), false);
+  } finally {
+    if (previous === undefined) delete process.env.HOME; else process.env.HOME = previous;
+    if (path === undefined) delete process.env.PATH; else process.env.PATH = path;
+    await session.stop();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
 integration('host and subagent children reach the same real home grant through their own temporary homes', async () => {
   const f = await homeGrantFixture();
   const children = new SubagentSandboxes();
@@ -1837,7 +1892,7 @@ integration('host and subagent children reach the same real home grant through t
     scope: () => ({
       ceiling: ceilingOf(f.session.config, f.session.cwd, f.session.network),
       protectedNames: f.session.config.protectedNames,
-      writable: [f.session.cwd, ...f.session.config.readWrite], denyRead: f.session.config.denyRead,
+      writable: [f.session.cwd, ...f.session.config.readWrite], reach: sandboxReach(f.session.config, f.session.cwd), denyRead: f.session.config.denyRead,
       deniedHosts: f.session.deniedHosts(), inheritedHosts: f.session.config.deniedHosts ?? [], deniedSendHosts: f.session.deniedSendHosts(), refusedDefinitions: [],
       instructions: { items: [], omitted: 0 },
     }),

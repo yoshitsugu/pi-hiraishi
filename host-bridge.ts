@@ -4,7 +4,7 @@ import { homedir } from 'node:os';
 import { isAbsolute } from 'node:path';
 import { checkArgumentShapes, type ArgumentSchema } from './argument-shapes.ts';
 import type { ExtensionAPI, ExtensionToolContext, ToolInfo } from '@earendil-works/pi-coding-agent';
-import { canonicalPath, ceilingViolations, exceedsNetworkCeiling, inheritedRefusals, INHERITED_DEFINITION_LIMIT, INHERITED_LIST_LIMIT, narrowerMode, networkRank, parseGrants, isLoadedFrom, within, type Ceiling, type Config, type Grants, type HostCommand, type HostOperation, type NetworkMode } from './policy.ts';
+import { canonicalPath, ceilingViolations, exceedsNetworkCeiling, inheritedRefusals, INHERITED_DEFINITION_LIMIT, INHERITED_LIST_LIMIT, droppedPathNote, hostPath, narrowerMode, networkRank, noHostPath, parseGrants, pathEntries, reachedAt, isLoadedFrom, within, type Ceiling, type Config, type Grants, type HostCommand, type HostOperation, type NetworkMode } from './policy.ts';
 import type { Records } from './records.ts';
 import { INSTRUCTIONS_BUDGET, newest, type InstructionSet } from './instructions.ts';
 import { initialControl, isStopped, offSince, type Control } from './control.ts';
@@ -21,8 +21,8 @@ export interface HostScope {
   /** The names this session protects; a child keeps them whatever configuration it reads. */
   protectedNames: string[];
   writable: string[];
-  /** Directories the sandboxes of this session's own parents can write; they travel on to a grandchild. */
-  inheritedWriteRoots?: string[];
+  /** What sandboxReach gives for this session. It travels to a child, and no host command is taken from there. */
+  reach: string[];
   denyRead: string[];
   /** Destinations the user refused in this session; a child bounces a first request for them. */
   deniedHosts: string[];
@@ -35,7 +35,7 @@ export interface HostScope {
   /** The user's instructions this session holds: typed here at the top level, or received from its own parent. */
   instructions: InstructionSet;
 }
-export interface HostExec { (bin: string, args: string[], options: { timeout: number; cwd: string; env?: string[]; signal?: AbortSignal }): Promise<{ output: string; failed: boolean; aborted?: boolean }> }
+export interface HostExec { (bin: string, args: string[], options: { timeout: number; cwd: string; path: string[]; env?: string[]; signal?: AbortSignal }): Promise<{ output: string; failed: boolean; aborted?: boolean }> }
 /** How one run of a host operation ended. `output` is the tail of stdout and stderr together, as they arrived. */
 export interface ScriptRun { output: string; truncated: boolean; exitCode: number | null; signal?: string; timedOut: boolean; aborted: boolean; error?: string }
 export interface ScriptExec { (script: string, options: { name: string; cwd: string; env: Record<string, string>; timeout: number; signal: AbortSignal }): Promise<ScriptRun> }
@@ -89,6 +89,11 @@ const unique = (paths: string[]) => [...new Set(paths.map(canonicalPath))];
 const fieldOf = (value: unknown, key: string): string => {
   const field = (value as Record<string, unknown> | undefined)?.[key];
   return typeof field === 'string' ? field : '';
+};
+/** A child resolves what it is given, so a directory that a sandbox swapped for a link would give it the link's target. */
+const refuseMoved = (paths: readonly string[]) => {
+  const moved = paths.find(path => canonicalPath(path) !== path);
+  if (moved !== undefined) throw new Refused(`${moved} is no longer the directory this session was started with: it, or a directory above it, was replaced by a link. Nothing was started. The user has to put it back.`);
 };
 const grantPaths = (grants: Grants | undefined): string[] => grants
   ? [...grants.readOnly ?? [], ...grants.readWrite ?? [], ...grants.replace?.readOnly ?? [], ...grants.replace?.readWrite ?? [], ...grants.denyRead ?? []]
@@ -318,6 +323,10 @@ function request(value: unknown): Request {
 const defaultExec: HostExec = (bin, args, options) => new Promise(resolve => {
   const keys = [...new Set([...envKeys, ...(options.env ?? [])])];
   const env: NodeJS.ProcessEnv = Object.fromEntries(keys.filter(key => process.env[key] !== undefined).map(key => [key, process.env[key]!]));
+  env.PATH = options.path.join(':');
+  // A bash that the program starts with its stdin on our pipe takes that for a remote shell at shell level 1, and reads
+  // the user's startup files, which can put back what this PATH leaves out.
+  env.SHLVL = '1';
   const child = execFile(bin, args, { timeout: options.timeout * 1000, cwd: options.cwd, env, signal: options.signal, maxBuffer: 4 * 1024 * 1024 },
     (error, stdout, stderr) => resolve({
       output: `${stdout}${stderr}`.trim(),
@@ -435,12 +444,11 @@ export function installHostBridge(pi: ExtensionAPI, options: HostOptions) {
     const delegate = (name: 'readOnly' | 'readWrite') => {
       const wanted = [...new Set([...(requested?.[name] ?? []), ...(requested?.replace?.[name] ?? [])].map(canonicalPath))];
       for (const path of wanted)
-        if (!baseline[name].some(root => within(path, canonicalPath(root))))
+        if (!baseline[name].some(root => within(path, root)))
           throw new Error(`${name} ${path} is not in the configuration baseline, so a host-launched child cannot hold it; ask the user to add it to the configuration.`);
-      return unique([
-        ...wanted,
-        ...baseline[name].filter(path => scope.ceiling[name].some(root => within(path, canonicalPath(root)))),
-      ]);
+      const passed = [...new Set([...wanted, ...baseline[name].filter(path => scope.ceiling[name].some(root => within(path, root)))])];
+      refuseMoved(passed);
+      return passed;
     };
     // A child the caller says nothing about works as this session does now, so delegating a task does not take the
     // network away from it. Raising only the ceiling leaves the child at that mode until it is raised there.
@@ -453,7 +461,7 @@ export function installHostBridge(pi: ExtensionAPI, options: HostOptions) {
       cwd: workspace ?? canonicalPath(request.cwd ?? scope.writable[0]!),
       noHostCommands: true,
       ...(delegable.length ? { hostCommands: delegable } : {}),
-      parent: { protectedNames: [...new Set(scope.protectedNames)], writeRoots: unique([...scope.writable, ...scope.ceiling.readWrite, ...(scope.inheritedWriteRoots ?? [])]), cwd: canonicalPath(scope.writable[0]!), ...(route ? { route } : {}) },
+      parent: { protectedNames: [...new Set(scope.protectedNames)], writeRoots: scope.reach, cwd: canonicalPath(scope.writable[0]!), ...(route ? { route } : {}) },
       ...(refused.length ? { deniedHosts: refused } : {}),
       ...(refusedSend.length ? { deniedSendHosts: refusedSend } : {}),
       ...(refusedDefinitions.length ? { refusedDefinitions } : {}),
@@ -516,6 +524,7 @@ export function installHostBridge(pi: ExtensionAPI, options: HostOptions) {
     // answer can only be about this directory.
     let workspace: string | undefined;
     if (used.has('{grants}')) {
+      if (cwd === undefined) refuseMoved([scope.writable[0]!]);
       const requestedWorkspace = cwd ?? canonicalPath(request.cwd ?? scope.writable[0]!);
       let directory = false;
       try { directory = statSync(requestedWorkspace).isDirectory(); } catch { directory = false; }
@@ -523,8 +532,8 @@ export function installHostBridge(pi: ExtensionAPI, options: HostOptions) {
       workspace = requestedWorkspace;
     }
     const preview = used.has('{grants}') ? childGrants(requested, scope, request, childCeiling, workspace) : undefined;
-    const cwdOutside = cwd !== undefined && !scope.writable.some(root => within(cwd, canonicalPath(root))) &&
-      !scope.ceiling.readWrite.some(root => within(cwd, canonicalPath(root)));
+    const cwdOutside = cwd !== undefined && !scope.writable.some(root => within(cwd, root)) &&
+      !scope.ceiling.readWrite.some(root => within(cwd, root));
     // The paths the user is about to see. A directory swapped for a symlink while the dialog is open must not become the
     // child's workspace or a grant after the answer.
     const checkedPaths = [...new Set([...(cwd !== undefined ? [cwd] : []), ...(workspace !== undefined ? [workspace] : []), ...grantPaths(requested)])];
@@ -611,10 +620,10 @@ export function installHostBridge(pi: ExtensionAPI, options: HostOptions) {
     try { return await work(controller.signal); }
     finally { running.delete(controller); also?.delete(controller); signal?.removeEventListener('abort', abort); }
   };
-  const spawn = async (bin: string, argv: string[], timeout: number, cwd: string, env: string[] | undefined, signal?: AbortSignal) => {
+  const spawn = async (bin: string, argv: string[], timeout: number, cwd: string, path: string[], env: string[] | undefined, signal?: AbortSignal) => {
     if (signal?.aborted) return { output: '', failed: false, aborted: true };
     // The child's argv is exactly what the template asked for: nothing is appended after it.
-    return stoppedWithSession(signal, stopping => exec(bin, argv, { timeout, cwd, env, signal: stopping }));
+    return stoppedWithSession(signal, stopping => exec(bin, argv, { timeout, cwd, path, env, signal: stopping }));
   };
   /** Run a host operation from the dictionary. What may run, and with which values, is decided before this is called. */
   const runOperation = async (script: string, run: { name: string; cwd: string; env: Record<string, string>; timeout: number }, signal?: AbortSignal): Promise<ScriptRun> => {
@@ -645,7 +654,13 @@ export function installHostBridge(pi: ExtensionAPI, options: HostOptions) {
         for (const [placeholder, value] of [['{name}', p.name], ['{cwd}', p.cwd], ['{task}', p.task], ['{grants}', p.grants], ['{lines}', p.lines]] as const)
           if (value !== undefined && !used.has(placeholder)) throw new Error(`${operation.name} does not accept ${placeholder.slice(1, -1)}`);
         const bin = canonicalPath(command.path);
-        if (scope.writable.some(root => within(bin, canonicalPath(root)))) throw new Error(`Host command ${command.name} resolves inside a writable grant: ${bin}`);
+        const reached = reachedAt(command.path, scope.reach);
+        if (reached !== undefined)
+          throw new Refused(`Host command ${command.name} was not started: its path ${command.path} goes through ${reached}, which an agent can write (the working directory, readWrite, maxReadWrite, or the same of the session that started this one), so an agent may have replaced it. The user can put the program outside those directories and change its path in hostCommands.`);
+        const path = hostPath(pathEntries(), scope.reach);
+        // With an empty PATH, a shell looks a bare command up in its working directory.
+        if (!path.kept.length)
+          throw new Refused(`Host command ${command.name} was not started. ${noHostPath(path.dropped)}`);
         const timeout = Math.min(p.timeoutSeconds ?? operation.timeoutSeconds ?? 120, operation.timeoutSeconds ?? 3600);
         const usesName = used.has('{name}');
         const { argv, issued } = await substitute(operation.argv, p, operation, command.name, scope, timeout, signal, ctx, () => {
@@ -659,7 +674,7 @@ export function installHostBridge(pi: ExtensionAPI, options: HostOptions) {
         });
         let outcome: { output: string; failed: boolean; aborted?: boolean };
         try {
-          outcome = await spawn(bin, argv, timeout, '/', command.env, signal);
+          outcome = await spawn(bin, argv, timeout, '/', path.kept, command.env, signal);
         } catch (error) {
           if (issued) options.route?.revoke(issued.token);
           throw error;
@@ -671,7 +686,7 @@ export function installHostBridge(pi: ExtensionAPI, options: HostOptions) {
         // Redact before clipping: a child's output can echo its argv, token included, from any operation.
         const text = redact(outcome.output || `${command.name} ${operation.name} finished without output.`);
         if (outcome.aborted) return result('cancelled', 'Host command cancelled.');
-        if (outcome.failed) return result('failed', clip(text));
+        if (outcome.failed) return result('failed', clip(text) + (path.dropped.length ? `\n[Hiraishi: ${redact(droppedPathNote(path.dropped))}]` : ''));
         if (usesName && command.starts === operation.name && p.name) trackedChildren(command.name).add(p.name);
         return result('complete', clip(text));
       } catch (error) {

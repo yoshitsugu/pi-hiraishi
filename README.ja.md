@@ -22,7 +22,7 @@
 pi install git:github.com/yoshitsugu/pi-hiraishi
 ```
 
-- Hiraishi本体、依存ライブラリ、Node、設定ファイルは、書き込みを許可するディレクトリの外に置いてください。
+- Hiraishi本体、依存ライブラリ、Node、設定ファイル、`hostCommands`のプログラムは、作業ディレクトリ、`readWrite`、`maxReadWrite`の外に置いてください。
 - このリポジトリを開発する場合も、別途インストールしたコピーを使います。
 - 隔離に失敗した場合、ツールの実行は拒否されます。隔離せずに動かす代わりの手段はありません。
 

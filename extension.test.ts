@@ -1,13 +1,15 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, realpathSync, writeFileSync, rmSync } from 'node:fs';
 import { dirname } from 'node:path';
+import { spawnSync } from 'node:child_process';
 import { parseArgs } from './node_modules/@earendil-works/pi-coding-agent/dist/cli/args.js';
 import { getProgramResumeCommand } from './node_modules/@earendil-works/pi-coding-agent/dist/modes/interactive/interactive-mode.js';
 import hiraishi, { executed, noteRefusal } from './hiraishi.ts';
 import { Records } from './records.ts';
 import { onBranch, recordedInProcess } from './instructions.ts';
 import type { ExtensionAPI } from '@earendil-works/pi-coding-agent';
+import { SandboxManager } from '@anthropic-ai/sandbox-runtime';
 
 function harness(flags: Record<string, string | boolean> = {}, session: { file?: string; dir?: string; noSessionManager?: boolean } = {}) {
   const handlers = new Map<string, any>(); const tools = new Map<string, any>(); const commands = new Map<string, any>(); const flagDefs = new Map<string, any>();
@@ -470,4 +472,29 @@ test('an instruction the session log could not take still counts, and the notice
   assert.deepEqual(onBranch(h.branch, recordedInProcess()).map(item => item.text), ['commit the fix']);
   assert.deepEqual(h.notices, ['Hiraishi: your instruction counts, but could not be written to the session log: disk full']);
   recordedInProcess().clear();
+});
+
+const socatPath = process.env.HIRAISHI_TEST_SOCAT;
+const sandboxed = process.env.HIRAISHI_REQUIRE_SANDBOX === '1' ||
+  !SandboxManager.checkDependencies().errors.some(error => !(socatPath && error === 'socat not installed')) &&
+  spawnSync('/usr/bin/bwrap', ['--unshare-user', '--unshare-pid', '--ro-bind', '/', '/', '--', '/bin/true']).status === 0;
+test('the extension starts no host command from a directory that only a subagent could write', { skip: !sandboxed }, async () => {
+  const root = realpathSync(mkdtempSync('/tmp/hiraishi-reach-wiring-'));
+  const old = process.env.HIRAISHI_CONFIG; process.env.HIRAISHI_CONFIG = `${root}/config`;
+  for (const dir of ['project', 'tools', 'safe']) mkdirSync(`${root}/${dir}`);
+  for (const dir of ['tools', 'safe']) writeFileSync(`${root}/${dir}/tool`, '#!/bin/sh\necho ran\n', { mode: 0o755 });
+  writeFileSync(process.env.HIRAISHI_CONFIG, JSON.stringify({ networkMode: 'off', ...(socatPath ? { socatPath } : {}), maxReadWrite: [`${root}/tools`],
+    hostCommands: ['tools', 'safe'].map(name => ({ name, path: `${root}/${name}/tool`, operations: [{ name: 'run', argv: ['go'] }] })) }));
+  const h = harness({}, { file: `${root}/s.jsonl`, dir: root });
+  h.ctx.cwd = `${root}/project`;
+  try {
+    await h.handlers.get('session_start')({}, h.ctx);
+    const run = async (command: string) => (await h.tools.get('hiraishi_host').execute('id', { command, operation: 'run' }, undefined, undefined, h.ctx)).content[0].text;
+    assert.equal(await run('safe'), 'ran');
+    assert.match(await run('tools'), /was not started: its path .* which an agent can write/);
+  } finally {
+    await h.handlers.get('session_shutdown')();
+    if (old === undefined) delete process.env.HIRAISHI_CONFIG; else process.env.HIRAISHI_CONFIG = old;
+    rmSync(root, { recursive: true, force: true });
+  }
 });

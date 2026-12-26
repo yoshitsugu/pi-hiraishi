@@ -91,13 +91,29 @@ Every child this session starts receives `parent.route` in `{grants}`: the path 
 - Accepted risk: while questions are waiting, the next one opens as soon as you answer, so you reach the editor to type `/hiraishi off` only after the last one. Each worker can have at most 4 questions waiting. A screen another extension opens over a question is outside this queue, and the question under it takes keys as soon as that screen closes.
 - A dialog can open while you type in the parent. In the terminal, each new screen ignores keys, including Enter and Esc, until input pauses for one second. This also applies when opening details or returning to the original question.
 
+## Where the programs may be
+
+A host command runs outside the sandbox, so Hiraishi takes no program from a place that an agent can write. An agent could have replaced it. Those places are the working directory, `readWrite`, `maxReadWrite` (a subagent can be given it without a question) and, in a worker, the same places of the sessions that started it.
+
+- A `path` in one of them, or reached through a link in one of them, is refused, and nothing runs. Put the program somewhere else, such as `~/.local/bin` or `/usr/local/bin`, and change its `path`.
+- `PATH` is the one pi was started with, without the directories in those places and without relative entries. The rest are passed as real paths, and an entry that cannot be read is left out. A script that calls `git` therefore gets the host's own, not one in the project's `node_modules/.bin` or virtualenv. When a command fails, the result names the entries that were left out because of these places, and relative ones. If it needs a program from one of them, install that program elsewhere. A `pi` that a host command starts itself has this `PATH` too, also for the commands in its sandbox.
+- With no `PATH` entry left, no host command starts.
+- The same `PATH` rule holds for bubblewrap, socat and ripgrep, which start the sandbox itself. If one of them is only in such a place, or `socatPath` is in one, the session does not start, and the message says so.
+- A wide `maxReadWrite` has a price here. With `~` in it, a program anywhere in your home is refused, `~/.local/bin` included. List the directories you want to delegate instead. System directories such as `/usr` are never affected, because no sandbox can be given one.
+
+What this check does not know:
+
+- A directory that you allowed a subagent to write beyond `maxReadWrite`, one that another pi process can write, and one that was in these settings earlier. After you take a directory out of `readWrite` or `maxReadWrite`, look at the programs in it before you use them on the host.
+- What a program loads by itself, and a link in a kept `PATH` directory that leads to a program in one of those places.
+- A second name for the same file or directory: a hard link into the project, or a bind mount of it.
+
 ## Environment variables (`env`)
 
 An allowlist of variable names to pass from the host `pi` process to that command.
 
-- They are added to the fixed environment (`HOME`, `PATH`, `TERM`, locale, XDG and D-Bus entries).
+- They are added to the fixed environment (`HOME`, `PATH` [as above](#where-the-programs-may-be), `TERM`, locale, XDG and D-Bus entries). `PATH` in `env` changes nothing.
 - Names must match `[A-Za-z_][A-Za-z0-9_]*` and are checked when the configuration loads.
-- A value is passed only if the host process has it.
+- A value is passed only if the host process has it. Setting it in `~/.bashrc` alone is not enough: the shells that start a host command or the sandbox do not read that file. Set it where pi is started.
 - Configuration only; rejected in `--hiraishi-grants`.
 - Hiraishi adds no tool-specific variables. If a program needs an inherited variable, such as the caller's identity for a terminal control client, name it here.
 
