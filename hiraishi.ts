@@ -163,11 +163,8 @@ export default function hiraishi(pi: ExtensionAPI) {
   // A message that starts the agent must not arrive while pi summarizes the conversation: pi checks that for a prompt only.
   // `signal` is there exactly while the agent replies, when a message waits its turn.
   const canWake = () => !screen?.isIdle || screen.isIdle() || screen.signal !== undefined;
-  // Kept for the process, because /reload makes this extension anew under a user who has seen the old numbers.
-  const HELD_NUMBER = Symbol.for('pi-hiraishi.held-number.v1');
-  const heldNumber = globalThis as { [HELD_NUMBER]?: number };
   const heldRequests = new HeldRequests({
-    records, worker: () => worker, nextNumber: () => heldNumber[HELD_NUMBER] = (heldNumber[HELD_NUMBER] ?? 0) + 1, toParent: () => routeClient,
+    records, worker: () => worker, toParent: () => routeClient,
     toWorker: (peer, id, allow) => routeServer?.decide(peer, id, allow),
     decide: (asked, allow) => session && !moving && (!allow || canWake()) ? request.decideHeld(session, asked, allow) : { outcome: 'not-ready' },
     redact: text => redactRouteTokens(text, [...issuedTokens, receivedRoute?.token ?? '']),
@@ -921,7 +918,7 @@ export default function hiraishi(pi: ExtensionAPI) {
       if (refusal !== undefined) notify(ctx, `Hiraishi: ${refusal}`, 'error');
       return;
     }
-    if (arg !== 'off' && arg !== 'on' && !isNetworkMode(arg)) { notify(ctx, 'Choose off, on, allowlist, http-get, http-all, allow <number>, deny <number>, or revoke <name>.', 'error'); return; }
+    if (arg !== 'off' && arg !== 'on' && !isNetworkMode(arg)) { notify(ctx, 'Choose off, on, allowlist, http-get, http-all, allow <code>, deny <code>, or revoke <name>.', 'error'); return; }
     // While the parent is off, this session cannot reopen itself: on and the mode names are refused with the reason,
     // and off still passes. The refusal is recorded: it is an attempt by whatever types into this session's tab.
     if (heldByParent(control) && arg !== 'off') {
@@ -933,7 +930,7 @@ export default function hiraishi(pi: ExtensionAPI) {
     await issueModeCommand(arg as 'off' | Choice, 'user', ctx);
   };
   pi.registerCommand('hiraishi', {
-    description: 'Show this session network mode, its grants, the auditor quota and the dictionary of host operations; stop or restore all network access with /hiraishi off and /hiraishi on; decide a request that ran out of time with /hiraishi allow <number> and /hiraishi deny <number>; remove a host operation from the dictionary with /hiraishi revoke <name>. Mode names are accepted too. Human command only.',
+    description: 'Show this session network mode, its grants, the auditor quota and the dictionary of host operations; stop or restore all network access with /hiraishi off and /hiraishi on; decide a request that ran out of time with /hiraishi allow <code> and /hiraishi deny <code>; remove a host operation from the dictionary with /hiraishi revoke <name>. Mode names are accepted too. Human command only.',
     handler: networkCommand,
   });
   pi.registerCommand('hiraishi-network', {

@@ -47,7 +47,7 @@ The settings most sessions need:
 | `denyRead` | Files or directories to hide, such as `.env`. |
 | `network` | `allow` and `deny` host lists for the network. |
 
-Apply changes with a new session or `/reload`. After updating Hiraishi, also `/reload` or restart every running parent. The full settings table, the path rules and the protected names are in [Configuration](docs/configuration.md).
+Apply changes with a new session or `/reload`. After updating Hiraishi, also `/reload` or restart every running parent, then start its workers again from it: a worker that was running does not connect to the parent again. The full settings table, the path rules and the protected names are in [Configuration](docs/configuration.md).
 
 ## Commands
 
@@ -57,7 +57,7 @@ Apply changes with a new session or `/reload`. After updating Hiraishi, also `/r
 | `/hiraishi off` | Refuses the allow list and every grant, stops the running tools, subagent sandboxes and host operations, and starts no host operation until `/hiraishi on` or another mode is chosen. Running host commands are not stopped. The off also reaches the workers that hold the [route](docs/host-commands.md#the-route-to-the-parent) to this session. An off preserved by `/tree` shows one recovery notice; while the parent is off, it gives the parent-off recovery directions instead of suggesting `/hiraishi on`. |
 | `/hiraishi on` | Restores the mode remembered under the [decision rules](docs/network.md#modes-and-hiraishi). With no selection, the destination is the configured mode, falling back to `allowlist` only when that mode is `off`, without exceeding the session ceiling. The same section covers `/tree` and an off typed during a session switch. |
 | `/hiraishi <mode>` | Switches to `off`, `allowlist`, `http-get` or `http-all`, up to `maxNetworkMode`. Running tools and connections are stopped. |
-| `/hiraishi allow <number>`, `/hiraishi deny <number>` | Decides a request whose dialog [ran out of time](docs/network.md#requests-you-did-not-answer-in-time), a worker's included. An allow runs the rules again and starts the agent that asked. |
+| `/hiraishi allow <code>`, `/hiraishi deny <code>` | Decides a request whose dialog [ran out of time](docs/network.md#requests-you-did-not-answer-in-time), a worker's included. An allow runs the rules again and starts the agent that asked. |
 | `/hiraishi revoke <name>` | Removes a host operation from the dictionary for every project. |
 
 `/hiraishi-network` is the older name of the same command. See [Network](docs/network.md) for the details.
