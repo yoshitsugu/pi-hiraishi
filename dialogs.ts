@@ -14,7 +14,7 @@ const PARENT_DEADLINE_MS = DIALOG_DEADLINE_MS + 10_000;
 const KEY_GRACE_MS = 150;
 
 export const DIALOG_NAMES = [
-  'network-get', 'network-send', 'network-extend', 'network-quota', 'operation-define', 'operation-run',
+  'network-get', 'network-send', 'network-extend', 'network-quota', 'read-directory', 'operation-define', 'operation-run',
   'operation-script', 'auditor-failure', 'host-child', 'subagent',
 ] as const;
 export type DialogName = typeof DIALOG_NAMES[number];
@@ -114,6 +114,9 @@ export function dialogQuestionError(value: unknown): DialogQuestionError | undef
 /** Text from another session with its control and format characters spelled out. */
 export const visible = (text: string, multiline: boolean) => text.replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, character =>
   multiline && character === '\n' ? character : `\\u{${character.codePointAt(0)!.toString(16)}}`);
+/** Text the user decides on, with every character that a screen would hide or merge written as an escape. */
+export const exact = (text: string) =>
+  JSON.stringify(text).replace(/ (?= )|[^\P{Z} ]|[\p{C}\p{M}]/gu, character => `\\u{${character.codePointAt(0)!.toString(16)}}`);
 export const dialogSourceTitle = (peer: { name: string; cwd: string }, title: string) =>
   `要求元: 作業者 ${visible(peer.name, false)}(${JSON.stringify(visible(peer.cwd, false))})。以下の「このセッション」はこの作業者のことです\n${visible(title, true)}\n(作業者 ${visible(peer.name, false)} からの問い)`;
 const sourceQuestion = (peer: { name: string; cwd: string }, question: DialogQuestion): DialogQuestion => ({

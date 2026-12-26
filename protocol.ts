@@ -5,8 +5,9 @@ export interface RunnerInit {
 }
 export type FileOperation = 'read' | 'sample' | 'write' | 'mkdir' | 'access-read' | 'access-edit';
 export type FileRequest = { op: FileOperation; path: string; content?: string };
-export type Request = { id: number; op: 'bash'; command: string; timeout?: number } |
-  ({ id: number } & FileRequest) |
+/** `reads` are the directories opened for this one request: real paths, checked by the host just before it was sent. */
+export type Request = { id: number; op: 'bash'; command: string; timeout?: number; reads?: string[] } |
+  ({ id: number; reads?: string[] } & FileRequest) |
   { id: number; op: 'cancel'; target: number } | { id: number; op: 'shutdown' };
 /** A network refusal the sandbox reported, with the destination and the classification of the rule that refused it. */
 export type NetworkDenial = NetworkRefusal & { kind: 'network' | 'network-host' };

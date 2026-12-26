@@ -838,6 +838,19 @@ export function protectedPaths(writeRoots: readonly string[], names: readonly st
   for (const root of writeRoots) visit(root, 1);
   return [...denied].sort();
 }
+const agentDirectories = (agentDir: string | undefined) => [...new Set([agentDir ?? join(homedir(), '.pi/agent'), join(homedir(), '.pi/agent')].map(canonicalPath))];
+/** Why a directory cannot be a read root, as the session start reports it. */
+function readRootError(path: string, agentDirs: readonly string[]): string | undefined {
+  if (!statSync(path).isDirectory()) return `readOnly must name directories: ${path}`;
+  if (within(canonicalPath(homedir()), path)) return `Read grant exposes HOME or its ancestor: ${path}`;
+  if (agentDirs.some(agent => within(agent, path))) return `Read grant exposes pi state; grant a specific skills directory instead: ${path}`;
+  return undefined;
+}
+/** What stays hidden inside any read root: `denyRead`, pi's private files, the known credentials and the configuration. */
+const hiddenPaths = (config: Config, agentDirs: readonly string[], configPath: string): string[] => {
+  const hostHome = canonicalPath(homedir());
+  return [...config.denyRead.map(canonicalPath), ...agentDirs.flatMap(dir => [join(dir, 'auth.json'), join(dir, 'models.json'), join(dir, 'sessions'), join(dir, 'hiraishi')]), join(hostHome, '.ssh'), join(hostHome, '.aws'), join(hostHome, '.gnupg'), join(hostHome, '.netrc'), canonicalPath(configPath), '/tmp/claude', '/private/tmp/claude'];
+};
 // SRT applies read-only binds after writable binds, so an ancestor read grant must not cover a writable root.
 function expandReadGrant(dir: string, writableRoots: string[]): string[] {
   if (writableRoots.includes(dir)) return [];
@@ -861,7 +874,7 @@ export function sandboxPaths(input: SandboxPathInput): SandboxPathSets {
   const { config, temp, home } = input;
   const cwd = strictPath(input.cwd);
   const hostHome = canonicalPath(homedir());
-  const agentDirs = [...new Set([input.agentDir ?? join(homedir(), '.pi/agent'), join(homedir(), '.pi/agent')].map(canonicalPath))];
+  const agentDirs = agentDirectories(input.agentDir);
   const sessionRoot = canonicalPath(dirname(temp));
   if (config.readOnlyWorkspace && config.readWrite.length) throw new Error('A read-only workspace takes no write grants');
   const userWrites = [...(config.readOnlyWorkspace ? [] : [cwd]), ...config.readWrite.map(strictPath)];
@@ -870,9 +883,8 @@ export function sandboxPaths(input: SandboxPathInput): SandboxPathSets {
     if (overlaps(path, sessionRoot)) throw new Error(`Grant overlaps private SRT session state: ${path}`);
   }
   for (const path of userReads) {
-    if (!statSync(path).isDirectory()) throw new Error(`readOnly must name directories: ${path}`);
-    if (within(hostHome, path)) throw new Error(`Read grant exposes HOME or its ancestor: ${path}`);
-    if (agentDirs.some(agent => within(agent, path))) throw new Error(`Read grant exposes pi state; grant a specific skills directory instead: ${path}`);
+    const problem = readRootError(path, agentDirs);
+    if (problem) throw new Error(problem);
   }
   for (const path of userWrites) {
     if (agentDirs.some(agent => overlaps(path, agent))) throw new Error(`Write grant exposes pi state: ${path}`);
@@ -889,13 +901,106 @@ export function sandboxPaths(input: SandboxPathInput): SandboxPathSets {
   const expandedReads = [...new Set(userReads.flatMap(path => expandReadGrant(path, writes)))];
   const systemRoots = [...systemReadPaths, dirname(process.execPath), input.srtRoot, ...(config.socatPath ? [config.socatPath] : [])].filter(existsSync);
   const read = [...systemRoots, ...expandedReads, ...writes].filter(existsSync);
-  const denyRead = [...config.denyRead.map(canonicalPath), ...agentDirs.flatMap(dir => [join(dir, 'auth.json'), join(dir, 'models.json'), join(dir, 'sessions'), join(dir, 'hiraishi')]), join(hostHome, '.ssh'), join(hostHome, '.aws'), join(hostHome, '.gnupg'), join(hostHome, '.netrc'), canonicalPath(input.configPath), '/tmp/claude', '/private/tmp/claude'];
+  const denyRead = hiddenPaths(config, agentDirs, input.configPath);
   const denyWrite = [...agentDirs, input.runtimeRoot, input.srtRoot, input.configPath, process.execPath, '/tmp/claude', '/private/tmp/claude',
     ...protectedPaths(userWrites, config.protectedNames)];
   return {
     binds: { read, write: writes, denyRead, denyWrite, credentials: denyRead },
   };
 }
+/** A directory opened for reading while the session runs, by its real path. Memory only. */
+export type ReadGrant = { path: string; expiresAt: number };
+/** Why a directory is not opened for reading. Only `read-not-granted` is one the user may open. */
+export type ReadDenialCode = 'read-path' | 'read-not-directory' | 'read-changed' | 'read-protected' | 'read-too-wide' | 'user-denied-read' | 'read-not-granted';
+export const readDenialActions: Record<ReadDenialCode, string> = {
+  'read-path': 'not a path this request takes. Name one directory by its absolute path or by ~/, without *, ?, [, ], { or }.',
+  'read-not-directory': 'not an existing directory. For a file, ask for the directory that holds it.',
+  'read-changed': 'no longer the directory that was asked for. Ask again if it is still needed.',
+  'read-protected': "never opened for reading: HOME itself and what is above it, pi's own state, this session's private files, credentials, denyRead, /proc, /sys and /dev, and the log directories that the sandbox would make writable (~/.npm/_logs, ~/.claude/debug) stay closed whoever asks. Do not ask for it again; if it only contains one of these, ask for a narrower directory.",
+  'read-too-wide': 'too wide to open around a directory this session can write: it holds too many entries. Ask for a narrower directory.',
+  'user-denied-read': 'refused by the user in this session. Do not ask for it, or for a directory in it, again.',
+  'read-not-granted': 'outside what this session may read.',
+};
+export type ReadVerdict =
+  | { allow: true; by: 'readable'; expiresAt?: number }
+  | { allow: true; by: 'path-ceiling' }
+  | { allow: false; code: ReadDenialCode };
+/** The real directory a request names, or why it names none. The rules, the dialog and the grant all use the real path. */
+export function readTarget(asked: string): { path: string } | { code: ReadDenialCode } {
+  if (!(isAbsolute(asked) || asked.startsWith('~/')) || !isLiteralAbsolute(expand(asked))) return { code: 'read-path' };
+  try {
+    const path = realpathSync(expand(asked));
+    return !isLiteralAbsolute(path) ? { code: 'read-path' } : statSync(path).isDirectory() ? { path } : { code: 'read-not-directory' };
+  } catch { return { code: 'read-not-directory' }; }
+}
+/** Everything the read rules look at. `path` is a real path that readTarget returned, now or some time ago. */
+export interface ReadQuery {
+  path: string;
+  config: Config; cwd: string; configPath: string; agentDir?: string;
+  /** Host files of this session that no sandbox may read: its log, its proxy's key, its HOME. */
+  privatePaths: readonly string[];
+  /** The write roots of the sandbox. */
+  writable: readonly string[];
+  grants: readonly ReadGrant[];
+  /** Directories the user refused in this session. */
+  denied: readonly string[];
+  now: number;
+}
+// SRT mounts these itself, so a grant could open nothing there; through a host /proc another process's files would be in reach.
+const kernelDirectories = ['/proc', '/sys', '/dev'];
+/** Directories in HOME that SRT makes writable when a read grant names exactly them. */
+export const runtimeWritableDirectories = ['.npm/_logs', '.claude/debug'];
+/**
+ * The one place a directory is judged. Asking, answering a dialog, deciding a held request and starting a command all come
+ * here, so a path that was swapped or hidden since the last time is refused again.
+ */
+export function readVerdict(query: ReadQuery): ReadVerdict {
+  const { path, config } = query;
+  const refuse = (code: ReadDenialCode): ReadVerdict => ({ allow: false, code });
+  const target = readTarget(path);
+  if ('code' in target) return refuse(target.code);
+  if (target.path !== path) return refuse('read-changed');
+  const agentDirs = agentDirectories(query.agentDir);
+  if (readRootError(path, agentDirs) || kernelDirectories.some(root => within(path, root)) || runtimeWritableDirectories.some(name => path === join(canonicalPath(homedir()), name)) ||
+      query.privatePaths.some(secret => overlaps(path, canonicalPath(secret))) ||
+      hiddenPaths(config, agentDirs, query.configPath).some(hidden => within(path, hidden) || within(path, canonicalPath(hidden)))) return refuse('read-protected');
+  if ([query.cwd, ...config.readOnly, ...config.readWrite, ...systemReadPaths].some(root => within(path, root))) return { allow: true, by: 'readable' };
+  const inForce = query.grants.filter(grant => grant.expiresAt > query.now);
+  const covering = inForce.filter(grant => within(path, grant.path));
+  if (covering.length) return { allow: true, by: 'readable', expiresAt: Math.max(...covering.map(grant => grant.expiresAt)) };
+  if (query.denied.some(root => within(path, root))) return refuse('user-denied-read');
+  if (!readBinds([...inForce.map(grant => grant.path), path], query.writable)) return refuse('read-too-wide');
+  // The ceiling is compared as it was resolved when the session started: resolved again, a root swapped for a link would
+  // carry the ceiling to wherever the link leads.
+  return [...config.maxReadOnly, ...config.maxReadWrite].some(root => within(path, root)) ? { allow: true, by: 'path-ceiling' } : refuse('read-not-granted');
+}
+/** The most binds the read grants of one command may take. SRT hands bubblewrap about 3,000 mounts at most. */
+export const READ_BIND_LIMIT = 1000;
+/**
+ * What SRT binds to open these directories, or undefined when that is too much or cannot be listed. A directory around a
+ * writable root is opened entry by entry, without its links: SRT binds what a link entry leads to, which can lie outside.
+ */
+export function readBinds(paths: readonly string[], writable: readonly string[]): string[] | undefined {
+  try {
+    const binds = [...new Set(paths.flatMap(path => expandReadGrant(path, [...writable])))].filter(isRealPath);
+    return binds.length <= READ_BIND_LIMIT ? binds : undefined;
+  } catch { return undefined; }
+}
+/**
+ * What the grants in force open for the command that starts now, and the ones that open nothing because the rules refuse
+ * their path as it is now.
+ */
+export function openReads(query: Omit<ReadQuery, 'path'>): { binds: string[]; closed: { path: string; code: ReadDenialCode }[] } {
+  const binds = new Set<string>(), closed: { path: string; code: ReadDenialCode }[] = [];
+  for (const { path } of query.grants.filter(grant => grant.expiresAt > query.now)) {
+    const verdict = readVerdict({ ...query, path });
+    const own = verdict.allow ? readBinds([path], query.writable) : undefined;
+    if (!own || binds.size + own.length > READ_BIND_LIMIT) closed.push({ path, code: verdict.allow ? 'read-too-wide' : verdict.code });
+    else for (const bind of own) binds.add(bind);
+  }
+  return { binds: [...binds], closed };
+}
+export const isRealPath = (path: string): boolean => { try { return realpathSync(path) === path; } catch { return false; } };
 // A tool that looks for its files from $HOME runs against the fresh home, so a grant inside the user's real home has to
 // appear there at the same relative position. The link adds a name and not a permission: SRT still decides by the path
 // the link resolves to, so a read-only grant stays read-only and deny lists keep masking the real paths.

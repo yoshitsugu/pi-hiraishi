@@ -1,6 +1,7 @@
 import { randomInt, randomUUID } from 'node:crypto';
-import { keysOnly, object, visible } from './dialogs.ts';
-import { MAX_GRANT_MINUTES, networkDenialActions, normalizeHost, type NetworkDenialCode } from './policy.ts';
+import { isAbsolute } from 'node:path';
+import { exact, keysOnly, object, visible } from './dialogs.ts';
+import { isNetworkMode, MAX_GRANT_MINUTES, networkDenialActions, normalizeHost, readDenialActions, type NetworkDenialCode, type NetworkMode, type ReadDenialCode } from './policy.ts';
 import { recordText, type Records } from './records.ts';
 
 /** How many requests one session may hold. A worker's count on their own, on both ends of the route. */
@@ -11,12 +12,25 @@ const CODE_CHARACTERS = '23456789abcdefghjkmnpqrstuvwxyz';
 /** What the user types to name a held request: random, so a code read before pi was restarted names a later one only by chance. */
 export const heldCode = (): string => Array.from({ length: 4 }, () => CODE_CHARACTERS[randomInt(CODE_CHARACTERS.length)]).join('');
 
-/** What a held request keeps: values only. The call that asked has ended, and an allow runs the rules from the start. */
-export interface HeldRequest {
-  readonly effect: 'get' | 'send'; readonly host: string; readonly minutes: number; readonly reason: string;
-  /** A send in a session whose ceiling is lower than what the grant opens. The dialog said so, and the list does too. */
-  readonly overCeiling?: true;
-}
+type Asked = { readonly minutes: number; readonly reason: string };
+/**
+ * One grant the user is asked for, as values only. The dialog shows it, and it is all that a held request keeps: the call
+ * that asked has ended, and an allow runs the rules from the start.
+ */
+export type HeldRequest = Asked & (
+  | { readonly effect: 'get'; readonly host: string }
+  /** `ceiling` is there when the grant opens more than the session's highest mode. */
+  | { readonly effect: 'send'; readonly host: string; readonly ceiling?: NetworkMode }
+  | { readonly effect: 'read'; readonly path: string });
+/** What a request is about, for the record and to find the request for the same thing. */
+const targetOf = (request: HeldRequest): string => request.effect === 'read' ? request.path : request.host;
+/** What the user decides, on one line. The dialog and the held list both show this, so neither says less than the other. */
+export const describeRequest = (request: HeldRequest, worker?: HeldRow['worker']): string => {
+  const what = request.effect === 'read' ? exact(request.path) : `https://${request.host}/`;
+  const notes = request.effect === 'read' ? ['中のファイルとフォルダをすべて読める。書き込みはできない']
+    : request.effect === 'send' ? ['すべてのメソッド。リモートを変えうる', ...(request.ceiling ? [`このセッションの上限 ${request.ceiling} を超える`] : [])] : [];
+  return `${request.effect} ${what}(${[`${Number(request.minutes.toFixed(2))}分`, ...notes, ...(worker ? [`作業者 ${worker.name}(${JSON.stringify(worker.cwd)})`] : [])].join('、')})`;
+};
 /** The worker a row belongs to, one object per connection. A row without one is this session's own. */
 export interface HeldPeer { readonly name: string; readonly cwd: string }
 export interface HeldRow {
@@ -29,33 +43,31 @@ export interface HeldRow {
 }
 
 /** `stopped` and `not-ready` leave the request held; the others end it. `open` is an allow of what was open already. */
-export type HeldDecision = { readonly outcome: 'granted' | 'open' | 'denied' | 'stopped' | 'not-ready' } | { readonly outcome: 'rules'; readonly code: NetworkDenialCode };
+export type HeldDecision = { readonly outcome: 'granted' | 'open' | 'denied' | 'stopped' | 'not-ready' } | { readonly outcome: 'rules'; readonly code: NetworkDenialCode | ReadDenialCode };
 export const settled = (decision: HeldDecision): boolean => decision.outcome !== 'stopped' && decision.outcome !== 'not-ready';
 
 export function parseHeldRequest(value: unknown): HeldRequest | undefined {
-  if (!object(value) || !keysOnly(value, ['effect', 'host', 'minutes', 'reason', 'overCeiling']) || value.effect !== 'get' && value.effect !== 'send' ||
-      typeof value.host !== 'string' || normalizeHost(value.host) !== value.host ||
-      typeof value.minutes !== 'number' || !(value.minutes > 0 && value.minutes <= MAX_GRANT_MINUTES) ||
-      typeof value.reason !== 'string' || value.reason.length > REASON_CHARACTERS + 1 ||
-      value.overCeiling !== undefined && (value.overCeiling !== true || value.effect !== 'send')) return undefined;
-  return { effect: value.effect, host: value.host, minutes: value.minutes, reason: value.reason, ...(value.overCeiling ? { overCeiling: true } : {}) };
+  if (!object(value)) return undefined;
+  const { effect, host, path, minutes, reason, ceiling } = value;
+  if (typeof minutes !== 'number' || !(minutes > 0 && minutes <= MAX_GRANT_MINUTES) || typeof reason !== 'string' || reason.length > REASON_CHARACTERS + 1) return undefined;
+  if (effect === 'read')
+    return keysOnly(value, ['effect', 'path', 'minutes', 'reason']) && typeof path === 'string' && isAbsolute(path) && path.length <= 4096 ? { effect, path, minutes, reason } : undefined;
+  if (typeof host !== 'string' || normalizeHost(host) !== host) return undefined;
+  if (effect === 'get') return keysOnly(value, ['effect', 'host', 'minutes', 'reason']) ? { effect, host, minutes, reason } : undefined;
+  if (effect !== 'send' || !keysOnly(value, ['effect', 'host', 'minutes', 'reason', 'ceiling']) || ceiling !== undefined && !isNetworkMode(ceiling)) return undefined;
+  return { effect, host, minutes, reason, ...(ceiling ? { ceiling } : {}) };
 }
 export function parseHeldDecision(value: unknown): HeldDecision | undefined {
   if (!object(value) || !keysOnly(value, ['outcome', 'code'])) return undefined;
   if (value.outcome === 'rules') {
-    return typeof value.code === 'string' && Object.hasOwn(networkDenialActions, value.code) ? { outcome: 'rules', code: value.code as NetworkDenialCode } : undefined;
+    return typeof value.code === 'string' && (Object.hasOwn(networkDenialActions, value.code) || Object.hasOwn(readDenialActions, value.code))
+      ? { outcome: 'rules', code: value.code as NetworkDenialCode | ReadDenialCode } : undefined;
   }
   return value.code === undefined && (value.outcome === 'granted' || value.outcome === 'open' || value.outcome === 'denied' || value.outcome === 'stopped' || value.outcome === 'not-ready')
     ? { outcome: value.outcome } : undefined;
 }
 
-/** What the dialog showed before its choices, on one line: an answer by code must not know less than an answer there. */
-const describe = ({ request, worker }: HeldRow): string => [
-  `${request.effect} https://${request.host}/(${Number(request.minutes.toFixed(2))}分`,
-  ...(request.effect === 'send' ? ['すべてのメソッド。リモートを変えうる'] : []),
-  ...(request.overCeiling ? ['セッションの上限を超える'] : []),
-  ...(worker ? [`作業者 ${worker.name}(${JSON.stringify(worker.cwd)})`] : []),
-].join('、') + ')';
+const describe = ({ request, worker }: HeldRow): string => describeRequest(request, worker);
 
 export interface HeldOptions {
   records?: Records;
@@ -78,7 +90,7 @@ export interface HeldOptions {
 }
 
 /**
- * The get and send requests whose dialog ran out of time, for the user to decide later. A session holds its own; the
+ * The get, send and read requests whose dialog ran out of time, for the user to decide later. A session holds its own; the
  * session with the user also lists those of its workers, and only there can they be decided. The session that asked
  * always runs the rules itself, so an answer never changes what another session may do.
  */
@@ -92,7 +104,7 @@ export class HeldRequests {
   /** Keep a request that ran out of time. False when it is not held and ends as refused. */
   hold(request: HeldRequest): boolean {
     const values = { ...request, reason: recordText(this.options.redact(request.reason), REASON_CHARACTERS) };
-    this.release(row => row.request.effect === request.effect && row.request.host === request.host);
+    this.release(row => row.request.effect === request.effect && targetOf(row.request) === targetOf(request));
     if (this.rows.filter(row => !row.peer).length >= HELD_LIMIT) return false;
     const id = randomUUID();
     if (this.options.worker() && !this.options.toParent()?.hold(id, values)) return false;
@@ -222,15 +234,16 @@ export class HeldRequests {
       else { const { deciding: _, ...waiting } = row; this.replace(waiting); }
     }
     const where = row.peer ? '親と作業者の両方で ' : '';
+    const target = request.effect === 'read' ? `${exact(request.path)} の読み取り` : request.effect === 'send' ? `https://${request.host}/ への送信` : `https://${request.host}/`;
     this.options.notify(`Hiraishi: ${decision.outcome === 'granted' ? `保留 ${code} を許可しました: ${describe(row)}。エージェントに知らせを送りました。`
-      : decision.outcome === 'denied' ? `保留 ${code} を拒否しました。このあとも ${request.effect === 'send' ? `https://${request.host}/ への送信` : `https://${request.host}/`} を拒否し続けます。`
+      : decision.outcome === 'denied' ? `保留 ${code} を拒否しました。このあとも ${target} を拒否し続けます。`
       : decision.outcome === 'stopped' ? `off の間は許可できません。保留 ${code} は残っています。${where}/hiraishi on を打ってから、もう一度許可してください。`
-      : decision.outcome === 'open' ? `保留 ${code} の宛先は、今のモードか付与ですでに通ります。新しい付与は作っていません。エージェントに知らせを送りました。`
+      : decision.outcome === 'open' ? `保留 ${code} の${request.effect === 'read' ? 'フォルダは、すでに読めます' : '宛先は、今のモードか付与ですでに通ります'}。新しい付与は作っていません。エージェントに知らせを送りました。`
       : decision.outcome === 'not-ready' ? `今は受け取れません。会話の要約中、エージェントの応答の切れ目、サンドボックスの切り替え中か、サンドボックスが使えない状態です。保留 ${code} は残っています。少し待ってから、もう一度決めてください。`
       : `保留 ${code} は許可できません。今の規則が ${describe(row)} を拒否します(${decision.outcome === 'rules' ? decision.code : ''})。一覧から外しました。`}`);
   }
 
   private record(row: HeldRow, outcome: string): void {
-    this.options.records?.held(row.request.effect, row.request.host, { id: row.id, outcome, ...(row.worker ? { worker: row.worker.name } : {}) });
+    this.options.records?.held(row.request.effect, targetOf(row.request), { id: row.id, outcome, ...(row.worker ? { worker: row.worker.name } : {}) });
   }
 }

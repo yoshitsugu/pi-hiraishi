@@ -76,7 +76,7 @@ test('a bash command hands the refusals of its request to the caller that record
   const seen: DenialCount[][] = [];
   // A session whose request reports what it was refused, the way the runner does when the command ends.
   const fake = {
-    cwd: '/tmp', epoch: 1, assertEpoch() {}, activeGrants: () => [],
+    cwd: '/tmp', epoch: 1, assertEpoch() {}, activeReads: () => [], activeGrants: () => [],
     async request(_request: unknown, options: { onDenials?: (denials: DenialCount[]) => void }) {
       options.onDenials?.([{ kind: 'network', target: 'example.com', count: 2, code: 'not-listed' }]);
       return { exitCode: 0, networkDenied: true };
@@ -112,7 +112,7 @@ test('a bash result lists the destinations it was refused and the grant that end
   const output: string[] = [];
   const fake = {
     cwd: '/tmp', epoch: 1, delegated: false, assertEpoch() {},
-    activeGrants: () => [{ host: 'registry.example', expiresAt: Date.now() + 12 * 60_000, effect: 'get' }],
+    activeReads: () => [], activeGrants: () => [{ host: 'registry.example', expiresAt: Date.now() + 12 * 60_000, effect: 'get' }],
     async request() {
       return { exitCode: 0, networkDenied: true, denials: [{ kind: 'network', target: 'paste.example', count: 2, code: 'not-listed' }],
         unattributed: [{ kind: 'network', target: 'shared.example', code: 'user-denied' }] };
@@ -134,7 +134,7 @@ test('a refusal with no classification falls back to the general guidance', asyn
   const output: string[] = [];
   const fake = {
     cwd: '/tmp', epoch: 1, delegated: false, assertEpoch() {},
-    activeGrants: () => [],
+    activeReads: () => [], activeGrants: () => [],
     async request() { return { exitCode: 1, networkDenied: true }; },
   };
   await createOperations(fake as unknown as SandboxSession).bash.exec('curl -sS https://x.example', '/tmp', { onData: data => { output.push(data.toString()); }, timeout: 5 });
@@ -145,7 +145,7 @@ test('a bash call that fails still reports the grant that ends soon, and a deleg
   const output: string[] = [];
   const failing = {
     cwd: '/tmp', epoch: 1, delegated: true, assertEpoch() {},
-    activeGrants: () => [{ host: 'registry.example', expiresAt: Date.now() + 30_000, effect: 'get' }],
+    activeReads: () => [], activeGrants: () => [{ host: 'registry.example', expiresAt: Date.now() + 30_000, effect: 'get' }],
     async request() { throw new Error('Tool execution cancelled\n[Hiraishi: network access was refused while this tool was running.]'); },
   };
   // pi's shell tool discards the streamed output when the call fails, so the line has to be in the error message.
@@ -153,7 +153,7 @@ test('a bash call that fails still reports the grant that ends soon, and a deleg
     /Tool execution cancelled[\s\S]*the grant for registry\.example \(get\) ends in 1 minute\./, 'a timed-out command still warns before the next connection');
   assert.equal(output.join(''), '', 'nothing is streamed for the failed call');
   const delegated = {
-    cwd: '/tmp', epoch: 1, delegated: true, assertEpoch() {}, activeGrants: () => [],
+    cwd: '/tmp', epoch: 1, delegated: true, assertEpoch() {}, activeReads: () => [], activeGrants: () => [],
     async request() { return { exitCode: 0, networkDenied: true, denials: [{ kind: 'network', target: 'x.example', code: 'not-listed' }] }; },
   };
   const shared: string[] = [];
@@ -164,7 +164,7 @@ test('a bash call that fails still reports the grant that ends soon, and a deleg
 test('a bash result carries the refusals that belonged to no command even when the command was admitted', async () => {
   const output: string[] = [];
   const fake = {
-    cwd: '/tmp', epoch: 1, delegated: false, assertEpoch() {}, activeGrants: () => [],
+    cwd: '/tmp', epoch: 1, delegated: false, assertEpoch() {}, activeReads: () => [], activeGrants: () => [],
     async request() { return { exitCode: 0, unattributed: [{ kind: 'network', target: 'shared.example', code: 'deny-list' }] }; },
   };
   const result = await createOperations(fake as unknown as SandboxSession).bash.exec('true', '/tmp', { onData: data => { output.push(data.toString()); }, timeout: 5 });
@@ -175,7 +175,7 @@ test('a bash result carries the refusals that belonged to no command even when t
 test('the shell tool the model runs keeps the grant warning in the message it throws', async () => {
   const fake = {
     cwd: '/tmp', epoch: 1, delegated: false, assertEpoch() {},
-    activeGrants: () => [{ host: 'registry.example', expiresAt: Date.now() + 10 * 60_000, effect: 'get' }],
+    activeReads: () => [], activeGrants: () => [{ host: 'registry.example', expiresAt: Date.now() + 10 * 60_000, effect: 'get' }],
     async request() { throw new Error('Tool execution cancelled or timed out'); },
   };
   const shell = createBashToolDefinition('/tmp', { operations: createOperations(fake as unknown as SandboxSession).bash, exposeSessionEnvironment: false });
@@ -258,12 +258,13 @@ test('the grant warning names the effect, so two grants for one host are told ap
   const output: string[] = [];
   const fake = {
     cwd: '/tmp', epoch: 1, delegated: false, assertEpoch() {},
+    activeReads: () => [{ path: '/srv/docs', expiresAt: Date.now() + 2 * 60_000 }],
     activeGrants: () => [{ host: 'h.example', expiresAt: Date.now() + 9 * 60_000, effect: 'get' },
       { host: 'h.example', expiresAt: Date.now() + 3 * 60_000, effect: 'send' }],
     async request() { return { exitCode: 0 }; },
   };
   await createOperations(fake as unknown as SandboxSession).bash.exec('true', '/tmp', { onData: data => { output.push(data.toString()); }, timeout: 5 });
-  assert.match(output.join(''), /grants end soon: h\.example \(get\) in 9 minutes, h\.example \(send\) in 3 minutes\./);
+  assert.match(output.join(''), /grants end soon: h\.example \(get\) in 9 minutes, h\.example \(send\) in 3 minutes, "\/srv\/docs" \(read\) in 2 minutes\./);
 });
 
 test('a destination the user refused is remembered and handed to the live runner without a restart', () => {
