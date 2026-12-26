@@ -55,8 +55,9 @@ function harness(options: { mode?: NetworkMode; allow?: string[]; deny?: string[
     stops: options.stops?.() ?? 0,
   }));
   const heldNotices: string[] = [];
+  let heldNumber = 0;
   const held: HeldRequests = new HeldRequests({
-    records, worker: () => false, toParent: () => undefined, toWorker: () => {}, stopped: () => false, redact: text => text, notify: text => { heldNotices.push(text); }, changed: () => {},
+    records, worker: () => false, nextNumber: () => ++heldNumber, toParent: () => undefined, toWorker: () => {}, stopped: () => false, redact: text => text, notify: text => { heldNotices.push(text); }, changed: () => {},
     decide: (asked, allow) => installed.decideHeld(session, asked, allow),
   });
   const installed = installRequest(pi as any, { session: () => session, held, caller: active => active === session ? caller : undefined, records, control, ...(options.deadlineMs !== undefined ? { deadlineMs: options.deadlineMs } : {}), ...(options.operations ? { operations: options.operations } : {}), ...(options.instructions ? { instructions: instructed } : {}), ...(options.runner ? { run: options.runner } : {}), ...(options.fromParent ? { fromParent: options.fromParent } : {}), dialogs: options.dialogs ?? new DialogService({ records }), ...(options.worker ? { worker: () => true } : {}), ...(options.pendingInstructions ? { pendingInstructions: options.pendingInstructions } : {}) });
@@ -3145,6 +3146,43 @@ test('allowing what is open by then keeps the grant that opened it, and still te
     assert.equal(h.held.count, 0);
     assert.match(h.messages[0]!.message.content, /already admits GET https:\/\/away\.invalid/);
   } finally { h.close(); }
+});
+
+test('an answer to a held request stands over an auditor that was still judging the same host', async () => {
+  const cases = [
+    { allow: true, status: 'granted', by: 'user', input: {} },
+    { allow: false, status: 'denied', by: undefined, input: {} },
+    { allow: true, status: 'denied', by: 'user', input: { extendMinutes: 1 } },
+    { allow: false, status: 'denied', by: 'auditor', input: { extendMinutes: 1 } },
+  ];
+  for (const { allow, status, by, input } of cases) {
+    for (const decision of ['allow', 'escalate']) {
+      if ('extendMinutes' in input && decision === 'escalate') continue;
+      const h = harness();
+      try {
+        if ('extendMinutes' in input) await admit(h, 1, 'a');
+        h.held.hold({ effect: 'get', host: 'a0.invalid', minutes: 60, reason: '' });
+        const at = Date.now();
+        // The answer arrives while the model is thinking.
+        const answer = reply(decision);
+        h.outputs.push({ get stopReason() {
+          if (h.held.count) {
+            if ('extendMinutes' in input && allow) h.session.grantNetwork('a0.invalid', at + 60 * 60_000, 'get', 'user');
+            h.held.answer('1', allow);
+          }
+          return answer.stopReason;
+        }, content: answer.content });
+        const outcome = await h.run({ effect: 'get a0.invalid', reason: 'again', ...input });
+        const name = JSON.stringify({ allow, decision, input });
+        assert.equal((outcome.details as any).status, status, name);
+        assert.equal(h.held.count, 0, name);
+        const row = h.session.grantFor('a0.invalid', 'get');
+        assert.equal(row?.by, by, name);
+        if (by === 'user') assert(row!.expiresAt >= at + 59 * 60_000, `${name}: the user's hour is not cut short`);
+        assert.equal(h.selects.length, 0, `${name}: nobody is asked what was just answered`);
+      } finally { h.close(); }
+    }
+  }
 });
 
 test('a grant or a refusal for the same host takes back the held requests it decided, and no other', async () => {

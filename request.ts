@@ -448,6 +448,8 @@ const verdictOf = (session: SandboxSession, effect: Effect['effect'], host: stri
   allow: session.config.networkAllow, deny: session.config.networkDeny,
   deniedHosts: session.deniedHosts(), deniedSend: session.deniedSendHosts(), inherited: session.config.deniedHosts, grants: session.activeGrants(now), now, delegated: session.delegated,
 });
+/** Whether a grant, the mode or a refusal of this session's user already settles it, so nobody needs to be asked. */
+const decidedBy = (verdict: NetworkVerdict): boolean => verdict.allow || verdict.code === 'user-denied' || verdict.code === 'user-denied-send';
 /** Whether a refusal of the rules is one the user may open with a grant. */
 const userMayOpen = (effect: Effect['effect'], code: NetworkDenialCode): boolean =>
   effect === 'send' ? !SEND_RULE_ONLY.includes(code) : code === 'not-listed' || code === 'inherited';
@@ -587,8 +589,7 @@ export function installRequest(pi: ExtensionAPI, options: {
     if (options.caller?.(session)) return;
     options.held?.settle(request => {
       if (request.host !== host) return false;
-      const verdict = verdictOf(session, request.effect, host, Date.now());
-      return verdict.allow || verdict.code === 'user-denied' || verdict.code === 'user-denied-send';
+      return decidedBy(verdictOf(session, request.effect, host, Date.now()));
     });
   };
   // One place each for a network grant and for a refusal the user made, so a dialog answered in time and a held request
@@ -1125,9 +1126,10 @@ export function installRequest(pi: ExtensionAPI, options: {
           return userDecides('user');
         }
 
+        const alreadyRefused = () =>
+          deny(`The user already refused GET https://${host}/ in this session. It is refused without asking again.${marker ? ` ${markerText(marker.kind)}` : ''}`, 'user-denied', 'user', 'user');
         // A destination this session's user refused is refused again without the auditor and without a dialog.
-        if (!verdict.allow && verdict.code === 'user-denied')
-          return deny(`The user already refused GET https://${host}/ in this session. It is refused without asking again.${marker ? ` ${markerText(marker.kind)}` : ''}`, 'user-denied', 'user', 'user');
+        if (!verdict.allow && verdict.code === 'user-denied') return alreadyRefused();
 
         // A reasoned retry after an inherited refusal must never go to the auditor.
         if (!verdict.allow && verdict.code === 'inherited') {
@@ -1162,6 +1164,12 @@ export function installRequest(pi: ExtensionAPI, options: {
             const payload = { request: 'get', host, workspace: basename(session.cwd), granted: [...new Set(session.activeGrants().filter(entry => entry.effect === 'get').map(entry => entry.host))] };
             const answer = await askSessionAuditor(NETWORK_INSTRUCTIONS, payload);
             if ('cancelled' in answer) throw new Error('Hiraishi request cancelled');
+            // The user may have answered a held request for the same host meanwhile. That decision stands over this one.
+            const latest = verdictOf(session, effect, host, Date.now());
+            if (decidedBy(latest)) {
+              const outcome = latest.allow ? admitted(latest) : alreadyRefused();
+              return note ? withNote(outcome, note) : outcome;
+            }
             if ('failure' in answer) {
               const failed = await auditorFailed(answer.failure, answer.attempts, host, `GET https://${host}/`, '宛先', offDuringRequest);
               if ('cancelled' in failed) throw new Error('Hiraishi request cancelled');
@@ -1206,9 +1214,13 @@ export function installRequest(pi: ExtensionAPI, options: {
           const apply = (stage: Stage, decider: Admitter) => {
             if (offDuringRequest()) return off();
             requireReady();
+            // The user may have answered a held request for the same host meanwhile: the row is then the user's.
+            const latest = session.grantFor(host, 'get');
+            if (latest?.by !== 'auditor' || session.deniedHosts().includes(host))
+              return refuse(`The user decided GET https://${host}/ while the extension was being judged, so the extension was not applied. What the user decided holds.`, 'extend-no-grant', 'rules', 'rules');
             // The deadline may have taken a while, so the expiry is counted from the moment the grant is made: from the
             // row's own expiry while it is in force, from now when it has run out.
-            const extended = Math.min(MAX_TIME, Math.max(Date.now(), current) + extendMinutes * 60_000);
+            const extended = Math.min(MAX_TIME, Math.max(Date.now(), latest.expiresAt) + extendMinutes * 60_000);
             // The row keeps the origin of the admission it extends: the user who allowed more time did not decide the
             // destination, so the row stays one the auditor made and can be extended again.
             session.grantNetwork(host, extended, 'get', 'auditor');
@@ -1365,12 +1377,12 @@ export function installRequest(pi: ExtensionAPI, options: {
     // What is open already, by the mode or a later grant, keeps its own expiry: a new row could only shorten it.
     if (verdict.allow) {
       options.records?.request(effect, host, { stage: 'rules', decider: 'rules', result: 'allow', reason: verdict.by }, {});
-      now = `This session already admits ${effectText(effect, host)}.`;
+      now = `This session already admits ${effectText(effect, host)} by its current network mode or a grant, so no new grant was made.`;
     } else now = grantedText(effect, host, openHost(session, request, 'user', 'user', {}));
     // A custom message is never recorded as an instruction of the user, so it cannot make the auditor allow a host operation.
     try { pi.sendMessage({ customType: HELD_MESSAGE, content: heldAllowedText(now), display: true }, { triggerTurn: true }); }
     catch { /* pi reports a run that fails to start by itself; the grant stands either way */ }
-    return { outcome: 'granted' };
+    return { outcome: verdict.allow ? 'open' : 'granted' };
   };
   /** The user's `/hiraishi revoke <name>`: the definition leaves the dictionary for every project. */
   const revoke = async (name: string): Promise<string> => {

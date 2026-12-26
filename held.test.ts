@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
-import { addHeld, emptyHeld, HELD_LIMIT, HeldRequests, parseHeldDecision, parseHeldRequest, removeHeld, type HeldDecision, type HeldPeer, type HeldRequest } from './held.ts';
+import { HELD_LIMIT, HeldRequests, parseHeldDecision, parseHeldRequest, type HeldDecision, type HeldPeer, type HeldRequest } from './held.ts';
 import { Records } from './records.ts';
 import { connectRoute, ROUTE_VERSION, RouteServer, type RouteConnection } from './route.ts';
 import { connect as connectSocket } from 'node:net';
@@ -17,9 +17,10 @@ function held(options: { worker?: boolean; toParent?: () => RouteConnection | un
   const entries: any[] = [];
   const records = new Records();
   records.attach((_type, data) => entries.push(data));
+  let number = 0;
   const state = { outcome: { outcome: 'granted' } as HeldDecision, stopped: false, onDecide: () => {}, decided: [] as [HeldRequest, boolean][], notices: [] as string[], entries, changes: 0 };
   const requests: HeldRequests = new HeldRequests({
-    records, worker: () => options.worker ?? false, toParent: options.toParent ?? (() => undefined),
+    records, worker: () => options.worker ?? false, nextNumber: () => ++number, toParent: options.toParent ?? (() => undefined),
     toWorker: (peer, id, allow) => options.server?.().decide(peer, id, allow),
     stopped: () => state.stopped,
     decide: (request, allow) => { state.decided.push([request, allow]); state.onDecide(); return allow ? state.outcome : { outcome: 'denied' }; },
@@ -29,14 +30,6 @@ function held(options: { worker?: boolean; toParent?: () => RouteConnection | un
   return Object.assign(state, { requests });
 }
 const outcomes = (entries: any[]) => entries.filter(entry => entry.kind === 'held').map(entry => entry.outcome);
-
-test('a number is never used twice, whatever left the list', () => {
-  const row = (host: string) => ({ id: randomUUID(), at: 0, request: asked(host) });
-  let list = addHeld(addHeld(emptyHeld, row('a.invalid')), row('b.invalid'));
-  assert.deepEqual(list.rows.map(entry => entry.number), [1, 2]);
-  list = addHeld(removeHeld(list, () => true), row('c.invalid'));
-  assert.deepEqual(list.rows.map(entry => entry.number), [3]);
-});
 
 test('a held request is announced, listed with its number, and leaves the list when it is decided', () => {
   const h = held();
@@ -65,14 +58,18 @@ test('an answer that cannot take effect yet keeps the request, and the rules end
     assert.match(h.notices.at(-1)!, /保留 1 は残っています/, outcome);
     assert.equal(h.requests.count, 1, outcome);
   }
-  h.outcome = { outcome: 'rules', code: 'deny-list' };
+  h.outcome = { outcome: 'open' };
   h.requests.answer('1', true);
+  assert.match(h.notices.at(-1)!, /保留 1 の宛先は、.*すでに通ります。新しい付与は作っていません/);
+  h.requests.hold(asked());
+  h.outcome = { outcome: 'rules', code: 'deny-list' };
+  h.requests.answer('2', true);
   assert.match(h.notices.at(-1)!, /許可できません.*deny-list/);
   assert.equal(h.requests.count, 0);
   h.requests.hold(asked());
-  h.requests.answer('2', false);
-  assert.match(h.notices.at(-1)!, /保留 2 を拒否しました.*への送信/);
-  assert.deepEqual(outcomes(h.entries), ['held', 'rules', 'held', 'denied']);
+  h.requests.answer('3', false);
+  assert.match(h.notices.at(-1)!, /保留 3 を拒否しました.*への送信/);
+  assert.deepEqual(outcomes(h.entries), ['held', 'open', 'held', 'rules', 'held', 'denied']);
 });
 
 test('only a number of the list decides, and the message names the numbers that are there', () => {
@@ -234,6 +231,25 @@ test('a worker may hold as many as the limit, and a line out of order changes no
   } finally { h.close(); }
 });
 
+test('a worker that sends more than the limit, or one id twice, loses its connection', async () => {
+  for (const twice of [true, false]) {
+    const h = await pair();
+    try {
+      const id = randomUUID();
+      for (let index = 0; index <= HELD_LIMIT; index++) h.connection.hold(twice ? id : randomUUID(), asked(`h${index}.invalid`));
+      await waitFor(() => h.disconnected(), 'the connection ended');
+      await waitFor(() => h.parent.requests.count === 0, 'its rows went with it');
+      assert.equal(h.parent.entries.filter(entry => entry.outcome === 'held').length, twice ? 1 : HELD_LIMIT);
+    } finally { h.close(); }
+  }
+});
+
+test('a worker directory that only looks like another is shown apart', () => {
+  const h = held();
+  h.requests.receive({ name: 'fix', cwd: '/work/app\u200b' }, randomUUID(), asked());
+  assert(h.notices[0]!.includes('作業者 fix("/work/app\\\\u{200b}")'), h.notices[0]);
+});
+
 test('a failure while a held line is read ends that connection, not pi', async () => {
   const h = await pair();
   try {
@@ -269,7 +285,7 @@ test('the requests of a worker end with its connection', async () => {
   } finally { h.close(); }
 });
 
-test('a held line out of shape or over the limit ends only that connection', async () => {
+test('a held line out of shape ends only that connection', async () => {
   const id = randomUUID();
   const hold = { type: 'hold', id, request: asked() };
   const decided = { type: 'decided', id, decision: { outcome: 'granted' } };
@@ -277,13 +293,10 @@ test('a held line out of shape or over the limit ends only that connection', asy
     'a request with an unknown field': [{ ...hold, extra: 1 }],
     'an id that is not a UUID': [{ ...hold, id: '1' }],
     'an effect that is never held': [{ ...hold, request: { ...asked(), effect: 'run' } }],
-    'the same id twice': [hold, hold],
-    'more than the limit': Array.from({ length: HELD_LIMIT + 1 }, (_, index) => ({ type: 'hold', id: randomUUID(), request: asked(`h${index}.invalid`) })),
     'a release without an id': [{ type: 'release' }],
     'a decision out of shape': [hold, { ...decided, decision: { outcome: 'allow' } }],
   };
-  const peers: HeldPeer[] = [];
-  const server = new RouteServer({ onHold: peer => peers.push(peer) });
+  const server = new RouteServer({ onHold: () => true });
   try {
     for (const [name, lines] of Object.entries(cases)) {
       const address = (await server.issue(name, '/'))!;

@@ -111,7 +111,8 @@ export function dialogQuestionError(value: unknown): DialogQuestionError | undef
   return undefined;
 }
 
-const visible = (text: string, multiline: boolean) => text.replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, character =>
+/** Text from another session with every control or invisible character spelled out, so two texts that differ look different. */
+export const visible = (text: string, multiline: boolean) => text.replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, character =>
   multiline && character === '\n' ? character : `\\u{${character.codePointAt(0)!.toString(16)}}`);
 export const dialogSourceTitle = (peer: { name: string; cwd: string }, title: string) =>
   `要求元: 作業者 ${visible(peer.name, false)}(${JSON.stringify(visible(peer.cwd, false))})。以下の「このセッション」はこの作業者のことです\n${visible(title, true)}\n(作業者 ${visible(peer.name, false)} からの問い)`;

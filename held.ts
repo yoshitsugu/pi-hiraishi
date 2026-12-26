@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { keysOnly, object } from './dialogs.ts';
+import { keysOnly, object, visible } from './dialogs.ts';
 import { MAX_GRANT_MINUTES, networkDenialActions, normalizeHost, type NetworkDenialCode } from './policy.ts';
 import { recordText, type Records } from './records.ts';
 
@@ -23,17 +23,10 @@ export interface HeldRow {
   /** The user's answer is on its way to the worker. */
   readonly deciding?: true;
 }
-/** `last` only grows: a number names one request for as long as the session lives, so an old number never allows a new one. */
-export interface HeldList { readonly last: number; readonly rows: readonly HeldRow[] }
 
-/** `stopped` and `not-ready` leave the request held; the others end it. */
-export type HeldDecision = { readonly outcome: 'granted' | 'denied' | 'stopped' | 'not-ready' } | { readonly outcome: 'rules'; readonly code: NetworkDenialCode };
+/** `stopped` and `not-ready` leave the request held; the others end it. `open` is an allow of what was open already. */
+export type HeldDecision = { readonly outcome: 'granted' | 'open' | 'denied' | 'stopped' | 'not-ready' } | { readonly outcome: 'rules'; readonly code: NetworkDenialCode };
 export const settled = (decision: HeldDecision): boolean => decision.outcome !== 'stopped' && decision.outcome !== 'not-ready';
-
-export const emptyHeld: HeldList = { last: 0, rows: [] };
-export const addHeld = (list: HeldList, row: Omit<HeldRow, 'number'>): HeldList =>
-  ({ last: list.last + 1, rows: [...list.rows, { ...row, number: list.last + 1 }] });
-export const removeHeld = (list: HeldList, gone: (row: HeldRow) => boolean): HeldList => ({ ...list, rows: list.rows.filter(row => !gone(row)) });
 
 export function parseHeldRequest(value: unknown): HeldRequest | undefined {
   if (!object(value) || !keysOnly(value, ['effect', 'host', 'minutes', 'reason', 'overCeiling']) || value.effect !== 'get' && value.effect !== 'send' ||
@@ -48,7 +41,7 @@ export function parseHeldDecision(value: unknown): HeldDecision | undefined {
   if (value.outcome === 'rules') {
     return typeof value.code === 'string' && Object.hasOwn(networkDenialActions, value.code) ? { outcome: 'rules', code: value.code as NetworkDenialCode } : undefined;
   }
-  return value.code === undefined && (value.outcome === 'granted' || value.outcome === 'denied' || value.outcome === 'stopped' || value.outcome === 'not-ready')
+  return value.code === undefined && (value.outcome === 'granted' || value.outcome === 'open' || value.outcome === 'denied' || value.outcome === 'stopped' || value.outcome === 'not-ready')
     ? { outcome: value.outcome } : undefined;
 }
 
@@ -63,6 +56,8 @@ const describe = ({ request, worker }: HeldRow): string => [
 export interface HeldOptions {
   records?: Records;
   worker: () => boolean;
+  /** A number no request of this pi process had before, so an old one never allows a new request. */
+  nextNumber: () => number;
   /** A worker's connection to the session that shows its requests. False when the request cannot be handed over. */
   toParent: () => { hold(id: string, request: HeldRequest): boolean; release(id: string): void; decided(id: string, decision: HeldDecision): void } | undefined;
   /** Hand the user's answer to the worker that holds the request. */
@@ -84,17 +79,17 @@ export interface HeldOptions {
  * always runs the rules itself, so an answer never changes what another session may do.
  */
 export class HeldRequests {
-  private list: HeldList = emptyHeld;
+  private rows: readonly HeldRow[] = [];
   private readonly options: HeldOptions;
   constructor(options: HeldOptions) { this.options = options; }
 
-  get count(): number { return this.list.rows.length; }
+  get count(): number { return this.rows.length; }
 
   /** Keep a request that ran out of time. False when it is not held and ends as refused. */
   hold(request: HeldRequest): boolean {
-    const values = { ...request, reason: recordText(request.reason, REASON_CHARACTERS) };
+    const values = { ...request, reason: recordText(this.options.redact(request.reason), REASON_CHARACTERS) };
     this.release(row => row.request.effect === request.effect && row.request.host === request.host);
-    if (this.list.rows.filter(row => !row.peer).length >= HELD_LIMIT) return false;
+    if (this.rows.filter(row => !row.peer).length >= HELD_LIMIT) return false;
     const id = randomUUID();
     if (this.options.worker() && !this.options.toParent()?.hold(id, values)) return false;
     this.add(id, values);
@@ -104,9 +99,11 @@ export class HeldRequests {
   /** Take back this session's requests that were decided another way. */
   settle(decided: (request: HeldRequest) => boolean): void { this.release(row => decided(row.request)); }
 
-  /** A worker's request, as it arrived on the route. */
-  receive(peer: HeldPeer, id: string, request: HeldRequest): void {
+  /** A worker's request, as it arrived on the route. False for one over the limit or already there, which its worker never sends. */
+  receive(peer: HeldPeer, id: string, request: HeldRequest): boolean {
+    if (this.find(peer, id) || this.rows.filter(row => row.peer === peer).length >= HELD_LIMIT) return false;
     this.add(id, { ...request, reason: this.options.redact(request.reason) }, peer);
+    return true;
   }
 
   /** The worker took its request back: it was asked again or decided another way. */
@@ -137,9 +134,9 @@ export class HeldRequests {
       this.options.records?.denial('held', `${verb} ${argument}`, 'worker');
       return '作業者の保留は、親の画面で決めてください。この画面からは決められません。';
     }
-    const row = /^\d+$/.test(argument) ? this.list.rows.find(row => row.number === Number(argument)) : undefined;
+    const row = /^\d+$/.test(argument) ? this.rows.find(row => row.number === Number(argument)) : undefined;
     if (!row) {
-      const numbers = this.list.rows.map(row => row.number).join('、');
+      const numbers = this.rows.map(row => row.number).join('、');
       return `番号を指定してください: /hiraishi ${verb} <番号>(${numbers ? `今の保留: ${numbers}` : '今は保留がありません'})`;
     }
     if (row.deciding) return `保留 ${row.number} は、作業者の返事を待っています。`;
@@ -155,28 +152,31 @@ export class HeldRequests {
 
   /** The connections of these workers ended; without a name, every worker's. */
   removePeer(peer?: HeldPeer): void {
-    const rows = this.list.rows.filter(row => row.peer && (!peer || row.peer === peer));
+    const rows = this.rows.filter(row => row.peer && (!peer || row.peer === peer));
     for (const row of rows) this.drop(row, 'dropped');
     if (peer && rows.length) this.options.notify(`Hiraishi: 作業者 ${rows[0]!.worker!.name} との接続が切れたので、保留 ${rows.map(row => row.number).join('、')} は消えました。`);
   }
 
-  clear(): void { for (const row of this.list.rows) this.drop(row, 'dropped'); }
+  clear(): void { for (const row of this.rows) this.drop(row, 'dropped'); }
 
   /** The rows of the `/hiraishi` screen. */
   lines(now = Date.now()): string[] {
     if (!this.count) return [];
     const worker = this.options.worker();
     return [`保留: ${this.count} 件(${worker ? '親の画面で決める' : '許可: /hiraishi allow <番号>、拒否: /hiraishi deny <番号>'})`,
-      ...this.list.rows.map(row => `- ${worker ? '' : `${row.number}: `}${describe(row)}、${Math.max(0, Math.floor((now - row.at) / 60_000))}分前、理由: ${recordText(row.request.reason, REASON_CHARACTERS)}`)];
+      ...this.rows.map(row => `- ${worker ? '' : `${row.number}: `}${describe(row)}、${Math.max(0, Math.floor((now - row.at) / 60_000))}分前、理由: ${recordText(row.request.reason, REASON_CHARACTERS)}`)];
   }
 
-  private find(peer: HeldPeer | undefined, id: string): HeldRow | undefined { return this.list.rows.find(row => row.id === id && row.peer === peer); }
-  private replace(row: HeldRow): void { this.list = { ...this.list, rows: this.list.rows.map(old => old.id === row.id && old.peer === row.peer ? row : old) }; }
+  private find(peer: HeldPeer | undefined, id: string): HeldRow | undefined { return this.rows.find(row => row.id === id && row.peer === peer); }
+  private replace(row: HeldRow): void { this.rows = this.rows.map(old => old.number === row.number ? row : old); }
 
   private add(id: string, request: HeldRequest, peer?: HeldPeer): void {
-    const shown = (text: string, limit: number) => recordText(this.options.redact(text), limit);
-    this.list = addHeld(this.list, { id, at: Date.now(), request, ...(peer ? { peer, worker: { name: shown(peer.name, 64), cwd: shown(peer.cwd, 300) } } : {}) });
-    const row = this.list.rows.at(-1)!;
+    const shown = (text: string) => visible(this.options.redact(text), false);
+    const row: HeldRow = {
+      id, number: this.options.nextNumber(), at: Date.now(), request,
+      ...(peer ? { peer, worker: { name: shown(peer.name), cwd: shown(peer.cwd) } } : {}),
+    };
+    this.rows = [...this.rows, row];
     this.record(row, 'held');
     this.options.changed();
     if (!this.options.worker())
@@ -184,14 +184,14 @@ export class HeldRequests {
   }
 
   private drop(row: HeldRow, outcome: string): void {
-    this.list = removeHeld(this.list, other => other.id === row.id && other.peer === row.peer);
+    this.rows = this.rows.filter(other => other.number !== row.number);
     this.record(row, outcome);
     this.options.changed();
   }
 
   /** Take back rows of this session's own, telling the parent that lists them. */
   private release(gone: (row: HeldRow) => boolean): void {
-    for (const row of this.list.rows.filter(row => !row.peer && gone(row))) {
+    for (const row of this.rows.filter(row => !row.peer && gone(row))) {
       this.drop(row, 'dropped');
       if (this.options.worker()) this.options.toParent()?.release(row.id);
     }
@@ -199,11 +199,11 @@ export class HeldRequests {
 
   /** Decide a row of this session's own. It leaves the list first, so the grant it makes does not take it back. */
   private apply(row: HeldRow, allow: boolean): HeldDecision {
-    const before = this.list;
-    this.list = removeHeld(this.list, other => other === row);
+    const before = this.rows;
+    this.rows = before.filter(other => other !== row);
     let decision: HeldDecision | undefined;
     try { decision = this.options.decide(row.request, allow); }
-    finally { if (!decision || !settled(decision)) this.list = before; }
+    finally { if (!decision || !settled(decision)) this.rows = before; }
     if (settled(decision)) { this.record(row, decision.outcome); this.options.changed(); }
     return decision;
   }
@@ -216,10 +216,11 @@ export class HeldRequests {
       else { const { deciding: _, ...waiting } = row; this.replace(waiting); }
     }
     const where = row.peer ? '親と作業者の両方で ' : '';
-    this.options.notify(`Hiraishi: ${decision.outcome === 'granted' ? `保留 ${number} を許可しました: ${describe(row)}。エージェントに知らせました。`
+    this.options.notify(`Hiraishi: ${decision.outcome === 'granted' ? `保留 ${number} を許可しました: ${describe(row)}。エージェントに知らせを送りました。`
       : decision.outcome === 'denied' ? `保留 ${number} を拒否しました。このあとも ${request.effect === 'send' ? `https://${request.host}/ への送信` : `https://${request.host}/`} を拒否し続けます。`
       : decision.outcome === 'stopped' ? `off の間は許可できません。保留 ${number} は残っています。${where}/hiraishi on を打ってから、もう一度許可してください。`
-      : decision.outcome === 'not-ready' ? `サンドボックスが切り替え中か、使えない状態です。保留 ${number} は残っています。少し待ってから、もう一度決めてください。`
+      : decision.outcome === 'open' ? `保留 ${number} の宛先は、今のモードか付与ですでに通ります。新しい付与は作っていません。エージェントに知らせを送りました。`
+      : decision.outcome === 'not-ready' ? `会話の要約中か、サンドボックスが切り替え中、または使えない状態です。保留 ${number} は残っています。少し待ってから、もう一度決めてください。`
       : `保留 ${number} は許可できません。今の規則が ${describe(row)} を拒否します(${decision.outcome === 'rules' ? decision.code : ''})。一覧から外しました。`}`);
   }
 

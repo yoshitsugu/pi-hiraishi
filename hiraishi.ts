@@ -18,7 +18,7 @@ import { installFooter } from './footer.ts';
 import type { DenialCount, NetworkDenial, NetworkUse } from './protocol.ts';
 import { Records } from './records.ts';
 import { INSTRUCTION_ENTRY, InstructionCapture, newest, onBranch, recordedInProcess, type InstructionSet } from './instructions.ts';
-import { connectRoute, RouteServer, type RouteConnection, type RouteState } from './route.ts';
+import { connectRoute, redactRouteTokens, RouteServer, type RouteConnection, type RouteState } from './route.ts';
 import { DialogService } from './dialogs.ts';
 import { HeldRequests } from './held.ts';
 
@@ -160,11 +160,17 @@ export default function hiraishi(pi: ExtensionAPI) {
   });
   // The screen of the running session: a request can be held and decided outside any call of this session.
   let screen: ExtensionContext | undefined;
+  let replying = false;
+  // A message that starts the agent must not arrive while pi summarizes the conversation: pi checks that for a prompt only.
+  const canWake = () => replying || (screen?.isIdle?.() ?? true);
+  // Kept for the process, because /reload makes this extension anew under a user who has seen the old numbers.
+  const HELD_NUMBER = Symbol.for('pi-hiraishi.held-number.v1');
+  const heldNumber = globalThis as { [HELD_NUMBER]?: number };
   const heldRequests = new HeldRequests({
-    records, worker: () => worker, toParent: () => routeClient,
+    records, worker: () => worker, nextNumber: () => heldNumber[HELD_NUMBER] = (heldNumber[HELD_NUMBER] ?? 0) + 1, toParent: () => routeClient,
     toWorker: (peer, id, allow) => routeServer?.decide(peer, id, allow),
-    decide: (asked, allow) => session && !moving ? request.decideHeld(session, asked, allow) : { outcome: 'not-ready' },
-    redact: text => routeServer?.redact(text) ?? text,
+    decide: (asked, allow) => session && !moving && (!allow || canWake()) ? request.decideHeld(session, asked, allow) : { outcome: 'not-ready' },
+    redact: text => redactRouteTokens(text, [...issuedTokens, receivedRoute?.token ?? '']),
     stopped: () => isStopped(control),
     // Both can run while a line from a worker is read: a screen that fails must not take that connection, or pi, with it.
     notify: text => { try { screen?.ui.notify(text, 'info'); } catch {} },
@@ -657,7 +663,8 @@ export default function hiraishi(pi: ExtensionAPI) {
     publish(ctx);
   };
   pi.on('message_start', (event, ctx) => { if (event.message.role === 'assistant') flushInstructions(ctx, false); });
-  pi.on('agent_end', (_event, ctx) => flushInstructions(ctx, !ctx.hasPendingMessages()));
+  pi.on('agent_start', () => { replying = true; });
+  pi.on('agent_end', (_event, ctx) => { replying = false; flushInstructions(ctx, !ctx.hasPendingMessages()); });
   pi.on('session_start', (_event, ctx) => {
     // Resolves the path pi reports while it still leads here, before an update can move it.
     for (const name of schemas.keys()) owns(name);

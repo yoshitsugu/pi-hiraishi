@@ -1806,26 +1806,28 @@ integration('a worker request nobody answered in time is allowed later on the pa
   };
   try {
     await ask('late.invalid');
-    assert.match(parent.notices.at(-1)!, /保留にしました。1: send https:\/\/late\.invalid\/\(60分、すべてのメソッド。リモートを変えうる、セッションの上限を超える、作業者 fix\(".*"\)\)/);
+    // Numbers go on for the whole process, across the sessions other tests started in it.
+    const first = Number(/保留にしました。(\d+):/.exec(parent.notices.at(-1)!)![1]);
+    assert.match(parent.notices.at(-1)!, /保留にしました。\d+: send https:\/\/late\.invalid\/\(60分、すべてのメソッド。リモートを変えうる、セッションの上限を超える、作業者 fix\(".*"\)\)/);
     await command(parent, '');
-    assert.match(parent.notices.at(-1)!, /保留: 1 件.*\n- 1: send https:\/\/late\.invalid\/.*理由: publish the notes/);
+    assert.match(parent.notices.at(-1)!, /保留: 1 件.*\n- \d+: send https:\/\/late\.invalid\/.*理由: publish the notes/);
 
-    await command(worker, 'allow 1');
+    await command(worker, `allow ${first}`);
     assert.match(worker.notices.at(-1)!, /親の画面で決めてください/);
     assert.equal(worker.messages.length, 0);
 
     // The parent's off reaches the worker before the answer does, and the worker stays off until its own user turns it on.
     await command(parent, 'off');
-    await command(parent, 'allow 1');
-    await waitFor(() => /off の間は許可できません。保留 1 は残っています。親と作業者の両方で/.test(parent.notices.at(-1)!), 'the refusal of the off');
+    await command(parent, `allow ${first}`);
+    await waitFor(() => /off の間は許可できません。保留 \d+ は残っています。親と作業者の両方で/.test(parent.notices.at(-1)!), 'the refusal of the off');
     await command(parent, 'on');
     await waitFor(() => worker.notices.some(text => text.includes('親のセッションは on になりました')), 'the parent on');
     await command(worker, 'on');
     assert.equal(worker.messages.length, 0);
 
     const before = parent.entries.filter(entry => entry.data.kind === 'request').length;
-    await command(parent, 'allow 1');
-    await waitFor(() => /保留 1 を許可しました/.test(parent.notices.at(-1)!), 'the grant');
+    await command(parent, `allow ${first}`);
+    await waitFor(() => /保留 \d+ を許可しました/.test(parent.notices.at(-1)!), 'the grant');
     assert.equal(worker.messages.length, 1);
     assert.deepEqual(worker.messages[0]!.options, { triggerTurn: true });
     assert.match(worker.messages[0]!.content, /every HTTP method to https:\/\/late\.invalid\//i);
@@ -1842,7 +1844,7 @@ integration('a worker request nobody answered in time is allowed later on the pa
     await waitFor(() => parent.statuses.at(-1)!.includes('held:1'), 'the second request');
     await worker.handlers.get('session_shutdown')({ reason: 'quit' }, worker.ctx);
     await waitFor(() => !parent.statuses.at(-1)!.includes('held'), 'the end of the worker to take it away');
-    assert.match(parent.notices.at(-1)!, /作業者 fix との接続が切れたので、保留 2 は消えました/);
+    assert.match(parent.notices.at(-1)!, /作業者 fix との接続が切れたので、保留 \d+ は消えました/);
   } finally {
     restore();
     await worker.cleanup();
@@ -1864,8 +1866,15 @@ integration("a move with /tree keeps this session's held request and drops the o
     await waitFor(() => parent.statuses.at(-1)!.includes('held:2'), 'both requests');
     await parent.handlers.get('session_tree')({}, parent.ctx);
     assert(parent.statuses.at(-1)!.includes('held:1'));
-    await parent.commands.get('hiraishi').handler('allow 1', parent.ctx);
-    assert.match(parent.notices.at(-1)!, /保留 1 を許可しました: send https:\/\/own\.invalid\//);
+    const first = Number(/保留にしました。(\d+): send https:\/\/own/.exec(parent.notices.find(text => text.includes('own.invalid'))!)![1]);
+    // Busy without a reply is pi summarizing the conversation: a message then would start a second run beside it.
+    parent.ctx.isIdle = () => false;
+    await parent.commands.get('hiraishi').handler(`allow ${first}`, parent.ctx);
+    assert.match(parent.notices.at(-1)!, /会話の要約中か.*残っています/);
+    assert.equal(parent.messages.length, 0);
+    await parent.handlers.get('agent_start')({}, parent.ctx);
+    await parent.commands.get('hiraishi').handler(`allow ${first}`, parent.ctx);
+    assert.match(parent.notices.at(-1)!, /保留 \d+ を許可しました: send https:\/\/own\.invalid\//);
     assert.equal(parent.messages.length, 1);
     const again = await parent.nested.execute('call-again', 'hiraishi_request', { effect: 'send own.invalid', reason: 'again' });
     assert.equal((again.result.details as any).status, 'granted', 'the new sandbox holds the grant');

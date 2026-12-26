@@ -9,7 +9,7 @@ import {
   DIALOG_LINE_BYTES, DIALOG_CHOICE_CHARACTERS, DIALOG_PENDING_LIMIT, dialogView, dialogQuestionError, keysOnly, object, type DialogEvents, type DialogQuestion, type DialogResult,
   type PendingDialog, type RemoteDialog,
 } from './dialogs.ts';
-import { HELD_LIMIT, parseHeldDecision, parseHeldRequest, settled, type HeldDecision, type HeldRequest } from './held.ts';
+import { parseHeldDecision, parseHeldRequest, type HeldDecision, type HeldRequest } from './held.ts';
 
 /** One line is at most 256 KiB on both sides; a line that grows past it ends the connection. */
 export const ROUTE_LINE_BYTES = DIALOG_LINE_BYTES;
@@ -35,10 +35,7 @@ export interface RouteState { off: boolean; stops: number; pending: boolean; ins
 export interface RouteAddress { socket: string; token: string }
 
 export interface RouteWorker { name: string; status: 'unconnected' | 'connected' | 'disconnected' }
-interface Connection { answered: Set<string>; failed: boolean; name: string; offStops: number; peer: RemoteDialog['peer']; pending: Set<string>;
-  /** The requests this worker holds here, for the limit alone. What each one waits for is known to the list that shows it. */
-  requests: Set<string>;
-}
+interface Connection { answered: Set<string>; failed: boolean; name: string; offStops: number; peer: RemoteDialog['peer']; pending: Set<string> }
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 function parseAsk(value: unknown): { id: string; question: DialogQuestion } | undefined {
@@ -95,7 +92,8 @@ export interface RouteServerEvents {
   onSendFailed?: (name: string) => void;
   onAsk?: (dialog: RemoteDialog) => void;
   onCancel?: (peer: RemoteDialog['peer'], id: string, reason: 'deadline' | 'cancelled' | 'unavailable') => void;
-  onHold?: (peer: RemoteDialog['peer'], id: string, request: HeldRequest) => void;
+  /** The three lines about held requests. The list that shows them keeps their state; false from it ends the connection. */
+  onHold?: (peer: RemoteDialog['peer'], id: string, request: HeldRequest) => boolean;
   onRelease?: (peer: RemoteDialog['peer'], id: string) => void;
   onDecided?: (peer: RemoteDialog['peer'], id: string, decision: HeldDecision) => void;
 }
@@ -312,21 +310,17 @@ export class RouteServer {
     return handle;
   }
 
-  /** One line about a held request. False when it breaks the shape or the limit, which ends the connection. */
+  /** One line about a held request. False when it breaks the shape or is not taken, which ends the connection. */
   private receiveHeld(connection: Connection, message: Record<string, unknown>): boolean {
-    const { requests, peer } = connection;
+    const { peer } = connection;
     if (message.type === 'hold') {
       const id = heldId(message, ['request']);
       const request = parseHeldRequest(message.request);
-      if (id === undefined || !request || requests.has(id) || requests.size >= HELD_LIMIT) return false;
-      requests.add(id);
-      this.events.onHold?.(peer, id, request);
-      return true;
+      return id !== undefined && !!request && (this.events.onHold?.(peer, id, request) ?? false);
     }
     if (message.type === 'release') {
       const id = heldId(message, []);
       if (id === undefined) return false;
-      requests.delete(id);
       this.events.onRelease?.(peer, id);
       return true;
     }
@@ -334,7 +328,6 @@ export class RouteServer {
       const id = heldId(message, ['decision']);
       const decision = parseHeldDecision(message.decision);
       if (id === undefined || !decision) return false;
-      if (settled(decision)) requests.delete(id);
       this.events.onDecided?.(peer, id, decision);
       return true;
     }
@@ -402,7 +395,7 @@ export class RouteServer {
         row.socket = socket;
         clearTimeout(timer);
         const connection: Connection = {
-          name: row.name, offStops: -1, peer: { name: row.name, cwd: row.cwd }, failed: false, answered: new Set(), pending: new Set(), requests: new Set(),
+          name: row.name, offStops: -1, peer: { name: row.name, cwd: row.cwd }, failed: false, answered: new Set(), pending: new Set(),
         };
         this.connections.set(socket, connection);
         row.onConnected?.();
