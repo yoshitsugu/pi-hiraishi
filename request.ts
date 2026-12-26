@@ -1,7 +1,7 @@
 import { basename, isAbsolute, resolve } from 'node:path';
 import { checkArgumentShapes, type ArgumentSchema } from './argument-shapes.ts';
 import type { ExtensionAPI, ExtensionToolContext, ToolInfo } from '@earendil-works/pi-coding-agent';
-import { AUDITOR_HOST_LIMIT, canonicalPath, DEFAULT_DEFINITION_REPEATS, MAX_GRANT_MINUTES, networkDenialActions, networkVerdict, normalizeHost, QUOTA_STEP_LIMIT, readDenialActions, readTarget, type AuditorThinking, type NetworkDenialCode, type NetworkMode, type NetworkVerdict, type ReadDenialCode, within } from './policy.ts';
+import { AUDITOR_HOST_LIMIT, canonicalPath, DEFAULT_DEFINITION_REPEATS, hostPath, MAX_GRANT_MINUTES, networkDenialActions, networkVerdict, normalizeHost, pathEntries, QUOTA_STEP_LIMIT, readDenialActions, readTarget, sandboxReach, type AuditorThinking, type NetworkDenialCode, type NetworkMode, type NetworkVerdict, type ReadDenialCode, within } from './policy.ts';
 import { recordedResult, type Admitter, type AuditorFailure, type Decider, type DenialReason, type ReasonFor, type RequestStatus, type RunOutcome, type Stage } from './decision.ts';
 import { recordText, type Records } from './records.ts';
 import type { SandboxSession } from './session.ts';
@@ -329,21 +329,6 @@ const squash = (text: string) => text.replace(/\s+/g, ' ').trim();
 const quoteIn = (quote: string | undefined, held: InstructionSet) => {
   const wanted = squash(quote ?? '');
   return wanted && held.items.some(item => squash(item.text).includes(wanted)) ? wanted : undefined;
-};
-/**
- * The host's PATH without what the sandbox could have written: a relative entry, or a directory inside a place the session
- * may write (a virtualenv or node_modules/.bin in the project). A program the agent put there would otherwise run on the host
- * in place of the one the reviewed script names. Each entry kept is its real path, so a link the sandbox swaps later
- * cannot lead bash anywhere else while the script runs.
- */
-const hostPath = (writable: readonly string[]) => {
-  const entries = process.env.PATH ? process.env.PATH.split(':') : [];
-  const paths = entries.flatMap(entry => {
-    if (!isAbsolute(entry) || writable.some(root => within(resolve(entry), root))) return [];
-    // A real path with a colon would be read back as two entries, the second of them relative.
-    try { const path = canonicalPath(entry); return writable.some(root => within(path, root)) || path.includes(':') ? [] : [path]; } catch { return []; }
-  });
-  return { kept: [...new Set(paths)], dropped: entries.length - paths.length };
 };
 /** The environment of one run: the fixed variables and the definition's names from the host, then the values chosen for it. */
 const runEnvironment = (operation: Operation, args: Record<string, string>, path: readonly string[]) => {
@@ -889,10 +874,7 @@ export function installRequest(pi: ExtensionAPI, options: {
           // and a later instruction is judged afresh.
           const instructionKey = (current: InstructionSet) => JSON.stringify(current);
           const runKey = JSON.stringify([reviewed.sha256, cwd, args, instructionKey(held)]);
-          // The parents' write roots too: a host command child cannot write them, but the sandbox that started it could.
-          const writable = [...new Set([judge.cwd, session.cwd, ...judge.config.readWrite, ...judge.config.maxReadWrite, ...session.config.readWrite,
-            ...judge.config.parentWriteRoots ?? [], ...session.config.parentWriteRoots ?? []])]
-            .map(root => { try { return canonicalPath(root); } catch { return resolve(root); } });
+          const reach = [...sandboxReach(judge.config, judge.cwd), ...sandboxReach(session.config, session.cwd)];
 
           // Only the reviewed copy runs, and only while it is still the dictionary's: a revoke during the decision stops it.
           // Nothing is awaited between the last check and the start.
@@ -931,11 +913,11 @@ export function installRequest(pi: ExtensionAPI, options: {
                 ]);
               }
             }
-            const path = hostPath(writable);
+            const path = hostPath(pathEntries(), reach);
             // With an empty PATH, bash looks a bare command up in the working directory, which the sandbox can write.
             if (!path.kept.length)
               return done('denied', `No PATH entry is left once the directories the sandbox can write are left out, so ${name} cannot find its programs. Nothing ran.`, 'no-path', 'rules', 'rules');
-            if (path.dropped) note += ` ${path.dropped} PATH entr${path.dropped === 1 ? 'y was' : 'ies were'} left out because the sandbox can write there or ${path.dropped === 1 ? 'it is' : 'they are'} not absolute or not usable.`;
+            if (path.dropped.length) note += ` ${path.dropped.length} PATH entr${path.dropped.length === 1 ? 'y was' : 'ies were'} left out because the sandbox can write there or ${path.dropped.length === 1 ? 'it is' : 'they are'} not absolute or not usable.`;
             let ran: ScriptRun;
             try { ran = await options.run!(reviewed.script, { name, cwd, env: runEnvironment(reviewed, args, path.kept), timeout: reviewed.timeoutSeconds }, signal); }
             catch (error) { ran = { output: '', truncated: false, exitCode: null, timedOut: false, aborted: false, error: (error as Error).message }; }

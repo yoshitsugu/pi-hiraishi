@@ -10,6 +10,9 @@ import { newest, type InstructionSet } from './instructions.ts';
 import { initialControl, type Control } from './control.ts';
 import { DialogService } from './dialogs.ts';
 
+// Fixed, so that a result does not depend on which directories of the developer's PATH are usable.
+process.env.PATH = '/usr/bin:/bin';
+
 const commands: HostCommand[] = [
   {
     name: 'hc', path: '/usr/bin/hc', starts: 'run', operations: [
@@ -27,21 +30,21 @@ const commands: HostCommand[] = [
 ];
 
 interface Harness {
-  calls: { bin: string; args: string[]; timeout: number; env?: string[] }[]; ctx: ExtensionToolContext; definition: any;
+  calls: { bin: string; args: string[]; timeout: number; path: string[]; env?: string[] }[]; ctx: ExtensionToolContext; definition: any;
   setFailed(value: boolean): void; setAborted(value: boolean): void; setSessionMode(mode: NetworkMode): void; reset(): void;
   run(input: Record<string, unknown>, signal?: AbortSignal): Promise<{ details: { status: string }; content: { text: string }[] }>;
   runOperation: ReturnType<typeof installHostBridge>['runOperation'];
   stopRuns(): void;
 }
 
-function harness(configured: HostCommand[], roots: string[], options: { baseline?: Config; denyRead?: string[]; ceiling?: { networkMode: NetworkMode; readOnly: string[]; readWrite: string[] }; sessionMode?: NetworkMode; protectedNames?: string[]; ctx?: ExtensionToolContext; real?: boolean; records?: Records; deniedHosts?: string[]; inheritedHosts?: string[]; deniedSendHosts?: string[]; refusedDefinitions?: string[]; instructions?: InstructionSet; route?: { issue(name: string, ctx: ExtensionToolContext, cwd: string, onConnected?: () => void): Promise<{ socket: string; token: string } | undefined>; revoke(token: string): void; retain(token: string): void }; halted?: () => boolean; stops?: () => number; control?: () => Control; receivedToken?: () => string | undefined; dialogs?: DialogService; worker?: () => boolean; exec?: HostExec } = {}): Harness {
+function harness(configured: HostCommand[], roots: string[], options: { baseline?: Config; denyRead?: string[]; ceiling?: { networkMode: NetworkMode; readOnly: string[]; readWrite: string[] }; sessionMode?: NetworkMode; protectedNames?: string[]; reach?: string[]; ctx?: ExtensionToolContext; real?: boolean; records?: Records; deniedHosts?: string[]; inheritedHosts?: string[]; deniedSendHosts?: string[]; refusedDefinitions?: string[]; instructions?: InstructionSet; route?: { issue(name: string, ctx: ExtensionToolContext, cwd: string, onConnected?: () => void): Promise<{ socket: string; token: string } | undefined>; revoke(token: string): void; retain(token: string): void }; halted?: () => boolean; stops?: () => number; control?: () => Control; receivedToken?: () => string | undefined; dialogs?: DialogService; worker?: () => boolean; exec?: HostExec } = {}): Harness {
   const tools = new Map<string, any>();
-  const calls: { bin: string; args: string[]; timeout: number; env?: string[] }[] = [];
+  const calls: Harness['calls'] = [];
   let failed = false;
   let abortedAfterStart = false;
   const exec: HostExec = options.exec ?? (async (bin, args, execOptions) => {
     if (execOptions.signal?.aborted) return { output: '', failed: false, aborted: true };
-    calls.push({ bin, args, timeout: execOptions.timeout, env: execOptions.env });
+    calls.push({ bin, args, timeout: execOptions.timeout, path: execOptions.path, env: execOptions.env });
     if (abortedAfterStart) return { output: 'partial', failed: false, aborted: true };
     return { output: failed ? 'boom' : 'ok', failed };
   });
@@ -69,7 +72,7 @@ function harness(configured: HostCommand[], roots: string[], options: { baseline
     commands: () => configured,
     baseline: () => baseline,
     // The harness keeps the mode apart from the configured ceiling so a test can move it; the scope joins them.
-    scope: () => ({ ceiling: { network: { mode: sessionMode, max: ceiling.networkMode }, readOnly: ceiling.readOnly, readWrite: ceiling.readWrite }, protectedNames: options.protectedNames ?? ['.git', '.pi'], writable: roots, denyRead: options.denyRead ?? [], deniedHosts, inheritedHosts, deniedSendHosts, refusedDefinitions: options.refusedDefinitions ?? [], instructions: options.instructions ?? { items: [], omitted: 0 } }),
+    scope: () => ({ ceiling: { network: { mode: sessionMode, max: ceiling.networkMode }, readOnly: ceiling.readOnly, readWrite: ceiling.readWrite }, protectedNames: options.protectedNames ?? ['.git', '.pi'], writable: roots, reach: options.reach ?? [...new Set([...roots, ...ceiling.readWrite].map(canonicalPath))], denyRead: options.denyRead ?? [], deniedHosts, inheritedHosts, deniedSendHosts, refusedDefinitions: options.refusedDefinitions ?? [], instructions: options.instructions ?? { items: [], omitted: 0 } }),
     ...(options.records ? { records: options.records } : {}),
     ...(options.route ? { route: options.route } : {}),
     control,
@@ -450,14 +453,69 @@ test('cancellation and failing commands are reported without starting work', asy
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
 
-test('a host binary inside a writable grant is refused', async () => {
+test('a host command that an agent could have replaced is not started, and the refusal says how to fix it', async () => {
   const { root, roots, baseline } = setup();
   try {
-    const inside: HostCommand[] = [{ ...commands[0]!, path: `${root}/workspace/hc` }];
-    const h = harness(inside, roots, { baseline });
-    assert.match((await h.run({ command: 'hc', operation: 'list' })).content[0]!.text, /inside a writable grant/);
-    assert.equal(h.calls.length, 0);
+    const reach = [`${root}/workspace`, `${root}/cache`, `${root}/other`].map(canonicalPath);
+    writeFileSync(`${root}/outside/hc`, '');
+    symlinkSync(`${root}/outside`, `${root}/workspace/link`);
+    symlinkSync(`${root}/cache/hc`, `${root}/outside/to-cache`);
+    symlinkSync(`${root}/outside/hc`, `${root}/outside/safe`);
+    const start = async (path: string) => {
+      const h = harness([{ ...commands[0]!, path }], roots, { baseline, reach });
+      const outcome = await h.run({ command: 'hc', operation: 'list' });
+      return { status: outcome.details.status, text: outcome.content[0]!.text, calls: h.calls.length };
+    };
+    for (const [path, why] of [
+      ['workspace/hc', 'the working directory'],
+      ['cache/hc', 'what only a subagent can write'],
+      ['other/hc', 'what only the sandboxes of the parents can write'],
+      ['workspace/link/hc', 'outside, but the agent can point the link elsewhere'],
+      ['outside/to-cache', 'a link from outside into the reach'],
+    ] as const) {
+      const refused = await start(`${root}/${path}`);
+      assert.equal(refused.status, 'blocked', why);
+      assert.equal(refused.calls, 0, why);
+      assert.match(refused.text, /an agent may have replaced it.*put the program outside those directories and change its path in hostCommands/, why);
+      assert(refused.text.includes(`${root}/${path}`), why);
+    }
+    for (const path of ['outside/hc', 'outside/safe']) assert.equal((await start(`${root}/${path}`)).status, 'complete', path);
   } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test('a host command finds no program that an agent could have planted on the PATH', async () => {
+  const { root, roots, baseline } = setup();
+  const previous = process.env.PATH;
+  try {
+    // The command itself is out of reach; it looks `tool` up, as a configured script would look git up.
+    writeFileSync(`${root}/outside/hc`, '#!/bin/sh\ntool\n', { mode: 0o755 });
+    mkdirSync(`${root}/bin`);
+    writeFileSync(`${root}/bin/tool`, '#!/bin/sh\necho the real tool\n', { mode: 0o755 });
+    for (const dir of ['workspace', 'cache', 'other']) writeFileSync(`${root}/${dir}/tool`, '#!/bin/sh\necho planted\n', { mode: 0o755 });
+    const reach = [`${root}/workspace`, `${root}/cache`, `${root}/other`].map(canonicalPath);
+    const planted = `${root}/workspace:${root}/cache:${root}/other:.`;
+    const h = harness([{ name: 'hc', path: `${root}/outside/hc`, operations: [{ name: 'show', argv: [] }] }], roots, { baseline, reach, real: true });
+
+    process.env.PATH = `${planted}:${root}/bin:/usr/bin:/bin`;
+    const found = await h.run({ command: 'hc', operation: 'show' });
+    assert.deepEqual([found.details.status, found.content[0]!.text], ['complete', 'the real tool']);
+
+    // A program that was only there is not found, and the result names the entries that were left out.
+    process.env.PATH = `${planted}:/usr/bin:/bin`;
+    const absent = await h.run({ command: 'hc', operation: 'show' });
+    assert.equal(absent.details.status, 'failed');
+    assert.match(absent.content[0]!.text, /tool.*not found/);
+    assert(absent.content[0]!.text.includes(`PATH without "${root}/workspace", "${root}/cache", "${root}/other", "."`), absent.content[0]!.text);
+
+    // With nothing left, a shell would look in its working directory, so the command does not start.
+    process.env.PATH = planted;
+    const none = await h.run({ command: 'hc', operation: 'show' });
+    assert.equal(none.details.status, 'blocked');
+    assert.match(none.content[0]!.text, /no PATH entry is left/);
+  } finally {
+    if (previous === undefined) delete process.env.PATH; else process.env.PATH = previous;
+    rmSync(root, { recursive: true, force: true });
+  }
 });
 
 const uiContext = (select: (title: string, options: string[]) => Promise<string | undefined>) =>
@@ -551,14 +609,14 @@ const approvalInput = (overrides: Partial<ApprovalInput> = {}): ApprovalInput =>
   command: 'hc', operation: 'run', cwd: '/work/outside', timeout: 120,
   scope: {
     ceiling: { network: { mode: 'http-get', max: 'http-get' }, readOnly: ['/work/docs'], readWrite: ['/work/cache'] },
-    protectedNames: ['.git', '.pi'], writable: ['/work/ws', '/work/cache'], denyRead: ['/work/.env'], deniedHosts: [], inheritedHosts: [], deniedSendHosts: [], refusedDefinitions: [], instructions: { items: [], omitted: 0 },
+    protectedNames: ['.git', '.pi'], writable: ['/work/ws', '/work/cache'], reach: ['/work/ws', '/work/cache'], denyRead: ['/work/.env'], deniedHosts: [], inheritedHosts: [], deniedSendHosts: [], refusedDefinitions: [], instructions: { items: [], omitted: 0 },
   },
   home: '/home/u', sessionCommands: ['hc'],
   ...overrides,
 });
 const quietScope: ApprovalInput['scope'] = {
   ceiling: { network: { mode: 'off', max: 'off' }, readOnly: ['/work/docs'], readWrite: ['/work/cache'] },
-  protectedNames: ['.git', '.pi'], writable: ['/work/ws', '/work/cache'], denyRead: ['/work/.env'], deniedHosts: [], inheritedHosts: [], deniedSendHosts: [], refusedDefinitions: [], instructions: { items: [], omitted: 0 },
+  protectedNames: ['.git', '.pi'], writable: ['/work/ws', '/work/cache'], reach: ['/work/ws', '/work/cache'], denyRead: ['/work/.env'], deniedHosts: [], inheritedHosts: [], deniedSendHosts: [], refusedDefinitions: [], instructions: { items: [], omitted: 0 },
 };
 const dangerLine = (lines: string[]) => lines.find(line => line.startsWith('! 危険度: '))!;
 const noGrantsCommand: HostCommand[] = [{ name: 'nc', path: '/usr/bin/nc', operations: [{ name: 'run', argv: ['run', '{cwd}', '{task}'] }] }];

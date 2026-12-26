@@ -35,7 +35,7 @@ The session working directory is readable and writable, including deletion. Ever
 | `hostCommands` | Host programs the agent may call through `hiraishi_host` (see [Host commands](host-commands.md)). |
 | `maxReadOnly`<br>`maxReadWrite` | Path ceilings for requests that need no confirmation (next paragraph). |
 
-`maxReadOnly` and `maxReadWrite` grant nothing by themselves. They widen the path ceiling that `--hiraishi-grants`, `hiraishi_subagent`, a host command's `{cwd}` and a [`read` request](#opening-a-directory-while-a-session-runs) are checked against before a dialog. The session working directory and the configured `readOnly` and `readWrite` grants are already inside that ceiling, so requests for them need no dialog. Add an entry here to accept, without asking, a request for a path outside them. `maxReadWrite` also counts as a read ceiling.
+`maxReadOnly` and `maxReadWrite` grant nothing by themselves. They widen the path ceiling that `--hiraishi-grants`, `hiraishi_subagent`, a host command's `{cwd}` and a [`read` request](#opening-a-directory-while-a-session-runs) are checked against before a dialog. The session working directory and the configured `readOnly` and `readWrite` grants are already inside that ceiling, so requests for them need no dialog. Add an entry here to accept, without asking, a request for a path outside them. `maxReadWrite` also counts as a read ceiling. Hiraishi runs no [host command](host-commands.md#where-the-programs-may-be) from a directory in `maxReadWrite`, because a subagent may write there.
 
 If socat is not on PATH, set `"socatPath": "/absolute/path/to/socat"`.
 Apply changes with a new session or `/reload`.

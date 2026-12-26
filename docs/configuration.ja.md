@@ -35,7 +35,7 @@
 | `hostCommands` | エージェントが`hiraishi_host`で呼べるhost側のプログラム（[host command](host-commands.ja.md)）。 |
 | `maxReadOnly`<br>`maxReadWrite` | 確認なしで許可できるパスの上限（次の段落）。 |
 
-`maxReadOnly`と`maxReadWrite`は、それ自体では何も許可しません。`--hiraishi-grants`、`hiraishi_subagent`、host commandの`{cwd}`、[`read`の要求](#セッションの途中でディレクトリを開く)を、確認ダイアログの前に照合するパスの上限を広げます。セッションの作業ディレクトリと、設定の`readOnly`、`readWrite`は、すでにこの上限の内側にあるため、それらへの要求も確認なしで通ります。それらの外にあるパスへの要求を確認なしで通したいときに、ここへ追加します。`maxReadWrite`は読み取りの上限にも含まれます。
+`maxReadOnly`と`maxReadWrite`は、それ自体では何も許可しません。`--hiraishi-grants`、`hiraishi_subagent`、host commandの`{cwd}`、[`read`の要求](#セッションの途中でディレクトリを開く)を、確認ダイアログの前に照合するパスの上限を広げます。セッションの作業ディレクトリと、設定の`readOnly`、`readWrite`は、すでにこの上限の内側にあるため、それらへの要求も確認なしで通ります。それらの外にあるパスへの要求を確認なしで通したいときに、ここへ追加します。`maxReadWrite`は読み取りの上限にも含まれます。`maxReadWrite`の中のプログラムは、サブエージェントが書けるため、[host command](host-commands.ja.md#プログラムを置ける場所)として実行しません。
 
 socatがPATHにない場合は、`"socatPath": "/absolute/path/to/socat"`を指定します。
 設定を変更したら、新しいセッションか`/reload`で反映されます。

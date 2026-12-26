@@ -4,7 +4,7 @@ import { homedir, tmpdir } from 'node:os';
 import { dirname, isAbsolute, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { once } from 'node:events';
-import { grantKey, isRealPath, linkHomeGrants, networkRank, networkRefusalReport, normalizeHost, openReads, readDenialActions, readVerdict, sandboxPaths, srtPackageRoot, within, type Config, type NetworkGrant, type NetworkMode, type ReadGrant, type ReadQuery, type ReadVerdict, type SessionNetwork } from './policy.ts';
+import { grantKey, hostPath, isRealPath, linkHomeGrants, networkRank, networkRefusalReport, normalizeHost, openReads, pathEntries, readDenialActions, readVerdict, sandboxPaths, sandboxReach, srtPackageRoot, type Config, type NetworkGrant, type NetworkMode, type ReadGrant, type ReadQuery, type ReadVerdict, type SessionNetwork } from './policy.ts';
 import type { Admitter } from './decision.ts';
 import type { DenialCount, DenyMessage, FileRequest, GrantMessage, NetworkDenial, NetworkUse, Request, Response, RunnerInit } from './protocol.ts';
 
@@ -295,15 +295,19 @@ export class SandboxSession {
     this.directory = realpathSync(mkdtempSync(join(tmpdir(), 'hiraishi-')));
     const temp = join(this.directory, 'work'); const home = join(this.directory, 'home'); const runtime = join(this.directory, 'runtime');
     for (const p of [temp, home, runtime]) mkdirSync(p, { mode: 0o700 });
+    const lookup = [dirname(process.execPath), '/usr/bin', '/bin', ...pathEntries()];
+    // SRT finds bwrap, socat and ripgrep through this PATH and runs them outside the sandbox.
+    const hostLookup = hostPath(lookup, sandboxReach(this.config, this.cwd)).kept.join(':');
+    // The commands in the sandbox may also use what only another sandbox can write: they gain nothing by it.
+    const sandboxLookup = hostPath(lookup, [this.cwd, ...this.config.readWrite]).kept.join(':');
     const env: NodeJS.ProcessEnv = {
-      PATH: [...new Set([dirname(process.execPath), '/usr/bin', '/bin', ...(process.env.PATH ?? '').split(':').filter(isAbsolute)])].filter(p => {
-        try { const path = realpathSync(p); return ![this.cwd, ...this.config.readWrite].some(root => within(path, realpathSync(root))); } catch { return false; }
-      }).join(':'),
+      PATH: hostLookup,
       HOME: homedir(), TMPDIR: runtime, CLAUDE_CODE_TMPDIR: temp, LANG: 'C.UTF-8', TERM: 'xterm-256color',
     };
     const init: Omit<RunnerInit, 'paths'> = {
       cwd: this.cwd, configPath: this.configPath, config: this.config, mode, runtimeRoot, srtRoot: srtPackageRoot,
       temp, home, agentDir: this.agentDir, delegated: this.delegated,
+      ...(sandboxLookup === hostLookup ? {} : { path: sandboxLookup }),
     };
     // The session boundary, HOME and writable-ancestor checks in sandboxPaths run before SRT is forked. The result is
     // handed to the runner unchanged, so the runner's SRT policy is built from these binds.

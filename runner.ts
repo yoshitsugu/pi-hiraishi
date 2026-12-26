@@ -103,7 +103,7 @@ async function execute(request: Exclude<Request, { op: 'cancel' | 'shutdown' }>)
   const initialDenials = networkDenials;
   const refusals = new Map<string, DenialCount>();
   const command = request.op === 'bash' ? request.command : [process.execPath, '--input-type=commonjs', '-e', FILE_WORKER].map(quote).join(' ');
-  const environment = `/usr/bin/env HOME=${quote(state.home)} TMPDIR=${quote(state.temp)} `;
+  const environment = `/usr/bin/env ${state.path === undefined ? '' : `PATH=${quote(state.path)} `}HOME=${quote(state.home)} TMPDIR=${quote(state.temp)} `;
   const controller = new AbortController();
   let timer: ReturnType<typeof setTimeout> | undefined;
   let child: ChildProcess | undefined;

@@ -1,4 +1,4 @@
-import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, statSync, symlinkSync, type Dirent } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, readlinkSync, realpathSync, statSync, symlinkSync, type Dirent } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { isIP } from 'node:net';
@@ -328,6 +328,52 @@ export const ceilingOf = (config: FileConfig, cwd: string | undefined, network: 
   readOnly: [...config.readOnly, ...config.maxReadOnly, ...config.maxReadWrite, ...(cwd ? [cwd] : [])],
   readWrite: [...config.readWrite, ...config.maxReadWrite, ...(cwd ? [cwd] : [])],
 });
+
+/**
+ * Every directory that a sandbox of this session, of a subagent it may start without asking, or of the sessions that
+ * started it can write. What the host runs outside a sandbox must not be found there. The paths are taken as they were
+ * resolved when the session was configured.
+ */
+export const sandboxReach = (config: Config, cwd: string): string[] =>
+  [...new Set([cwd, ...config.readWrite, ...config.maxReadWrite, ...(config.parentWriteRoots ?? [])])];
+/**
+ * Whether a sandbox can decide what is at this path: it lies in the reach, or a link on the way to it does, even when
+ * the path ends outside. A path that cannot be followed counts as decided.
+ */
+export function inSandboxReach(path: string, reach: readonly string[]): boolean {
+  let real: string = sep, links = 0;
+  const parts = (text: string) => text.split(sep).filter(part => part && part !== '.');
+  const rest = parts(resolve(path));
+  while (rest.length) {
+    const part = rest.shift()!;
+    if (part === '..') { real = dirname(real); continue; }
+    const next = join(real, part);
+    if (reach.some(root => within(next, root))) return true;
+    let target: string | undefined;
+    try { if (lstatSync(next, { throwIfNoEntry: false })?.isSymbolicLink()) target = readlinkSync(next); } catch { return true; }
+    if (target === undefined) { real = next; continue; }
+    if (++links > 40) return true;
+    rest.unshift(...parts(target));
+    if (isAbsolute(target)) real = sep;
+  }
+  return false;
+}
+/**
+ * The PATH entries the host may look programs up in, as real paths, so a link swapped later cannot lead a lookup
+ * elsewhere. Left out are relative entries, those in the reach (a virtualenv or node_modules/.bin in the project), and
+ * a real path with a colon, which would be read back as two entries.
+ */
+export function hostPath(entries: readonly string[], reach: readonly string[]): { kept: string[]; dropped: string[] } {
+  const kept = new Set<string>(), dropped: string[] = [];
+  for (const entry of entries) {
+    let path: string | undefined;
+    try { if (isAbsolute(entry) && !inSandboxReach(entry, reach)) path = canonicalPath(entry); } catch { /* not usable */ }
+    if (path === undefined || path.includes(':')) dropped.push(entry); else kept.add(path);
+  }
+  return { kept: [...kept], dropped };
+}
+/** The PATH pi itself was started with. */
+export const pathEntries = (): string[] => process.env.PATH ? process.env.PATH.split(':') : [];
 
 const PARENT_WRITE_ROOTS = 256;
 // A Unix socket path fits the 108 bytes of sun_path with its terminating null. The route server refuses to hand out a
