@@ -7,9 +7,9 @@
 
 ## しくみ
 
-- **ツールはサンドボックスで動きます。** piのファイル操作とシェルのツールは、SRTの中で動きます。セッションの作業ディレクトリは読み書きでき、それ以外のパスは、設定か、piの起動時の`--hiraishi-grants`で許可します。
+- **ツールはサンドボックスで動きます。** piのファイル操作とシェルのツールは、SRTの中で動きます。セッションの作業ディレクトリは読み書きでき、それ以外のパスは、設定か、piの起動時の`--hiraishi-grants`で許可します。ディレクトリの読み取りは、セッションの途中の求めでも開けます。
 - **通信はモードに従います。** 既定のモード`allowlist`では、`network.allow`に書いたホスト（既定は空）へ、HTTPS（443番）のGETとHEADだけが通ります。モードは`/hiraishi`で切り替えます。
-- **足りない権限は、エージェントが求めます。** 宛先やメソッドを拒否されたエージェントは、`hiraishi_request`で期限つきの付与を求められます。付与には`get`（GETとHEAD）と`send`（すべてのメソッド）があります。`get`は監査役（モデルの呼び出し1回）が判断するか、利用者に回します。`send`は利用者だけが決めます。
+- **足りない権限は、エージェントが求めます。** 宛先やメソッドを拒否されたエージェントは、`hiraishi_request`で期限つきの付与を求められます。付与には`get`（GETとHEAD）と`send`（すべてのメソッド）があります。`get`は監査役（モデルの呼び出し1回）が判断するか、利用者に回します。`send`は利用者だけが決めます。`read`は作業ディレクトリの外のディレクトリを開く付与で、パスの上限の内側なら確認なしで通り、外側なら利用者が決めます。
 - **委譲はセッションの内側に収めます。** サブエージェントとhost commandの子は親の現在のモードで始まり、それを超える要求は利用者に確認します。パスはパスの上限（設定の許可と`maxReadOnly`、`maxReadWrite`）に照らし、サブエージェント、host commandの子、`--hiraishi-grants`で起動したpiは通信の上限（`maxNetworkMode`）にも照らします。上限を超える分は、利用者の承認を求めるか、拒否します。
 - **作業者の確認は親の画面に出ます。** host commandの子の承認ダイアログは経路で中継され、親の画面に1つずつ出ます。`--print`の作業者も含め、作業者のタブには出しません。経路か親の画面が使えないときは、利用者の拒否として覚えずに要求を拒否します。詳しくは[作業者のダイアログ](docs/host-commands.ja.md#作業者のダイアログ)を参照してください。
 - **host commandはhost側のプログラムを動かします。** サンドボックスから届かないhost側のプログラムを、宣言したとおりに動かします。エージェントが渡せるのはプレースホルダの値だけです。
@@ -76,7 +76,7 @@ Hiraishiは、エージェント向けに3つのツールを加えます。
 
 | ツール | 用途 |
 | --- | --- |
-| `hiraishi_request` | ホストへの`get`や`send`の付与を求めます（[ネットワーク](docs/network.ja.md)）。ホストの操作の提案と実行にも使います（[ホストの操作の辞書](docs/host-operations.ja.md)）。 |
+| `hiraishi_request` | ホストへの`get`や`send`の付与（[ネットワーク](docs/network.ja.md)）と、ディレクトリの`read`の付与（[設定](docs/configuration.ja.md#セッションの途中でディレクトリを開く)）を求めます。ホストの操作の提案と実行にも使います（[ホストの操作の辞書](docs/host-operations.ja.md)）。 |
 | `hiraishi_subagent` | 独立したサンドボックスで子を動かします（[サブエージェント](docs/subagents.ja.md)）。 |
 | `hiraishi_host` | `hostCommands`で宣言したhost側のプログラムの操作を呼びます（[host command](docs/host-commands.ja.md)）。 |
 
@@ -91,7 +91,7 @@ Hiraishiは、エージェント向けに3つのツールを加えます。
 
 | 文書 | 内容 |
 | --- | --- |
-| [設定](docs/configuration.ja.md) | 設定項目の一覧、パスの上限、パスの書き方、保護する名前。 |
+| [設定](docs/configuration.ja.md) | 設定項目の一覧、パスの上限、パスの書き方、`read`の付与、保護する名前。 |
 | [ネットワーク](docs/network.ja.md) | ネットワークモード、`/hiraishi`、許可と拒否の一覧、`get`と`send`の付与、監査役。 |
 | [サブエージェント](docs/subagents.ja.md) | `hiraishi_subagent`の`review`と`work`のモード、受け継ぐ付与、権限の足し方と絞り方。 |
 | [host command](docs/host-commands.ja.md) | `hostCommands`と`hiraishi_host`のプレースホルダ、子の起動、`env`、`delegable`。 |

@@ -35,7 +35,7 @@ The session working directory is readable and writable, including deletion. Ever
 | `hostCommands` | Host programs the agent may call through `hiraishi_host` (see [Host commands](host-commands.md)). |
 | `maxReadOnly`<br>`maxReadWrite` | Path ceilings for requests that need no confirmation (next paragraph). |
 
-`maxReadOnly` and `maxReadWrite` grant nothing by themselves. They widen the path ceiling that `--hiraishi-grants`, `hiraishi_subagent` and a host command's `{cwd}` are checked against before a dialog. The session working directory and the configured `readOnly` and `readWrite` grants are already inside that ceiling, so requests for them need no dialog. Add an entry here to accept, without asking, a request for a path outside them. `maxReadWrite` also counts as a read ceiling.
+`maxReadOnly` and `maxReadWrite` grant nothing by themselves. They widen the path ceiling that `--hiraishi-grants`, `hiraishi_subagent`, a host command's `{cwd}` and a [`read` request](#opening-a-directory-while-a-session-runs) are checked against before a dialog. The session working directory and the configured `readOnly` and `readWrite` grants are already inside that ceiling, so requests for them need no dialog. Add an entry here to accept, without asking, a request for a path outside them. `maxReadWrite` also counts as a read ceiling.
 
 If socat is not on PATH, set `"socatPath": "/absolute/path/to/socat"`.
 Apply changes with a new session or `/reload`.
@@ -46,6 +46,19 @@ Apply changes with a new session or `/reload`.
 - Grants must name existing directories.
 - A `readOnly` grant may contain the working directory or a `readWrite` directory: those writable roots stay writable, while their siblings under the grant remain read-only.
 - HOME and pi's state directory cannot be granted whole. Grant the specific subdirectories you need.
+
+## Opening a directory while a session runs
+
+The agent can ask for a directory outside the ones above with `hiraishi_request` and the effect `read <directory>`: an absolute path or `~/...`, never a file. The grant opens the directory and everything below it for reading only, for a limited time (60 minutes by default, at most 120), and ends with the session. The auditor is not asked, because a directory cannot be judged by its name.
+
+- Inside `maxReadOnly` or `maxReadWrite`, the directory opens without a dialog. Outside them you decide, in a dialog that shows the real path, the minutes and the reason. A request that reaches its deadline is [held](network.md#requests-you-did-not-answer-in-time).
+- These are refused without asking: HOME and the directories above it, pi's state directory, this session's log, known credential paths, `denyRead`, `/proc`, `/sys`, `/dev`, and `~/.npm/_logs` and `~/.claude/debug`, which the sandbox runtime would make writable. When one of them lies inside a directory that opens, it stays hidden. The refusal tells the agent whether a directory exists.
+- A grant applies from the next command, without a restart. Every command checks its expiry and its path again, so a grant whose directory was moved or replaced by a symlink is dropped, and the agent is told. A command that is already running when the grant ends keeps it. A swap in the short time between the last check and the mount is not caught. This session's sandbox cannot make one, because it cannot write to the path; a host program, or another session that can write there, could.
+- The agent uses the absolute path. A grant adds no name to the sandbox's HOME, so `~/...` does not reach the directory from a shell command.
+- When the directory contains the working directory or a `readWrite` directory, its entries are opened one by one: symlinks beside the writable directory are left out, and more than 1,000 entries are refused as too wide.
+- A directory you refuse, with everything below it, stays refused for the session. A grant you gave earlier inside it runs to its end.
+- `/hiraishi off` suspends the grants and refuses new requests until `/hiraishi on`; their time keeps running. `networkMode: "off"` does not affect them. `/tree`, `/new`, `/fork`, `/resume` and `/reload` drop them.
+- A [host command worker](host-commands.md#worker-dialogs) asks for its own grants, and its dialog appears on the parent's screen. A subagent cannot ask: its request returns to its caller. Neither receives the grants of the session that started it.
 
 ## Safety and protected names
 
