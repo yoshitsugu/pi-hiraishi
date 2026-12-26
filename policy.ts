@@ -105,6 +105,8 @@ export const HOST_LIST_LIMIT = 64;
  */
 export const AUDITOR_HOST_LIMIT = 20;
 export const QUOTA_STEP_LIMIT = 20;
+/** The longest a network grant may be asked for. */
+export const MAX_GRANT_MINUTES = 120;
 /**
  * The most refusals a parent may carry to a child. The list travels inside one argv element, and Linux caps a single
  * argument at MAX_ARG_STRLEN (128 KiB): 400 host names of the longest legal length (253 characters) plus quoting stay

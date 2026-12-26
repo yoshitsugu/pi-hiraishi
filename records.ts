@@ -164,12 +164,12 @@ export class Records {
    * who settled it: a request refused by the session policy after an auditor failure is stage `auditor`, decider
    * `rules`. The reason is a short classification, never the agent's own text or the auditor's findings.
    */
-  request(effect: 'get' | 'send' | 'invalid', target: string, decision: RecordedDecision & { expiresAt?: number }) {
+  request(effect: 'get' | 'send' | 'invalid', target: string, decision: RecordedDecision & { expiresAt?: number }, who?: Attribution | {}) {
     this.write('request', {
       effect: recordText(effect, 32), target: recordText(target), stage: decision.stage, decider: decision.decider, result: decision.result,
       ...(decision.reason ? { reason: recordText(decision.reason, 64) } : {}),
       ...(decision.expiresAt !== undefined ? { expiresAt: new Date(decision.expiresAt).toISOString() } : {}),
-    });
+    }, who);
   }
 
   /** One failed attempt to obtain a judgment: an error, the timeout, or output that was not the fixed shape. */
@@ -239,6 +239,18 @@ export class Records {
       ...(relayed?.queuedMs !== undefined ? { queuedMs: Math.max(0, Math.round(relayed.queuedMs)) } : {}),
       ...(relayed?.shownMs !== undefined ? { shownMs: Math.max(0, Math.round(relayed.shownMs)) } : {}),
     }, relayed?.worker ? {} : undefined);
+  }
+
+  /**
+   * One step of a request whose dialog ran out of time: `held`, then how it ended. `dropped` is a request that ended
+   * without an answer. The sessions of a worker and its parent write the same id. The grant or the refusal an answer made
+   * has its own `request` entry in the session that asked.
+   */
+  held(effect: 'get' | 'send', target: string, step: { id: string; outcome: string; worker?: string }) {
+    this.write('held', {
+      effect, target: recordText(target), outcome: recordText(step.outcome, 32), id: recordText(step.id, 64),
+      ...(step.worker ? { worker: recordText(step.worker, 64) } : {}),
+    }, {});
   }
 
   session(phase: 'start' | 'end', mode: NetworkMode, ceiling?: NetworkMode) {

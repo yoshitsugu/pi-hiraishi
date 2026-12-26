@@ -54,10 +54,11 @@ pi install git:github.com/yoshitsugu/pi-hiraishi
 
 | コマンド | 働き |
 | --- | --- |
-| `/hiraishi` | このセッションのモード、期限内の付与、持っている指示の件数、ホストの操作の辞書を表示します。 |
+| `/hiraishi` | このセッションのモード、期限内の付与、保留になった要求、持っている指示の件数、ホストの操作の辞書を表示します。 |
 | `/hiraishi off` | 許可の一覧（`network.allow`）も期限内の付与も拒否し、走っているツール、サブエージェントのサンドボックス、ホストの操作を止め、`/hiraishi on`か別のモードを選ぶまでホストの操作を実行しません。実行中のhost commandは止まりません。offは、このセッションへの[経路](docs/host-commands.ja.md#親への経路)を持つ作業者にも届きます。offのまま`/tree`で移動したときは戻り方を1回知らせます。親がoffの間は、`/hiraishi on`を案内せず、親offの戻り方を案内します。 |
 | `/hiraishi on` | [決め方の規則](docs/network.ja.md#モードとhiraishi)に従って覚えているモードに戻します。何も選んでいないときの戻り先は設定のモードで、設定が`off`のときだけ`allowlist`です。セッションの上限は超えません。`/tree`と、セッションの切り替え中に打ったoffの扱いも同じ節にあります。 |
 | `/hiraishi <mode>` | `off`、`allowlist`、`http-get`、`http-all`に、`maxNetworkMode`まで切り替えます。実行中のツールと接続は止まります。 |
+| `/hiraishi allow <番号>`、`/hiraishi deny <番号>` | ダイアログが[時間切れになった要求](docs/network.ja.md#時間内に答えなかった要求)を、作業者の分も含めて決めます。許可すると規則を通し直し、求めたエージェントを再び動かします。 |
 | `/hiraishi revoke <名前>` | 全プロジェクトから、辞書のホストの操作を取り消します。 |
 
 `/hiraishi-network`は同じコマンドの古い名前です。詳しくは[ネットワーク](docs/network.ja.md)を参照してください。

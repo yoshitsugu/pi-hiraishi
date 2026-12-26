@@ -15,7 +15,7 @@ import { SubagentSandboxes } from './subagent-sandbox.ts';
 import { installHostBridge, HOST_TOOL } from './host-bridge.ts';
 import { connectRoute, RouteServer, type RouteState } from './route.ts';
 import { createEditToolDefinition, createReadToolDefinition, SessionManager, type ExtensionAPI, type ExtensionToolContext } from '@earendil-works/pi-coding-agent';
-import { DialogService } from './dialogs.ts';
+import { DIALOG_DEADLINE_MS, DialogService } from './dialogs.ts';
 
 const socatPath = process.env.HIRAISHI_TEST_SOCAT;
 const dependencyErrors = SandboxManager.checkDependencies().errors.filter(e => !(socatPath && e === 'socat not installed'));
@@ -822,7 +822,7 @@ async function extensionFixture(config: Record<string, unknown>, flags: Record<s
     const { wrapToolDefinition } = await import('./node_modules/@earendil-works/pi-coding-agent/dist/core/tools/tool-definition-wrapper.js');
     const { NestedToolCallRunner } = await import('./node_modules/@earendil-works/pi-coding-agent/dist/core/nested-tool-calls.js');
     const { runToolCall } = await import('@earendil-works/pi-agent-core');
-    const handlers = new Map<string, any>();const definitions = new Map<string, any>();const entries: any[] = [];const branch: any[] = [];const recorded: any[] = [];const commands = new Map<string, any>();const notices: string[] = [];const statuses: string[] = [];
+    const handlers = new Map<string, any>();const definitions = new Map<string, any>();const entries: any[] = [];const branch: any[] = [];const recorded: any[] = [];const commands = new Map<string, any>();const notices: string[] = [];const statuses: string[] = [];const messages: { content: string; options: unknown }[] = [];
     const source = fixtureOptions.sourcePath ?? new URL('./hiraishi.ts', import.meta.url).pathname;
     const pi = {
       on: (name: string, handler: unknown) => handlers.set(name, handler),
@@ -830,6 +830,7 @@ async function extensionFixture(config: Record<string, unknown>, flags: Record<s
       getAllTools: () => [...definitions.values()],
       registerCommand: (name: string, command: unknown) => commands.set(name, command), registerFlag() {}, getFlag: (name: string) => flags[name],
       appendEntry: (type: string, data: unknown) => { entries.push({ type, data }); const entry = { type: 'custom', customType: type, data }; branch.push(entry); recorded.push(entry); fixtureOptions.sessionManager?.appendCustomEntry(type, data); },
+      sendMessage: (message: any, options: unknown) => { messages.push({ content: message.content, options }); },
     };
     const responses: any[] = [];
     const completions: any[] = [];
@@ -864,7 +865,7 @@ async function extensionFixture(config: Record<string, unknown>, flags: Record<s
     });
     if (fixtureOptions.autoStart ?? true) await handlers.get('session_start')({}, ctx);
     let cleaned = false;
-    return { root, configPath, handlers, definitions, entries, branch, commands, notices, statuses, ctx, responses, completions, auditorAnswers, selects, assistant, nested, tools, flags, options: fixtureOptions, environment, cleanup: async () => {
+    return { root, configPath, handlers, definitions, entries, branch, commands, notices, statuses, messages, ctx, responses, completions, auditorAnswers, selects, assistant, nested, tools, flags, options: fixtureOptions, environment, cleanup: async () => {
       if (cleaned) return;
       cleaned = true;
       try { await handlers.get('session_shutdown')?.(); }
@@ -1772,6 +1773,125 @@ integration('a worker dialog appears while the parent is running a tool', async 
     assert.equal(parent.selects.length, 1);
     await tool;
     assert.equal(toolDone, true);
+  } finally {
+    await worker.cleanup();
+    await parent.cleanup();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+/**
+ * Let the dialogs of `f` close as if nobody answered before the deadline: the answer arrives after it, but before the
+ * longer deadline a parent gives a worker's question.
+ */
+const answerTooLate = (f: Awaited<ReturnType<typeof extensionFixture>>) => {
+  const now = Date.now;
+  f.ctx.ui.select = async (title: string, choices: string[]) => {
+    f.selects.push({ title, choices });
+    Date.now = () => now() + DIALOG_DEADLINE_MS + 1000;
+    return '許可';
+  };
+  return () => { Date.now = now; };
+};
+integration('a worker request nobody answered in time is allowed later on the parent screen, and the idle worker starts again', async () => {
+  const { parent, worker, dir } = await workerDialogPair(true);
+  worker.ctx.mode = 'tui';
+  const restore = answerTooLate(parent);
+  const command = (f: typeof parent, text: string) => f.commands.get('hiraishi').handler(text, f.ctx);
+  const ask = async (host: string) => {
+    const outcome = await worker.nested.execute('call-late', 'hiraishi_request', { effect: `send ${host}`, reason: 'publish the notes' });
+    restore();
+    assert.equal((outcome.result.details as any).reason, 'deadline', JSON.stringify(outcome.result));
+    await waitFor(() => parent.statuses.at(-1)!.includes('held:1'), 'the parent to list it');
+  };
+  try {
+    await ask('late.invalid');
+    // Numbers go on for the whole process, across the sessions other tests started in it.
+    const first = Number(/保留にしました。(\d+):/.exec(parent.notices.at(-1)!)![1]);
+    assert.match(parent.notices.at(-1)!, /保留にしました。\d+: send https:\/\/late\.invalid\/\(60分、すべてのメソッド。リモートを変えうる、セッションの上限を超える、作業者 fix\(".*"\)\)/);
+    await command(parent, '');
+    assert.match(parent.notices.at(-1)!, /保留: 1 件.*\n- \d+: send https:\/\/late\.invalid\/.*理由: publish the notes/);
+
+    await command(worker, `allow ${first}`);
+    assert.match(worker.notices.at(-1)!, /親の画面で決めてください/);
+    assert.equal(worker.messages.length, 0);
+
+    // The parent's off reaches the worker before the answer does, and the worker stays off until its own user turns it on.
+    await command(parent, 'off');
+    await command(parent, `allow ${first}`);
+    await waitFor(() => /off の間は許可できません。保留 \d+ は残っています。親と作業者の両方で/.test(parent.notices.at(-1)!), 'the refusal of the off');
+    await command(parent, 'on');
+    await waitFor(() => worker.notices.some(text => text.includes('親のセッションは on になりました')), 'the parent on');
+    await command(worker, 'on');
+    assert.equal(worker.messages.length, 0);
+
+    const before = parent.entries.filter(entry => entry.data.kind === 'request').length;
+    await command(parent, `allow ${first}`);
+    await waitFor(() => /保留 \d+ を許可しました/.test(parent.notices.at(-1)!), 'the grant');
+    assert.equal(worker.messages.length, 1);
+    assert.deepEqual(worker.messages[0]!.options, { triggerTurn: true });
+    assert.match(worker.messages[0]!.content, /every HTTP method to https:\/\/late\.invalid\//i);
+    const allowed = worker.entries.filter(entry => entry.data.kind === 'request').at(-1)!.data;
+    assert.deepEqual([allowed.effect, allowed.target, allowed.decider, allowed.result], ['send', 'late.invalid', 'user', 'allow']);
+    assert.equal(parent.entries.filter(entry => entry.data.kind === 'request').length, before, "the parent's own permissions did not change");
+    assert(!parent.statuses.at(-1)!.includes('held'));
+    const again = await worker.nested.execute('call-again', 'hiraishi_request', { effect: 'send late.invalid', reason: 'again' });
+    assert.equal((again.result.details as any).status, 'granted');
+    assert.equal(parent.selects.length, 1, 'the grant is in force: no second dialog');
+
+    const late = answerTooLate(parent);
+    try { await worker.nested.execute('call-late-2', 'hiraishi_request', { effect: 'send gone.invalid', reason: 'post' }); } finally { late(); }
+    await waitFor(() => parent.statuses.at(-1)!.includes('held:1'), 'the second request');
+    await worker.handlers.get('session_shutdown')({ reason: 'quit' }, worker.ctx);
+    await waitFor(() => !parent.statuses.at(-1)!.includes('held'), 'the end of the worker to take it away');
+    assert.match(parent.notices.at(-1)!, /作業者 fix との接続が切れたので、保留 \d+ は消えました/);
+  } finally {
+    restore();
+    await worker.cleanup();
+    await parent.cleanup();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+integration("a move with /tree keeps this session's held request and drops the ones of its workers", async () => {
+  const { parent, worker, dir } = await workerDialogPair(true);
+  parent.ctx.mode = worker.ctx.mode = 'tui';
+  const late = async (f: typeof parent, host: string) => {
+    const restore = answerTooLate(f === worker ? parent : f);
+    try { await f.nested.execute(`call-${host}`, 'hiraishi_request', { effect: `send ${host}`, reason: 'post' }); } finally { restore(); }
+  };
+  try {
+    await late(parent, 'own.invalid');
+    await late(worker, 'worker.invalid');
+    await waitFor(() => parent.statuses.at(-1)!.includes('held:2'), 'both requests');
+    await parent.handlers.get('session_tree')({}, parent.ctx);
+    assert(parent.statuses.at(-1)!.includes('held:1'));
+    const first = Number(/保留にしました。(\d+): send https:\/\/own/.exec(parent.notices.find(text => text.includes('own.invalid'))!)![1]);
+    // Busy without a reply is pi summarizing the conversation: a message then would start a second run beside it.
+    parent.ctx.isIdle = () => false;
+    await parent.commands.get('hiraishi').handler(`allow ${first}`, parent.ctx);
+    assert.match(parent.notices.at(-1)!, /会話の要約中.*残っています/);
+    assert.equal(parent.messages.length, 0);
+    // While the agent replies, the message waits its turn instead.
+    parent.ctx.signal = new AbortController().signal;
+    await parent.commands.get('hiraishi').handler(`allow ${first}`, parent.ctx);
+    assert.match(parent.notices.at(-1)!, /保留 \d+ を許可しました: send https:\/\/own\.invalid\//);
+    assert.equal(parent.messages.length, 1);
+    const again = await parent.nested.execute('call-again', 'hiraishi_request', { effect: 'send own.invalid', reason: 'again' });
+    assert.equal((again.result.details as any).status, 'granted', 'the new sandbox holds the grant');
+    await waitFor(() => !worker.statuses.at(-1)!.includes('held'), 'the worker drops what nobody can decide');
+
+    // /reload makes the extension anew in the same process: a number the user saw before it must not name a new request.
+    parent.ctx.isIdle = () => true;
+    const reloaded = await recreateExtension(parent, 'reload');
+    try {
+      reloaded.ctx.mode = 'tui';
+      await late(reloaded, 'after.invalid');
+      const number = Number(/保留にしました。(\d+): send https:\/\/after/.exec(reloaded.notices.find(text => text.includes('after.invalid'))!)![1]);
+      assert(number > first, `${number} after ${first}`);
+      await reloaded.commands.get('hiraishi').handler(`allow ${first}`, reloaded.ctx);
+      assert.equal(reloaded.messages.length, 0);
+    } finally { await reloaded.cleanup(); }
   } finally {
     await worker.cleanup();
     await parent.cleanup();
@@ -4935,7 +5055,7 @@ integration('mode command failures and child stop failures also reach standard e
     const failureNotice = 'Hiraishi: synthetic no-ui off failure';
     assert.equal(errors.filter(text => text === failureNotice).length, 1, 'the command failure also reaches standard error');
     assert(f.notices.includes(failureNotice), f.notices.join('\n'));
-    const usage = 'Choose off, on, allowlist, http-get, http-all, or revoke <name>.';
+    const usage = 'Choose off, on, allowlist, http-get, http-all, allow <number>, deny <number>, or revoke <name>.';
     await f.commands.get('hiraishi').handler('of', f.ctx);
     assert.equal(errors.filter(text => text === usage).length, 1, 'a mistyped off also reaches standard error');
     f.ctx.hasUI = true;

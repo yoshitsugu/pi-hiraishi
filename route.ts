@@ -6,12 +6,15 @@ import { join } from 'node:path';
 import { parseInstructionSet, type InstructionSet } from './instructions.ts';
 import { validRouteSocket } from './policy.ts';
 import {
-  DIALOG_LINE_BYTES, DIALOG_CHOICE_CHARACTERS, DIALOG_PENDING_LIMIT, dialogView, dialogQuestionError, type DialogEvents, type DialogQuestion, type DialogResult,
+  DIALOG_LINE_BYTES, DIALOG_CHOICE_CHARACTERS, DIALOG_PENDING_LIMIT, dialogView, dialogQuestionError, keysOnly, object, type DialogEvents, type DialogQuestion, type DialogResult,
   type PendingDialog, type RemoteDialog,
 } from './dialogs.ts';
+import { parseHeldDecision, parseHeldRequest, type HeldDecision, type HeldRequest } from './held.ts';
 
 /** One line is at most 256 KiB on both sides; a line that grows past it ends the connection. */
 export const ROUTE_LINE_BYTES = DIALOG_LINE_BYTES;
+/** Both sides name the version in their first line, so sessions that would misread a later line never connect. */
+export const ROUTE_VERSION = 2;
 /** The server drops a connection that does not say hello within this long. */
 export const HELLO_TIMEOUT_MS = 5_000;
 /** The client treats a route whose first state does not arrive within this long as absent. */
@@ -35,8 +38,6 @@ export interface RouteWorker { name: string; status: 'unconnected' | 'connected'
 interface Connection { answered: Set<string>; failed: boolean; name: string; offStops: number; peer: RemoteDialog['peer']; pending: Set<string> }
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-const object = (value: unknown): value is Record<string, unknown> => !!value && typeof value === 'object' && !Array.isArray(value);
-const keysOnly = (value: Record<string, unknown>, keys: readonly string[]) => Object.keys(value).every(key => keys.includes(key));
 function parseAsk(value: unknown): { id: string; question: DialogQuestion } | undefined {
   if (!object(value) || !keysOnly(value, ['type', 'id', 'dialog', 'title', 'choices', 'continuation']) || value.type !== 'ask' ||
       typeof value.id !== 'string' || !UUID.test(value.id)) return undefined;
@@ -48,6 +49,8 @@ function parseCancel(value: unknown): { id: string; reason: 'deadline' | 'cancel
       value.reason !== 'deadline' && value.reason !== 'cancelled') return undefined;
   return { id: value.id, reason: value.reason };
 }
+const heldId = (value: Record<string, unknown>, keys: readonly string[]): string | undefined =>
+  keysOnly(value, ['type', 'id', ...keys]) && typeof value.id === 'string' && UUID.test(value.id) ? value.id : undefined;
 // Lines are split on the byte 0x0a, which never appears inside a multi-byte UTF-8 character, so buffering bytes and
 // decoding one whole line at a time keeps a character that arrives split across receives intact.
 class LineBuffer {
@@ -69,13 +72,13 @@ class LineBuffer {
   }
 }
 
-const stateLine = (state: RouteState) => `${JSON.stringify({ type: 'state', off: state.off, stops: state.stops, pending: state.pending, instructions: state.instructions, hasUI: state.hasUI })}\n`;
+const stateLine = (state: RouteState) => `${JSON.stringify({ type: 'state', v: ROUTE_VERSION, off: state.off, stops: state.stops, pending: state.pending, instructions: state.instructions, hasUI: state.hasUI })}\n`;
 
 function parseState(value: unknown): RouteState {
   const fail = (): never => { throw new Error('Invalid route state'); };
   if (!value || typeof value !== 'object' || Array.isArray(value)) fail();
   const record = value as Record<string, unknown>;
-  if (Object.keys(record).some(key => !['type', 'off', 'stops', 'pending', 'instructions', 'hasUI'].includes(key)) || record.type !== 'state' || typeof record.off !== 'boolean' ||
+  if (Object.keys(record).some(key => !['type', 'v', 'off', 'stops', 'pending', 'instructions', 'hasUI'].includes(key)) || record.type !== 'state' || record.v !== ROUTE_VERSION || typeof record.off !== 'boolean' ||
       typeof record.stops !== 'number' || !Number.isInteger(record.stops) || record.stops < 0 || typeof record.hasUI !== 'boolean' || typeof record.pending !== 'boolean') fail();
   return { off: record.off as boolean, stops: record.stops as number, pending: record.pending as boolean, instructions: parseInstructionSet(record.instructions), hasUI: record.hasUI as boolean };
 }
@@ -89,12 +92,16 @@ export interface RouteServerEvents {
   onSendFailed?: (name: string) => void;
   onAsk?: (dialog: RemoteDialog) => void;
   onCancel?: (peer: RemoteDialog['peer'], id: string, reason: 'deadline' | 'cancelled' | 'unavailable') => void;
+  /** The three lines about held requests. The list that shows them keeps their state; false from it ends the connection. */
+  onHold?: (peer: RemoteDialog['peer'], id: string, request: HeldRequest) => boolean;
+  onRelease?: (peer: RemoteDialog['peer'], id: string) => void;
+  onDecided?: (peer: RemoteDialog['peer'], id: string, decision: HeldDecision) => void;
 }
 
 /**
  * The parent side of the route: one Unix socket in a 0700 directory under the temporary directory, one token per
- * child. Nothing here decides anything about permissions; it carries the parent's off, instructions and dialog relay
- * to the children this session started, and nothing else travels on it.
+ * child. Nothing here decides anything about permissions; it carries the parent's off, instructions, dialog relay and
+ * answers to held requests to the children this session started, and nothing else travels on it.
  */
 export class RouteServer {
   private server: Server | undefined;
@@ -303,6 +310,38 @@ export class RouteServer {
     return handle;
   }
 
+  /** One line about a held request. False when it breaks the shape or is not taken, which ends the connection. */
+  private receiveHeld(connection: Connection, message: Record<string, unknown>): boolean {
+    const { peer } = connection;
+    if (message.type === 'hold') {
+      const id = heldId(message, ['request']);
+      const request = parseHeldRequest(message.request);
+      return id !== undefined && !!request && (this.events.onHold?.(peer, id, request) ?? false);
+    }
+    if (message.type === 'release') {
+      const id = heldId(message, []);
+      if (id === undefined) return false;
+      this.events.onRelease?.(peer, id);
+      return true;
+    }
+    if (message.type === 'decided') {
+      const id = heldId(message, ['decision']);
+      const decision = parseHeldDecision(message.decision);
+      if (id === undefined || !decision) return false;
+      this.events.onDecided?.(peer, id, decision);
+      return true;
+    }
+    return false;
+  }
+
+  /** Send the user's answer to the worker that holds the request; that worker runs the rules and replies. */
+  decide(peer: object, id: string, allow: boolean): void {
+    for (const [socket, connection] of this.connections) {
+      if (connection.peer !== peer) continue;
+      try { socket.write(`${JSON.stringify({ type: 'decide', id, allow })}\n`); } catch { socket.destroy(); }
+    }
+  }
+
   private accept(socket: Socket): void {
     socket.unref();
     const lines = new LineBuffer();
@@ -338,12 +377,15 @@ export class RouteServer {
             this.events.onCancel?.(connection.peer, cancelled.id, cancelled.reason);
             continue;
           }
+          let received = false;
+          try { received = object(message) && this.receiveHeld(connection, message); } catch { /* ends this connection, not pi */ }
+          if (received) continue;
           socket.destroy();
           return;
         }
-        const hello = message as Record<string, unknown> | null;
-        if (!hello || typeof hello !== 'object' || Array.isArray(hello) || hello.type !== 'hello' || typeof hello.token !== 'string' ||
-            Object.keys(hello).some(key => key !== 'type' && key !== 'token')) { socket.destroy(); return; }
+        const hello = message;
+        if (!object(hello) || !keysOnly(hello, ['type', 'v', 'token']) || hello.type !== 'hello' || hello.v !== ROUTE_VERSION ||
+            typeof hello.token !== 'string') { socket.destroy(); return; }
         const row = this.tokens.get(hello.token);
         // An unknown token, and a token whose previous connection is still up, are refused without an answer. A token
         // whose connection closed may connect again: the child's /reload and /new reconnect with the same token.
@@ -381,12 +423,18 @@ export class RouteServer {
 
 export interface RouteClientEvents {
   onState: (state: RouteState) => void;
+  /** The user's answer to a request this session handed over with `hold`. */
+  onDecide?: (id: string, allow: boolean) => void;
   onDisconnect: () => void;
 }
 
 export interface RouteConnection {
   close(): void;
   ask(question: DialogQuestion, events: DialogEvents): PendingDialog;
+  /** Hand over a request for the user to decide later. False when the connection is gone. */
+  hold(id: string, request: HeldRequest): boolean;
+  release(id: string): void;
+  decided(id: string, decision: HeldDecision): void;
 }
 interface PendingRouteDialog {
   question: DialogQuestion;
@@ -435,8 +483,15 @@ export function connectRoute(address: RouteAddress, events: RouteClientEvents): 
         for (const row of pending.values()) row.resolve({ kind: 'unavailable', reason: 'route' });
         pending.clear();
       };
+      const send = (message: Record<string, unknown>): boolean => {
+        if (next.destroyed) return false;
+        try { next.write(`${JSON.stringify(message)}\n`); return true; } catch { return false; }
+      };
       const connection: RouteConnection = {
         close: () => next.destroy(),
+        hold: (id, request) => send({ type: 'hold', id, request }),
+        release: id => { send({ type: 'release', id }); },
+        decided: (id, decision) => { send({ type: 'decided', id, decision }); },
         ask: (question, dialogEvents) => {
           const id = randomUUID();
           let resolveDialog!: (result: DialogResult) => void;
@@ -530,12 +585,18 @@ export function connectRoute(address: RouteAddress, events: RouteClientEvents): 
           catch { return false; }
           return true;
         }
+        if (object(message) && message.type === 'decide') {
+          const id = heldId(message, ['allow']);
+          if (id === undefined || typeof message.allow !== 'boolean') return false;
+          try { events.onDecide?.(id, message.allow); } catch { return false; }
+          return true;
+        }
         return dialogMessage(message);
       };
       next.on('connect', () => {
         if (settled) return;
         connected = true;
-        next.write(`${JSON.stringify({ type: 'hello', token: address.token })}\n`);
+        next.write(`${JSON.stringify({ type: 'hello', v: ROUTE_VERSION, token: address.token })}\n`);
       });
       next.on('data', chunk => {
         const received = lines.feed(chunk);

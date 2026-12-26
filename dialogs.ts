@@ -8,7 +8,9 @@ export const DIALOG_LINE_BYTES = 256 * 1024;
 export const DIALOG_CHOICE_LIMIT = 6;
 export const DIALOG_CHOICE_CHARACTERS = 200;
 export const DIALOG_PENDING_LIMIT = 4;
+/** The asking session ends a question at this deadline. The parent of a worker that stalled waits a little longer. */
 export const DIALOG_DEADLINE_MS = 300_000;
+const PARENT_DEADLINE_MS = DIALOG_DEADLINE_MS + 10_000;
 const KEY_GRACE_MS = 150;
 
 export const DIALOG_NAMES = [
@@ -84,8 +86,8 @@ export interface RemoteDialog {
   answer(result: DialogResult): void;
 }
 
-const object = (value: unknown): value is Record<string, unknown> => !!value && typeof value === 'object' && !Array.isArray(value);
-const keysOnly = (value: Record<string, unknown>, keys: readonly string[]) => Object.keys(value).every(key => keys.includes(key));
+export const object = (value: unknown): value is Record<string, unknown> => !!value && typeof value === 'object' && !Array.isArray(value);
+export const keysOnly = (value: Record<string, unknown>, keys: readonly string[]) => Object.keys(value).every(key => keys.includes(key));
 const names = new Set<string>(DIALOG_NAMES);
 const characters = (value: string) => [...value].length;
 const validChoices = (value: unknown): value is string[] => Array.isArray(value) && value.length >= 1 && value.length <= DIALOG_CHOICE_LIMIT &&
@@ -109,7 +111,8 @@ export function dialogQuestionError(value: unknown): DialogQuestionError | undef
   return undefined;
 }
 
-const visible = (text: string, multiline: boolean) => text.replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, character =>
+/** Text from another session with its control and format characters spelled out. */
+export const visible = (text: string, multiline: boolean) => text.replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, character =>
   multiline && character === '\n' ? character : `\\u{${character.codePointAt(0)!.toString(16)}}`);
 export const dialogSourceTitle = (peer: { name: string; cwd: string }, title: string) =>
   `要求元: 作業者 ${visible(peer.name, false)}(${JSON.stringify(visible(peer.cwd, false))})。以下の「このセッション」はこの作業者のことです\n${visible(title, true)}\n(作業者 ${visible(peer.name, false)} からの問い)`;
@@ -418,7 +421,7 @@ export class DialogService {
       } } : {}),
     };
     void this.queue.enqueue(ctx, sourceQuestion(peer, displayed), {
-      remote, deadline: Date.now() + 310_000, id: remote.id, worker: peer.name,
+      remote, deadline: Date.now() + PARENT_DEADLINE_MS, id: remote.id, worker: peer.name,
     });
   }
 
@@ -467,6 +470,7 @@ export class DialogService {
     const row = { stopped: options.stopped, settle: (result: DialogResult) => pending.cancel('cancelled', result) };
     this.relayed.add(row);
     if (options.signal) options.signal.addEventListener('abort', cancel, { once: true });
+    // Never unref'd: a --print worker with nothing else to wait on must stay alive until its question is settled.
     const timer = setTimeout(() => pending.cancel('deadline'), Math.max(0, deadline - Date.now()));
     try {
       const answer = await pending.result;

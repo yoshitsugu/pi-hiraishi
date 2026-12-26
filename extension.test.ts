@@ -410,7 +410,7 @@ test('the human network command opens the screen, and refuses an argument it doe
   const before = h.entries.length;
   await handler('http-two', h.ctx);
   const usage = h.notices.at(-1);
-  assert.equal(usage, 'Choose off, on, allowlist, http-get, http-all, or revoke <name>.');
+  assert.equal(usage, 'Choose off, on, allowlist, http-get, http-all, allow <number>, deny <number>, or revoke <name>.');
   await alias('http-two', h.ctx);
   assert.equal(h.notices.at(-1), usage);
   assert.equal(h.entries.length, before);
