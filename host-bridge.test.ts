@@ -8,6 +8,7 @@ import type { ExtensionAPI, ExtensionToolContext } from '@earendil-works/pi-codi
 import { throughPi } from './pipeline-fixture.ts';
 import { newest, type InstructionSet } from './instructions.ts';
 import { initialControl, type Control } from './control.ts';
+import { DialogService } from './dialogs.ts';
 
 const commands: HostCommand[] = [
   {
@@ -33,7 +34,7 @@ interface Harness {
   stopRuns(): void;
 }
 
-function harness(configured: HostCommand[], roots: string[], options: { baseline?: Config; denyRead?: string[]; ceiling?: { networkMode: NetworkMode; readOnly: string[]; readWrite: string[] }; sessionMode?: NetworkMode; protectedNames?: string[]; ctx?: ExtensionToolContext; real?: boolean; records?: Records; deniedHosts?: string[]; inheritedHosts?: string[]; deniedSendHosts?: string[]; refusedDefinitions?: string[]; instructions?: InstructionSet; route?: { issue(name: string, ctx: ExtensionToolContext, onConnected?: () => void): Promise<{ socket: string; token: string } | undefined>; revoke(token: string): void; retain(token: string): void }; halted?: () => boolean; stops?: () => number; control?: () => Control; receivedToken?: () => string | undefined; exec?: HostExec } = {}): Harness {
+function harness(configured: HostCommand[], roots: string[], options: { baseline?: Config; denyRead?: string[]; ceiling?: { networkMode: NetworkMode; readOnly: string[]; readWrite: string[] }; sessionMode?: NetworkMode; protectedNames?: string[]; ctx?: ExtensionToolContext; real?: boolean; records?: Records; deniedHosts?: string[]; inheritedHosts?: string[]; deniedSendHosts?: string[]; refusedDefinitions?: string[]; instructions?: InstructionSet; route?: { issue(name: string, ctx: ExtensionToolContext, cwd: string, onConnected?: () => void): Promise<{ socket: string; token: string } | undefined>; revoke(token: string): void; retain(token: string): void }; halted?: () => boolean; stops?: () => number; control?: () => Control; receivedToken?: () => string | undefined; dialogs?: DialogService; worker?: () => boolean; exec?: HostExec } = {}): Harness {
   const tools = new Map<string, any>();
   const calls: { bin: string; args: string[]; timeout: number; env?: string[] }[] = [];
   let failed = false;
@@ -73,6 +74,8 @@ function harness(configured: HostCommand[], roots: string[], options: { baseline
     ...(options.route ? { route: options.route } : {}),
     control,
     ...(options.receivedToken ? { receivedToken: options.receivedToken } : {}),
+    dialogs: options.dialogs ?? new DialogService({ records: options.records }), issuedTokens: new Set(),
+    ...(options.worker ? { worker: options.worker } : {}),
     ...(options.real ? {} : { exec }),
   });
   loading = false;
@@ -365,7 +368,7 @@ test('a child that connects while its retry waits for approval is not started tw
   let issued = 0;
   const revoked: string[] = [];
   const route = {
-    issue: async (_name: string, _ctx: ExtensionToolContext, onConnected?: () => void) => {
+    issue: async (_name: string, _ctx: ExtensionToolContext, cwd: string, onConnected?: () => void) => {
       if (issued === 0) connect = onConnected!;
       return { socket: '/tmp/hiraishi-route-test/route.sock', token: String(++issued).repeat(64) };
     },
@@ -391,7 +394,7 @@ test('a late connection does not overwrite names registered by another start', a
     const connected = new Map<string, () => void>();
     const spawned: string[][] = [];
     const route = {
-      issue: async (name: string, _ctx: ExtensionToolContext, onConnected?: () => void) => {
+      issue: async (name: string, _ctx: ExtensionToolContext, cwd: string, onConnected?: () => void) => {
         connected.set(name, onConnected!);
         return { socket: '/tmp/hiraishi-route-test/route.sock', token: name === 'a' ? 'a'.repeat(64) : 'b'.repeat(64) };
       },
@@ -487,7 +490,7 @@ test('a cwd outside the write ceiling asks the user with the command, workspace,
       ceiling: { networkMode: 'http-get', readOnly: [`${root}/docs`], readWrite: [`${root}/cache`] },
       ctx: uiContext(async (title, options) => {
         prompts.push(title);
-        assert.deepEqual(options, ['実行', '拒否', '詳細']);
+        assert.deepEqual(options, ['拒否', '実行', '詳細']);
         return '実行';
       }),
     });
@@ -704,8 +707,8 @@ test('an operation without {grants} says so and shows no diff or danger level', 
   assert(!detail.some(line => line.includes('危険度')));
 });
 
-test('a high danger request starts on 拒否 and keeps 実行 first otherwise', () => {
-  assert.deepEqual(approvalChoices(approvalInput({ granted: { networkMode: 'off', maxNetworkMode: 'off', denyRead: ['/work/.env'] } })), ['実行', '拒否', '詳細']);
+test('all approvals start on 拒否', () => {
+  assert.deepEqual(approvalChoices(approvalInput({ granted: { networkMode: 'off', maxNetworkMode: 'off', denyRead: ['/work/.env'] } })), ['拒否', '実行', '詳細']);
   assert.deepEqual(approvalChoices(approvalInput({ granted: { networkMode: 'http-get', maxNetworkMode: 'http-get', denyRead: [], hostCommands: ['itest'] }, sessionCommands: [] })), ['拒否', '実行', '詳細']);
 });
 
@@ -719,7 +722,7 @@ test('the details screen returns to the dialog and only 実行 starts the comman
       ceiling: { networkMode: 'http-get', readOnly: [`${root}/docs`], readWrite: [`${root}/cache`] },
       ctx: uiContext(async (title, options) => {
         prompts.push(title);
-        assert.deepEqual(options, prompts.length === 2 ? ['戻る', '拒否'] : ['実行', '拒否', '詳細']);
+        assert.deepEqual(options, prompts.length === 2 ? ['戻る', '拒否'] : ['拒否', '実行', '詳細']);
         return answers[prompts.length - 1];
       }),
     });
@@ -784,6 +787,29 @@ test('a high danger dialog offers 拒否 first and does not run', async () => {
     assert.equal(outcome.details.status, 'blocked');
     assert.deepEqual(seen[0], ['拒否', '実行', '詳細']);
     assert.equal(h.calls.length, 0);
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test('a worker approval that cannot be asked reports to the session that started it', async () => {
+  const { root, roots, baseline } = setup();
+  try {
+    for (const duringAsk of [false, true]) {
+      const dialogs = {
+        canAsk: () => duringAsk,
+        ask: async () => ({ kind: 'unavailable', reason: 'route' }),
+      } as unknown as DialogService;
+      const h = harness(commands, roots, {
+        baseline,
+        ceiling: { networkMode: 'http-all', readOnly: [`${root}/docs`], readWrite: [`${root}/cache`] },
+        sessionMode: 'off', dialogs, worker: () => true,
+        ctx: uiContext(async () => { throw new Error('the worker showed its own dialog'); }),
+      });
+      const outcome = await h.run({ command: 'hc', operation: 'run', name: 'fix', cwd: `${root}/outside`, task: 't', grants: JSON.stringify({ networkMode: 'http-all', maxNetworkMode: 'http-all', readOnly: [`${root}/docs`] }) });
+      assert.equal(outcome.details.status, 'blocked');
+      assert.match(outcome.content[0]!.text, /route or the parent's screen is unavailable/);
+      assert.match(outcome.content[0]!.text, /Report it to the session that started this one/);
+      assert.equal(h.calls.length, 0);
+    }
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
 

@@ -4,6 +4,8 @@ import { mkdir, open, readFile, rename, rm, stat, writeFile } from 'node:fs/prom
 import { dirname } from 'node:path';
 
 export const SCRIPT_BYTES = 16 * 1024;
+export const validDefinitionScript = (value: unknown): value is string =>
+  typeof value === 'string' && !!value.trim() && !/[^\P{Cc}\t\n]|[\p{Cf}\p{Cs}\p{Zl}\p{Zp}]/u.test(value) && Buffer.byteLength(value, 'utf8') <= SCRIPT_BYTES;
 export const MAX_TIMEOUT_SECONDS = 600;
 export const DEFAULT_TIMEOUT_SECONDS = 120;
 export const ARG_TYPES = ['text', 'name', 'int'] as const;
@@ -82,7 +84,7 @@ export function parseDefinition(value: unknown): Definition | { error: string } 
   // Control and format characters (escape sequences, bidirectional marks), lone surrogates and the Unicode line separators
   // can make the text that the auditor and the user read differ from what bash runs, so only tabs and line breaks are
   // admitted.
-  if (typeof script !== 'string' || !script.trim() || /[^\P{Cc}\t\n]|[\p{Cf}\p{Cs}\p{Zl}\p{Zp}]/u.test(script) || Buffer.byteLength(script, 'utf8') > SCRIPT_BYTES)
+  if (!validDefinitionScript(script))
     return { error: `script must be text of at most ${SCRIPT_BYTES} bytes in UTF-8, with no control characters other than tabs and line breaks` };
   if (!record(args) || Object.keys(args).length > VARIABLE_LIMIT) return { error: `args must map at most ${VARIABLE_LIMIT} variable names to a type` };
   for (const [name, type] of Object.entries(args)) {

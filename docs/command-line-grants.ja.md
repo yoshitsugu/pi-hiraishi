@@ -21,14 +21,15 @@ JSONで指定できる項目：
 | `noHostCommands` | `true`で、すべてのhost commandを外します。`hostCommands`と併用すると、その名前だけが残ります。 |
 
 - どの項目も、権限を絞る方向か、設定の上限の内側でしか働きません。`socatPath`、`maxReadOnly`、`maxReadWrite`は指定できません。
-- `parent`は、セッションを起動したHiraishiのhost bridgeが書くもので、人が書くものではありません。子が親から引き継ぐもの(保護する名前・書き込み根・想定ディレクトリ)と、親のoffと後から打った指示が届く[親への経路](host-commands.ja.md#親への経路)である`parent.route`を運びます。host commandの`{grants}`に呼び出し側が書いた`parent`は、bridgeが組み直すため子には届きません。コマンドラインに直接書いたときは、`instructions`と同じく、その人の選択です。
+- `parent`は、セッションを起動したHiraishiのhost bridgeが書くもので、人が書くものではありません。子が親から引き継ぐもの(保護する名前・書き込み根・想定ディレクトリ)と、親のoff・後から打った指示・[作業者のダイアログ](host-commands.ja.md#作業者のダイアログ)が通る[親への経路](host-commands.ja.md#親への経路)である`parent.route`を運びます。host commandの`{grants}`に呼び出し側が書いた`parent`は、bridgeが組み直すため子には届きません。コマンドラインに直接書いたときは、`instructions`と同じく、その人の選択です。
 - `networkMode`と`maxNetworkMode`は、`{"networkMode":"off","maxNetworkMode":"http-get"}`なら、offで始めて`http-get`まで上げられます。`networkMode`が`maxNetworkMode`を超える指定は拒否します。設定の`maxNetworkMode`を超える値は、ユーザーの承認が必要で、承認された値が上限になります。
 - 空の`hostCommands: []`は、`noHostCommands: true`と同じで、すべて外します。
-- 空でない`--hiraishi-grants`で起動したセッションは、[ホストの操作の実行](host-operations.ja.md#操作の実行)について利用者に聞きません。人の判断が要る実行は拒否します。別のHiraishiのセッションが起動したときは、そのセッションの作業ディレクトリでだけ操作を実行します。
+- 手動で、空でない`--hiraishi-grants`を付けて`parent`なく起動したセッションは、[ホストの操作の実行](host-operations.ja.md#操作の実行)について今までどおり、人の判断が要る実行を拒否します。bridgeが起動した作業者は親の画面のダイアログで聞き、つながった経路と親の画面がなければ「聞けなかった」として拒否します。別のHiraishiのセッションが起動したときは、そのセッションの作業ディレクトリでだけ操作を実行します。
 
 ## 上限を超える要求
 
 - 対話セッションでは、ユーザーに「要求どおり許可 / ベースラインで開始 / 拒否」を確認します。
+- 作業者の起動時に上限を超える要求は、自身の端末にUIがあっても経路の接続前に拒否し、中継しません。
 - 「ベースラインで開始」は、権限を足す分だけを捨てます。`denyRead`の追加、`noHostCommands`、`hostCommands`と`replace`による絞り込み、上限の引き下げは、そのまま適用されます。
 - 対話UIがない場合、拒否または不正な要求は、ほかの起動失敗と同じく、理由をstderrに出し、ツールは使えないままになります。piのprintモードとJSONモードは、そのまま文に答え、起動の失敗は終了コードに出ないので、スクリプトではstderrを確かめてください。
 

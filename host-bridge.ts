@@ -8,6 +8,8 @@ import { canonicalPath, ceilingViolations, exceedsNetworkCeiling, inheritedRefus
 import type { Records } from './records.ts';
 import { INSTRUCTIONS_BUDGET, newest, type InstructionSet } from './instructions.ts';
 import { initialControl, isStopped, offSince, type Control } from './control.ts';
+import { DialogService, type DialogResult } from './dialogs.ts';
+import { redactRouteTokens } from './route.ts';
 // Linux caps one argv element at MAX_ARG_STRLEN (128 KiB); {grants} stays a little under it.
 const GRANTS_ARGUMENT_BYTES = 120 * 1024;
 
@@ -44,9 +46,13 @@ export interface HostOptions {
   commands: () => HostCommand[];
   exec?: HostExec;
   records?: Records;
+  dialogs: DialogService;
+  issuedTokens: Set<string>;
+  /** Whether this session was started by another session's host bridge. */
+  worker?: () => boolean;
   /** The route to the parent session: the bridge alone writes it, issuing a token per child it starts. Undefined means no route: the child starts without one. */
   route?: {
-    issue(name: string, ctx: ExtensionToolContext, onConnected?: () => void): Promise<{ socket: string; token: string } | undefined>;
+    issue(name: string, ctx: ExtensionToolContext, cwd: string, onConnected?: () => void): Promise<{ socket: string; token: string } | undefined>;
     revoke(token: string): void;
     retain(token: string): void;
   };
@@ -215,9 +221,8 @@ function approvalDanger(diff: ApprovalDiff) {
 
 const approvalReason = (reasons: string[]) => reasons.length ? reasons.join('、') : 'セッションを超える追加なし';
 
-/** A high-risk request starts on 拒否 so the first Enter does not grant it. */
 export const approvalChoices = (input: ApprovalInput): string[] =>
-  input.granted && approvalDanger(approvalDiff(input)).level === '高' ? ['拒否', '実行', '詳細'] : ['実行', '拒否', '詳細'];
+  ['拒否', '実行', '詳細'];
 
 const approvalFooter = (input: ApprovalInput, danger?: { level: string; reasons: string[] }) => {
   const lines = [`期限: ${input.timeout}秒`];
@@ -284,16 +289,13 @@ export function renderApprovalDetail(input: ApprovalInput): string[] {
   return lines;
 }
 
-const askApproval = async (ctx: ExtensionToolContext, input: ApprovalInput, signal?: AbortSignal): Promise<string | undefined> => {
-  const options = { ...(signal ? { signal } : {}), blockedKind: 'permission' as const };
-  for (;;) {
-    const choice = await ctx.ui.select(renderApproval(input).join('\n'), approvalChoices(input), options);
-    if (choice !== '詳細') return choice;
-    if (signal?.aborted) throw new Cancelled();
-    const back = await ctx.ui.select(renderApprovalDetail(input).join('\n'), ['戻る', '拒否'], options);
-    if (back !== '戻る') return back;
-  }
-};
+const askApproval = (dialogs: DialogService, ctx: ExtensionToolContext, input: ApprovalInput, signal?: AbortSignal): Promise<DialogResult> =>
+  dialogs.ask(ctx, {
+    dialog: 'host-child', title: renderApproval(input).join('\n'), choices: approvalChoices(input),
+    continuation: {
+      trigger: '詳細', dialog: 'host-child', title: renderApprovalDetail(input).join('\n'), choices: ['戻る', '拒否'], back: '戻る',
+    },
+  }, { signal });
 
 function request(value: unknown): Request {
   if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('Invalid host request');
@@ -388,6 +390,7 @@ export function installHostBridge(pi: ExtensionAPI, options: HostOptions) {
   const exec = options.exec ?? defaultExec;
   const controlNow = options.control ?? (() => initialControl);
   const records = options.records;
+  const dialogs = options.dialogs;
   const started = new Map<string, Set<string>>();
   const trackedChildren = (command: string) => {
     const tracked = started.get(command) ?? new Set<string>();
@@ -399,14 +402,8 @@ export function installHostBridge(pi: ExtensionAPI, options: HostOptions) {
   const runs = new Set<AbortController>();
   // Every token this session's bridge issued, revoked ones included, and the one this session received: none may appear
   // in a result or error text, whatever operation the output came from.
-  const issuedTokens = new Set<string>();
-  const redact = (text: string): string => {
-    let out = text;
-    for (const token of issuedTokens) out = out.split(token).join('[redacted]');
-    const received = options.receivedToken?.();
-    if (received) out = out.split(received).join('[redacted]');
-    return out;
-  };
+  const issuedTokens = options.issuedTokens;
+  const redact = (text: string): string => redactRouteTokens(text, [...issuedTokens, options.receivedToken?.() ?? '']);
   const owns = (info: ToolInfo | undefined) => !!info && info.name === HOST_TOOL &&
     info.parameters === parameters && isLoadedFrom(info.sourceInfo.path, options.hiraishiPath) && info.sourceInfo.source !== 'builtin';
 
@@ -533,30 +530,30 @@ export function installHostBridge(pi: ExtensionAPI, options: HostOptions) {
     if (networkBeyond && isStopped(controlNow()))
       throw new Refused(`The session is stopped with /hiraishi off, so a child asking for network mode ${wantedNetwork} is refused without a dialog. Ask the user to turn the session on with /hiraishi on, then ask again.`);
     if (networkBeyond || cwdOutside) {
-      if (!ctx.hasUI) {
+      if (!dialogs.canAsk(ctx)) {
+        if (options.worker?.()) throw new Refused(`The user could not be asked to approve ${commandName} ${operation.name} because the route or the parent's screen is unavailable, so it is refused. Nothing was started. Report it to the session that started this one.`);
         if (networkBeyond && cwdOutside) throw new Refused(`The child would run with network mode ${wantedNetwork} and in ${cwd}, both outside this session. Ask the user to raise the mode with /hiraishi-network and to add the directory to maxReadWrite in the Hiraishi configuration.`);
         if (networkBeyond) throw new Refused(`The child would run with network mode ${wantedNetwork}, above this session's current mode ${scope.ceiling.network.mode}, and no interactive UI is available to approve it. Ask the user to raise the mode with /hiraishi-network, or request ${scope.ceiling.network.mode} or less.`);
         throw new Refused(`cwd ${cwd} is outside this session's writable workspace and write ceiling. A child workspace is writable, so it cannot be a read-only grant. Ask the user to add it to maxReadWrite in the Hiraishi configuration.`);
       }
-      const asked = Date.now();
-      let choice: string | undefined;
-      let failure: unknown;
-      try {
-        choice = await askApproval(ctx, {
+      const answer = await askApproval(dialogs, ctx, {
         command: commandName, operation: operation.name, cwd: workspace ?? cwd ?? scope.writable[0]!,
         ...(request.task !== undefined ? { task: request.task } : {}),
         ...(request.lines !== undefined ? { lines: request.lines } : {}),
         timeout,
         ...(preview ? { granted: shownGrants(preview) } : {}),
-          scope, home: canonicalPath(homedir()), sessionCommands: delegableCommands(options.commands()),
-        }, signal);
-      } catch (error) { failure = error; } finally {
-        // The dialog is recorded once, answered or not.
-        records?.dialog('host-child', choice ?? 'none', Date.now() - asked);
-      }
-      if (failure) throw failure;
-      if (choice !== '実行') {
-        if (!choice || signal?.aborted) throw new Cancelled();
+        scope, home: canonicalPath(homedir()), sessionCommands: delegableCommands(options.commands()),
+      }, signal);
+      if (answer.kind !== 'chosen' || answer.choice !== '実行') {
+        if (answer.kind === 'closed' || answer.kind === 'cancelled' || signal?.aborted) throw new Cancelled();
+        if (answer.kind === 'unavailable') {
+          if (answer.cause) throw answer.cause;
+          if (options.worker?.()) throw new Refused(answer.reason === 'title-too-large'
+            ? `The approval title for ${commandName} ${operation.name} is too large to send to the parent, so the user could not be asked. Nothing was started. Report it to the session that started this one.`
+            : `The user could not be asked to approve ${commandName} ${operation.name} because the route or the parent's screen is unavailable, so it is refused. Nothing was started. Report it to the session that started this one.`);
+          throw new Refused(`The user could not be asked to approve ${commandName} ${operation.name}. Nothing was started.`);
+        }
+        if (answer.kind === 'deadline') throw new Refused(`The approval for ${commandName} ${operation.name} reached its deadline. Nothing was started.`);
         throw new Refused(`User refused ${networkBeyond ? `network mode ${wantedNetwork}` : `cwd ${cwd}`} for ${commandName} ${operation.name}.`);
       }
     }
@@ -567,7 +564,7 @@ export function installHostBridge(pi: ExtensionAPI, options: HostOptions) {
     let issued: { socket: string; token: string } | undefined;
     try {
       if (used.has('{grants}') && (starting || used.has('{hiraishi}'))) {
-        issued = await options.route?.issue(request.name ?? commandName, ctx, onConnected);
+        issued = await options.route?.issue(request.name ?? commandName, ctx, workspace ?? cwd ?? scope.writable[0]!, onConnected);
         if (issued) issuedTokens.add(issued.token);
       }
       if (signal?.aborted) throw new Cancelled();
@@ -629,7 +626,7 @@ export function installHostBridge(pi: ExtensionAPI, options: HostOptions) {
 
   pi.registerTool({
     name: HOST_TOOL, label: 'Host command', parameters, prepareArguments: (input: unknown) => checkArgumentShapes(input, parameters) as any, executionMode: 'sequential',
-    description: 'Run a host command that the Hiraishi configuration explicitly allows, with fixed argv templates. Each operation maps typed arguments onto placeholders such as {name}, {cwd} or {grants}; the model cannot choose the binary, add flags or use a shell, and task text cannot start with - or @. {cwd} is the child workspace and its default read/write root. Every child grant is rewritten against this session ceiling before the child starts. When nothing is configured this tool reports that no host commands are available.',
+    description: 'Run a host command that the Hiraishi configuration explicitly allows, with fixed argv templates. Each operation maps typed arguments onto placeholders such as {name}, {cwd} or {grants}; the model cannot choose the binary, add flags or use a shell, and task text cannot start with - or @. {cwd} is the child workspace and its default read/write root. Every child grant is rewritten against this session ceiling before the child starts. An approval appears on this session\'s screen, or on the parent session\'s screen when this session is a host-command worker, never in the worker\'s tab. When nothing is configured this tool reports that no host commands are available.',
     promptGuidelines: ['Use hiraishi_host only for the operations the configuration lists; bash cannot reach host-only tools from inside the sandbox. Pass cwd per task so each child gets its own workspace; it must be writable in this session or covered by the configured write ceiling. Point cwd at a subdirectory to narrow a child. Keep grants within the session ceiling. Only commands marked delegable in the configuration are passed to a child; do not put hostCommands in grants. Add denyRead to grants to hide specific paths from that child, including paths inside its workspace; it is unioned with the session denies. Avoid hiding files the child needs. Read results back with the configured read operation.'],
     reachesTools: () => [],
     async execute(id, input, signal, _onUpdate, ctx) {

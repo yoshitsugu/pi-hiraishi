@@ -12,6 +12,7 @@ import { digest, OperationStore, parseDefinition, type Definition, type Dictiona
 import type { InstructionSet } from './instructions.ts';
 import type { ScriptRun } from './host-bridge.ts';
 import { initialControl, type Control } from './control.ts';
+import { DialogService, type DialogQuestion, type DialogResult } from './dialogs.ts';
 
 const reply = (decision: string, findings: string[] = []) =>
   ({ role: 'assistant', content: [{ type: 'text', text: JSON.stringify({ decision, findings }) }], stopReason: 'stop', timestamp: 0 }) as any;
@@ -19,7 +20,7 @@ const aborted = { role: 'assistant', content: [], stopReason: 'aborted', timesta
 
 // The tool, its registration, a stopped session in a chosen mode, and a model registry that never calls a model. The
 // session is only used for its mode, its config, its grant list and its `delegated` flag, so it does not need a runner.
-function harness(options: { mode?: NetworkMode; allow?: string[]; deny?: string[]; auditor?: false | { model?: string; thinking?: string }; hasUI?: boolean; delegated?: boolean; grants?: Record<string, unknown>; deadlineMs?: number; hold?: boolean; holdView?: boolean; custom?: false; caller?: { auditor?: false | { model?: string; thinking?: string } }; operations?: OperationStore; repeats?: { count?: number; minutes?: number }; instructions?: InstructionSet | (() => InstructionSet); runner?: (script: string, run: any, signal?: AbortSignal) => Promise<ScriptRun>; halted?: () => boolean; stops?: () => number; control?: () => Control; fromParent?: () => boolean; pendingInstructions?: () => { pending: boolean; texts: string[] } } = {}) {
+function harness(options: { mode?: NetworkMode; allow?: string[]; deny?: string[]; auditor?: false | { model?: string; thinking?: string }; hasUI?: boolean; delegated?: boolean; grants?: Record<string, unknown>; deadlineMs?: number; hold?: boolean; holdView?: boolean; custom?: false; caller?: { auditor?: false | { model?: string; thinking?: string } }; operations?: OperationStore; repeats?: { count?: number; minutes?: number }; instructions?: InstructionSet | (() => InstructionSet); runner?: (script: string, run: any, signal?: AbortSignal) => Promise<ScriptRun>; halted?: () => boolean; stops?: () => number; control?: () => Control; fromParent?: () => boolean; dialogs?: DialogService; worker?: boolean; pendingInstructions?: () => { pending: boolean; texts: string[] } } = {}) {
   const root = mkdtempSync('/tmp/hiraishi-request-');
   mkdirSync(`${root}/project`);
   const network = options.allow !== undefined || options.deny !== undefined ? { ...(options.allow !== undefined ? { allow: options.allow } : {}), ...(options.deny !== undefined ? { deny: options.deny } : {}) } : undefined;
@@ -51,7 +52,7 @@ function harness(options: { mode?: NetworkMode; allow?: string[]; deny?: string[
     stop: options.halted?.() ? { kind: 'stopped' as const, heldByParent: false } : { kind: 'running' as const },
     stops: options.stops?.() ?? 0,
   }));
-  const installed = installRequest(pi as any, { session: () => session, caller: active => active === session ? caller : undefined, records, control, ...(options.deadlineMs !== undefined ? { deadlineMs: options.deadlineMs } : {}), ...(options.operations ? { operations: options.operations } : {}), ...(options.instructions ? { instructions: instructed } : {}), ...(options.runner ? { run: options.runner } : {}), ...(options.fromParent ? { fromParent: options.fromParent } : {}), ...(options.pendingInstructions ? { pendingInstructions: options.pendingInstructions } : {}) });
+  const installed = installRequest(pi as any, { session: () => session, caller: active => active === session ? caller : undefined, records, control, ...(options.deadlineMs !== undefined ? { deadlineMs: options.deadlineMs } : {}), ...(options.operations ? { operations: options.operations } : {}), ...(options.instructions ? { instructions: instructed } : {}), ...(options.runner ? { run: options.runner } : {}), ...(options.fromParent ? { fromParent: options.fromParent } : {}), dialogs: options.dialogs ?? new DialogService({ records }), ...(options.worker ? { worker: () => true } : {}), ...(options.pendingInstructions ? { pendingInstructions: options.pendingInstructions } : {}) });
   const outputs: any[] = [];
   const answers: (string | undefined)[] = [];
   const selects: { title: string; choices: string[]; options?: { signal?: AbortSignal; blockedKind?: string } }[] = [];
@@ -92,6 +93,20 @@ function harness(options: { mode?: NetworkMode; allow?: string[]; deny?: string[
   const close = () => { records.detach(); rmSync(root, { recursive: true, force: true }); };
   return { session, caller, run, selects, notices, views, requests, outputs, answers, entries, model, installed, definition, ctx, close };
 }
+
+const dialogRelay = (...results: DialogResult[]) => {
+  const questions: DialogQuestion[] = [];
+  const dialogs = {
+    canAsk: () => true,
+    ask: async (_ctx: ExtensionToolContext, question: DialogQuestion) => {
+      questions.push(question);
+      const result = results.shift();
+      assert(result, 'an unexpected dialog question');
+      return result;
+    },
+  } as unknown as DialogService;
+  return { dialogs, questions };
+};
 
 test('a request is read into one command before anything is judged', () => {
   const read = (input: Record<string, unknown>) => parseRequest(input, 0).command;
@@ -1751,7 +1766,7 @@ test('the summary says when the script holds characters other than ASCII', async
   } finally { h.close(); }
 });
 
-test('a definition the parent session refused goes to the child\'s own user, never to its auditor alone', async () => {
+test('a delegated session without a parent relay puts a refused definition to its own user, never to its auditor alone', async () => {
   const refused = digest({ ...hello, args: {}, env: [], timeoutSeconds: 120 });
   const grants = { refusedDefinitions: [refused] };
   const h = defineHarness({ delegated: true, grants });
@@ -2269,16 +2284,14 @@ test('the user decides a run the auditor is unsure of, and the answer is neither
     assert.deepEqual(runs(h).at(-1).decider, 'user');
     assert.deepEqual((await h.store.read()).get('push-branch')!.projects, [], 'the user answers one run, not the directory');
 
-    // The same run again is put to the auditor again: the user's allow did not become part of the instructions.
-    h.outputs.push(judged('escalate', 'push して'));
     h.answers.push('拒否');
     const refused = await h.run(push({ REMOTE: 'origin', BRANCH: 'main' }));
-    assert.equal(h.requests.length, 2);
+    assert.equal(h.requests.length, 1);
     assert.equal((refused.details as any).reason, 'run-denied');
     // Once refused, the same run is refused without asking anyone; other values still go through.
     const again = await h.run(push({ REMOTE: 'origin', BRANCH: 'main' }));
     assert.equal((again.details as any).reason, 'refused-before');
-    assert.equal(h.requests.length, 2);
+    assert.equal(h.requests.length, 1);
     assert.equal(h.selects.length, 2);
     // An allow without a quote from the user's words is put to the user, with that doubt.
     h.outputs.push(judged('allow', 'something the user never typed'));
@@ -2859,5 +2872,110 @@ test('a run that fails, times out or cannot start says so, and the output is the
     assert.match(texts[3]!, /was ended by the signal SIGKILL\./);
     assert.deepEqual(runs(h).map(record => record.outcome), ['failed', 'timeout', 'error', 'failed']);
     assert.equal(runs(h).at(-1).signal, 'SIGKILL');
+  } finally { h.close(); }
+});
+
+test('a worker title overflow and a route failure refuse without remembering a user refusal', async () => {
+  for (const reason of ['title-too-large', 'route'] as const) {
+    const dialogs = {
+      canAsk: () => true,
+      ask: async () => ({ kind: 'unavailable', reason }),
+    } as unknown as DialogService;
+    const h = harness({ worker: true, dialogs });
+    try {
+      const outcome = await h.run({ effect: 'send overflow.invalid', reason: 'post' });
+      assert.equal((outcome.details as any).status, 'denied');
+      assert.equal((outcome.details as any).reason, 'user-required');
+      assert.match(outcome.content[0]!.text, reason === 'title-too-large' ? /title.*too large/ : /route or the parent's screen is unavailable/);
+      assert.match(outcome.content[0]!.text, /Report it to the session that started this one/);
+      assert.deepEqual(h.session.deniedHosts(), []);
+      assert.deepEqual(h.session.deniedSendHosts(), []);
+      assert.equal(h.selects.length, 0);
+    } finally { h.close(); }
+  }
+});
+
+test('a worker with no route or no parent screen refuses without remembering, and a manual parentless session keeps its local dialog', async () => {
+  const unusedRelay = { ask: () => { throw new Error('a screenless parent must not be asked'); } };
+  const services = [
+    new DialogService({ worker: () => true }),
+    new DialogService({ worker: () => true, relay: () => unusedRelay, canRelay: () => false }),
+  ];
+  for (const dialogs of services) {
+    const h = harness({ worker: true, dialogs, hasUI: true });
+    try {
+      const outcome = await h.run({ effect: 'send unavailable.invalid', reason: 'post' });
+      assert.equal((outcome.details as any).status, 'denied');
+      assert.equal((outcome.details as any).reason, 'user-required');
+      assert.match(outcome.content[0]!.text, /route or the parent's screen is unavailable/);
+      assert.deepEqual(h.session.deniedSendHosts(), []);
+      assert.equal(h.selects.length, 0);
+    } finally { h.close(); await dialogs.close(); }
+  }
+  const manual = harness({ hasUI: true, delegated: true, grants: { deniedHosts: ['inherited.invalid'] } });
+  try {
+    manual.answers.push('許可');
+    const outcome = await manual.run({ effect: 'send manual.invalid', reason: 'post' });
+    assert.equal((outcome.details as any).status, 'granted');
+    assert.equal(manual.selects.length, 1, 'a session without a parent keeps asking its own user');
+  } finally { manual.close(); }
+});
+
+test('worker extension, quota and auditor-failure questions use the dialog relay', async () => {
+  const extension = dialogRelay({ kind: 'chosen', choice: '延長する', fromParent: true });
+  const extending = harness({ worker: true, dialogs: extension.dialogs });
+  try {
+    extending.outputs.push(reply('allow'));
+    assert.equal((await extending.run({ effect: 'get extend.invalid', reason: 'read' })).details.status, 'granted');
+    extending.outputs.push(reply('escalate', ['unsure']));
+    const outcome = await extending.run({ effect: 'get extend.invalid', reason: 'still reading', extendMinutes: 5 });
+    assert.equal((outcome.details as any).status, 'granted', JSON.stringify(outcome));
+    assert.deepEqual(extension.questions.map(question => question.dialog), ['network-extend']);
+    assert.equal(extending.selects.length, 0);
+  } finally { extending.close(); }
+
+  const quota = dialogRelay({ kind: 'chosen', choice: '枠を追加する', fromParent: true });
+  const quotaHarness = harness({ worker: true, dialogs: quota.dialogs });
+  try {
+    await admit(quotaHarness, 20);
+    quotaHarness.outputs.push(reply('escalate', ['unsure']));
+    const outcome = await quotaHarness.run({ effect: 'get extra.invalid', reason: 'two more registries', addHosts: 2 });
+    assert.equal((outcome.details as any).status, 'granted', JSON.stringify(outcome));
+    assert.deepEqual(quota.questions.map(question => question.dialog), ['network-quota']);
+    assert.equal(quotaHarness.selects.length, 0);
+  } finally { quotaHarness.close(); }
+
+  const failure = dialogRelay({ kind: 'chosen', choice: '監査役で再試行する', fromParent: true });
+  const failing = harness({ worker: true, dialogs: failure.dialogs });
+  try {
+    failing.outputs.push(new Error('offline'), new Error('offline'));
+    const outcome = await failing.run({ effect: 'get failure.invalid', reason: 'read' });
+    assert.equal((outcome.details as any).status, 'unavailable', JSON.stringify(outcome));
+    assert.equal((outcome.details as any).reason, 'auditor-failure');
+    assert.deepEqual(failure.questions.map(question => question.dialog), ['auditor-failure']);
+    assert.equal(failing.selects.length, 0);
+  } finally { failing.close(); }
+});
+
+test('a local request surfaces a dialog exception', async () => {
+  const h = harness();
+  try {
+    h.ctx.ui.select = async () => { throw new Error('screen failed'); };
+    await assert.rejects(h.run({ effect: 'send screen.invalid', reason: 'post' }), /screen failed/);
+  } finally { h.close(); }
+});
+
+test('a worker remembers an uncertain run without treating it as a refusal', async () => {
+  let available = false;
+  const relay = dialogRelay({ kind: 'chosen', choice: '拒否', fromParent: true });
+  relay.dialogs.canAsk = () => available;
+  const h = await runHarness({ worker: true, dialogs: relay.dialogs });
+  try {
+    h.outputs.push(judged('escalate', '', ['uncertain']));
+    for (let i = 0; i < 2; i++) assert.equal((await h.run(push())).details.reason, 'user-required');
+    available = true;
+    assert.equal((await h.run(push())).details.reason, 'run-denied');
+    assert.equal(h.requests.length, 1);
+    assert.equal(relay.questions.length, 1);
   } finally { h.close(); }
 });

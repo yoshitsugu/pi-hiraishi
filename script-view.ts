@@ -1,6 +1,6 @@
 import { getKeybindings, visibleWidth, wrapTextWithAnsi, type Component, type TUI } from '@earendil-works/pi-tui';
 
-// The rows the dialog itself and pi's input dock around it take: the heading, the hint and the footer. What is left is the
+// The rows the dialog itself and pi's input dock around it take: one heading row, the hint and the footer. What is left is the
 // window onto the script, so the whole dialog fits on the screen in fullscreen mode, where nothing taller can scroll.
 const RESERVED_ROWS = 10;
 const MIN_WINDOW = 3;
@@ -55,12 +55,13 @@ export class ScriptView implements Component {
 
   render(width: number): string[] {
     if (width !== this.width) { this.width = width; this.rows = numberedScript(this.script, width); }
-    this.window = Math.max(MIN_WINDOW, this.tui.terminal.rows - RESERVED_ROWS);
+    const heading = wrapTextWithAnsi(this.heading, width);
+    this.window = Math.max(MIN_WINDOW, this.tui.terminal.rows - RESERVED_ROWS - (heading.length - 1));
     this.top = Math.min(this.top, Math.max(0, this.rows.length - this.window));
     const shown = this.rows.slice(this.top, this.top + this.window);
     const position = `${shown[0]!.line}-${shown.at(-1)!.line} 行目 / 全 ${this.rows.at(-1)!.line} 行`;
     const hint = '↑↓ 1 行  PgUp/PgDn 1 画面  Enter/Esc 戻る';
-    return [this.heading, position, ...shown.map(row => row.text), hint].map(row => visibleWidth(row) > width ? wrapTextWithAnsi(row, width) : [row]).flat();
+    return [...heading, position, ...shown.map(row => row.text), hint].map(row => visibleWidth(row) > width ? wrapTextWithAnsi(row, width) : [row]).flat();
   }
 
   handleInput(data: string): void {

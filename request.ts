@@ -6,7 +6,7 @@ import { recordedResult, type Admitter, type AuditorFailure, type Decider, type 
 import { recordText, type Records } from './records.ts';
 import type { SandboxSession } from './session.ts';
 import type { DenialCount, NetworkUse } from './protocol.ts';
-import { numberedScript, ScriptView } from './script-view.ts';
+import { DialogService, type DialogQuestion, type DialogResult } from './dialogs.ts';
 import { ARG_TYPE_MEANINGS, ARG_TYPES, byName, checkArgs, DEFAULT_TIMEOUT_SECONDS, DESCRIPTION_LIMIT, dictionaryLines, digest, GIT_RUN_CONFIG, MAX_TIMEOUT_SECONDS, parseDefinition, RUN_ARG_BYTES, sameDefinition, SCRIPT_BYTES, scriptDigest, validName, type Definition, type Operation, type OperationStore } from './operations.ts';
 import type { InstructionSet } from './instructions.ts';
 import { RUN_OUTPUT_BYTES, type ScriptRun } from './host-bridge.ts';
@@ -227,6 +227,7 @@ interface RequestState {
   /** Scripts the user refused, by their own hash: the same script with other fields changed goes to the user again. */
   refusedScripts: Set<string>;
   /** Runs the user refused, by definition, directory and values: the same run is refused again without asking. */
+  unsureRuns: Map<string, readonly string[]>;
   refusedRuns: Set<string>;
 }
 // The state belongs to the session: it is created for its first request and reachable only through that session.
@@ -236,7 +237,7 @@ const stateFor = (session: SandboxSession): RequestState => {
   if (!state) {
     state = {
       policy: session.config.auditor === false ? 'user' : 'auditor', asked: false, bounced: new Set(),
-      quota: { hosts: new Set(), limit: AUDITOR_HOST_LIMIT }, extensions: new Map(), usage: new Map(), refusals: [], judged: new Map(), repeats: new Map(), refusedScripts: new Set(), refusedRuns: new Set(),
+      quota: { hosts: new Set(), limit: AUDITOR_HOST_LIMIT }, extensions: new Map(), usage: new Map(), refusals: [], judged: new Map(), repeats: new Map(), refusedScripts: new Set(), unsureRuns: new Map(), refusedRuns: new Set(),
     };
     states.set(session, state);
   }
@@ -438,62 +439,26 @@ const dialogTitle = (effect: Effect['effect'], host: string, session: SandboxSes
     `場所: ${session.cwd}`, `理由: ${recordText(reason, 300)}`].join('\n')
   : `通信: GET https://${host}/\n場所: ${session.cwd}\n理由: ${recordText(reason, 300)}`;
 
-type UserAnswer = { chosen: string } | { deadline: true } | { cancelled: true };
-/**
- * The dialog that decides an effect. It closes at the request's deadline, so a prompt nobody is there to answer does not
- * stay in front of the user, and the answer that arrives too late cannot turn into a grant: after the dialog closes,
- * the deadline decides, in this one place. The caller's abort still means the request was cancelled, not that time ran out.
- * A caller that is already aborted opens nothing.
- **/
-const askByDeadline = (ctx: ExtensionToolContext, title: string, choices: readonly string[], deadline: number,
-  signal: AbortSignal | undefined, records: Records | undefined, dialog: string, dialogKind: 'view' | 'read' = 'view'): Promise<UserAnswer> =>
-  waitByDeadline(closing => ctx.ui.select(title, [...choices], { signal: closing, blockedKind: 'permission' }), deadline, signal, records, dialog, dialogKind);
-
-/** Any dialog under the request's deadline: `open` shows it and closes it when the signal it is given aborts. */
-const waitByDeadline = async (open: (closing: AbortSignal) => Promise<string | undefined>, deadline: number,
-  signal: AbortSignal | undefined, records: Records | undefined, dialog: string, dialogKind: 'view' | 'read'): Promise<UserAnswer> => {
-  if (signal?.aborted) return { cancelled: true };
-  const asked = Date.now();
-  const remaining = deadline - asked;
-  const controller = new AbortController();
-  let expired = false;
-  const timer = remaining > 0 ? setTimeout(() => { expired = true; controller.abort(); }, remaining) : undefined;
-  const abort = () => controller.abort();
-  signal?.addEventListener('abort', abort, { once: true });
-  // The timer's own flag and the clock agree on the deadline; the clock alone also catches an answer that arrived after
-  // it, however the dialog came back.
-  const passed = () => expired || Date.now() >= deadline;
-  const opened = remaining > 0;
-  let choice: string | undefined;
-  try {
-    if (opened) choice = await open(controller.signal);
-  } finally {
-    if (timer) clearTimeout(timer);
-    signal?.removeEventListener('abort', abort);
-    // Recorded once, answered or not, so the waits of the session are countable and a deadline is told apart from a
-    // dismissal. A deadline that had already passed opened no dialog, so it is the request's record alone that says so.
-    // The dialog was closed either way: nothing is left pending.
-    if (opened) records?.dialog(dialog, signal?.aborted ? 'none' : passed() ? 'deadline' : choice ?? 'none', Date.now() - asked, dialogKind);
-  }
-  if (signal?.aborted) return { cancelled: true };
-  if (passed()) return { deadline: true };
-  return { chosen: choice ?? '' };
+type UserAnswer =
+  | { chosen: string }
+  | { closed: true }
+  | { deadline: true }
+  | { cancelled: true }
+  | { unavailable: true; reason?: Extract<DialogResult, { kind: 'unavailable' }>['reason'] };
+const userAnswer = (result: DialogResult): UserAnswer => {
+  if (result.kind === 'chosen') return { chosen: result.choice };
+  if (result.kind === 'closed') return { closed: true };
+  if (result.kind === 'deadline') return { deadline: true };
+  if (result.kind === 'cancelled') return { cancelled: true };
+  if (result.kind === 'unavailable' && result.cause) throw result.cause;
+  if (result.kind === 'unavailable') return { unavailable: true, reason: result.reason };
+  throw new Error('Unknown dialog result');
 };
-
-/**
- * The script of a definition, numbered and scrolled in a view of its own. Where the UI has no custom views (RPC), it is
- * the title of a dialog with one answer instead, which the client shows.
- */
-const readScript = (ctx: ExtensionToolContext, name: string, script: string, closing: AbortSignal): Promise<string | undefined> => {
-  const heading = `ホストの操作 ${name} のスクリプト`;
-  let shown = false;
-  return ctx.ui.custom<string | undefined>((tui, _theme, _keybindings, done) => {
-    shown = true;
-    if (closing.aborted) done(undefined);
-    else closing.addEventListener('abort', () => done(undefined), { once: true });
-    return new ScriptView(tui, heading, script, () => done(BACK));
-  }).then(answer => shown || closing.aborted ? answer
-    : ctx.ui.select(`${heading}\n${numberedScript(script, Number.MAX_SAFE_INTEGER).map(row => row.text).join('\n')}`, [BACK], { signal: closing }));
+const askDialog = async (dialogs: DialogService, ctx: ExtensionToolContext, question: DialogQuestion,
+  signal: AbortSignal | undefined, deadline?: number, stopped?: () => boolean): Promise<UserAnswer> => {
+  if (signal?.aborted) return { cancelled: true };
+  if (deadline !== undefined && deadline <= Date.now()) return { deadline: true };
+  return userAnswer(await dialogs.ask(ctx, question, { signal, stopped, ...(deadline !== undefined ? { deadline } : {}) }));
 };
 
 /**
@@ -604,17 +569,21 @@ export function installRequest(pi: ExtensionAPI, options: {
   control?: () => Control;
   /** The route of this session: the children it started, or the parent that started it. */
   route?: () => RouteScreen;
+  dialogs: DialogService;
+  /** Whether this session was started by another session's host bridge. */
+  worker?: () => boolean;
   /** Runs a host operation's script on the host. Without it, a run is refused as unavailable. */
   run?: (script: string, run: { name: string; cwd: string; env: Record<string, string>; timeout: number }, signal?: AbortSignal) => Promise<ScriptRun>;
 }) {
   const controlNow = () => options.control?.() ?? initialControl;
   const owns = (info: ToolInfo | undefined) => !!info && info.name === REQUEST_TOOL && info.parameters === parameters &&
     info.sourceInfo.source !== 'builtin' && info.sourceInfo.path === pi.getAllTools().find(tool => tool.name === 'read')?.sourceInfo.path;
+  const dialogs = options.dialogs;
 
   pi.registerTool({
     name: REQUEST_TOOL, label: 'Hiraishi request', parameters, prepareArguments: (input: unknown) => checkArgumentShapes(input, parameters) as any, executionMode: 'sequential',
-    description: 'Ask for one bounded network effect over HTTPS on port 443, add a host operation to the dictionary, or run one from it. "get <host>" admits GET and HEAD to one host until the returned expiry or the end of the session; the auditor decides, or the user when the auditor is disabled or unsure. "send <host>" admits every HTTP method to one host and can change data on the remote; the user alone decides it in a dialog, never the auditor. A get may carry one marker: extendMinutes extends the grant the auditor already made for that destination, and addHosts raises the destinations the auditor may admit after they are used up; either way the reason is the explanation the auditor checks against this session\'s record, and a get without a marker never gives it the reason. A dialog that decides an effect waits at most 300 seconds: after that the request is refused, and the effect is left unused and unresolved. (The dialog that offers a way to continue after an auditor failure is not a decision about an effect and has no deadline.) A refused request must not be repeated, and a destination the user refused is refused again without asking. "define <name>" with a definition adds a host operation to the dictionary every project shares: the auditor reviews the definition alone (never the reason), and the user decides when the auditor is unsure or disabled. A definition the user or the auditor refused is refused again without asking for the rest of the session, under any name. A name already in the dictionary is never replaced. A subagent cannot define. "run <name>" with args runs that operation on the host, outside the sandbox, in this session\'s working directory: the auditor checks it against the instructions the user typed (never the conversation or the reason) and it runs without asking when they ask for it; otherwise the user decides in a dialog, or it is refused where nobody can be asked. The result quotes the instruction it relied on and returns the last 16 KiB of the output.' + dictionaryText(options.operations),
-    promptGuidelines: ['Use hiraishi_request only when a command was refused for a destination outside the allow list, and ask for one host at a time. Ask for "get <host>" to read and "send <host>" for anything that changes the remote: the auditor decides a get without seeing the conversation or the reason, and your user alone decides a send. When a grant the auditor made is about to expire in the middle of long work, ask for the same get with extendMinutes and say what you will keep using it for; when the auditor\'s destinations are all used, ask with addHosts and say what they are for, which hosts and how many. Neither marker opens a destination the rules refuse. Do not repeat a refused request; a destination the user refused stays refused for the session. Ask for "define <name>" with a definition only to add a host operation that every project can use. Ask for "run <name>" to do what the user asked for on the host, such as a commit or a push, with the operation from the dictionary that does it; do not run one the user did not ask for.'],
+    description: 'Ask for one bounded network effect over HTTPS on port 443, add a host operation to the dictionary, or run one from it. "get <host>" admits GET and HEAD to one host until the returned expiry or the end of the session; the auditor decides, or the user when the auditor is disabled or unsure. "send <host>" admits every HTTP method to one host and can change data on the remote; the user alone decides it in a dialog, never the auditor. In a host-command worker, every dialog appears on the parent session\'s screen, one at a time, never in the worker\'s tab; if the route or parent screen is unavailable, the request is refused without remembering a user refusal. A get may carry one marker: extendMinutes extends the grant the auditor already made for that destination, and addHosts raises the destinations the auditor may admit after they are used up; either way the reason is the explanation the auditor checks against this session\'s record, and a get without a marker never gives it the reason. A dialog that decides an effect waits at most 300 seconds: after that the request is refused, and the effect is left unused and unresolved. (The dialog that offers a way to continue after an auditor failure is not a decision about an effect. It has a 300-second timeout for workers and no deadline otherwise.) A refused request must not be repeated, and a destination the user refused is refused again without asking. "define <name>" with a definition adds a host operation to the dictionary every project shares: the auditor reviews the definition alone (never the reason), and the user decides when the auditor is unsure or disabled. A definition the user or the auditor refused is refused again without asking for the rest of the session, under any name. A name already in the dictionary is never replaced. A subagent cannot define. "run <name>" with args runs that operation on the host, outside the sandbox, in this session\'s working directory: the auditor checks it against the instructions the user typed (never the conversation or the reason) and it runs without asking when they ask for it; otherwise the user decides in a dialog, or it is refused where nobody can be asked. The result quotes the instruction it relied on and returns the last 16 KiB of the output.' + dictionaryText(options.operations),
+    promptGuidelines: ['Use hiraishi_request only when a command was refused for a destination outside the allow list, and ask for one host at a time. Ask for "get <host>" to read and "send <host>" for anything that changes the remote: the auditor decides a get without seeing the conversation or the reason, and the user on this session\'s screen (the parent session\'s screen for a host-command worker) alone decides a send. When a grant the auditor made is about to expire in the middle of long work, ask for the same get with extendMinutes and say what you will keep using it for; when the auditor\'s destinations are all used, ask with addHosts and say what they are for, which hosts and how many. Neither marker opens a destination the rules refuse. Do not repeat a refused request; a destination the user refused stays refused for the session. Ask for "define <name>" with a definition only to add a host operation that every project can use. Ask for "run <name>" to do what the user asked for on the host, such as a commit or a push, with the operation from the dictionary that does it; do not run one the user did not ask for.'],
     async execute(id, input, signal, _onUpdate, ctx) {
       if (!owns(pi.getAllTools().find(tool => tool.name === REQUEST_TOOL))) throw new Error('Hiraishi request tool was replaced; execution refused');
       const session = options.session(ctx);
@@ -624,13 +593,17 @@ export function installRequest(pi: ExtensionAPI, options: {
       const caller = options.caller?.(session);
       const judge = caller ?? session;
       const shared = stateFor(judge);
-      // Who answers when the rules and the auditor leave a choice. A subagent has no user at all; a host command child has
-      // its own user for a send, a reasoned re-ask and a definition, and for nothing else. A run is not among them: the
-      // child is judged by the instructions its parent passed, and its dialog would show in a terminal the parent agent
-      // may be able to type into, so like a subagent it refuses what would need a user.
-      const hasUser = ctx.hasUI && !caller;
-      const canAsk = hasUser && !session.delegated;
+      // A subagent still returns every user choice to its caller. A host-bridge worker asks through its parent, even
+      // without a screen of its own; a caller-started session without a parent keeps the old local-UI distinction.
+      const worker = !caller && (options.worker?.() ?? false);
+      const hasUser = caller ? false : worker ? dialogs.canAsk(ctx) : ctx.hasUI;
+      const canAsk = hasUser && (!session.delegated || worker);
       const toCaller = caller ? ' Return it to the caller.' : '';
+      const cannotAskText = (subject: string, reason?: Extract<DialogResult, { kind: 'unavailable' }>['reason']) => reason === 'title-too-large'
+        ? `The dialog title for ${subject} is too large to send to the parent, so the user could not be asked. Nothing was remembered. Report it to the session that started this one.${toCaller}`
+        : worker
+          ? `The user could not be asked about ${subject} because the route or the parent's screen is unavailable, so it is refused. Nothing was remembered. Report it to the session that started this one.${toCaller}`
+          : `The user could not be asked about ${subject}, so it is refused. Nothing was remembered.${toCaller}`;
       const records = options.records;
       records?.enter(id, REQUEST_TOOL);
       try {
@@ -659,20 +632,19 @@ export function installRequest(pi: ExtensionAPI, options: {
           records?.auditor(target, failure, attempts);
           const failed = `The auditor could not judge ${subject} (${failure}).`;
           if (offDuring?.()) return { modeOff: true };
-          if (!canAsk) return { denied: `${failed} This session cannot ask the user, so it is refused. Do not repeat it.${toCaller}` };
+          if (!canAsk) return { denied: worker ? `${failed} ${cannotAskText(subject)}` : `${failed} This session cannot ask the user, so it is refused. Do not repeat it.${toCaller}` };
           if (!shared.asked) {
+            const answer = await askDialog(dialogs, ctx, {
+              dialog: 'auditor-failure', title: `監査役: 障害 (${failure})\n${heading}: ${subject}`, choices: FAILURE_CHOICES,
+            }, signal);
+            if ('cancelled' in answer) return { cancelled: true as const };
+            if ('unavailable' in answer) return { denied: `${failed} ${cannotAskText(subject, answer.reason)}` };
+            if ('deadline' in answer) return { unavailable: `${failed} The request was not decided; ask again later.` };
             shared.asked = true;
-            const asked = Date.now();
-            let choice: string | undefined;
-            try {
-              choice = await ctx.ui.select(`監査役: 障害 (${failure})\n${heading}: ${subject}`, FAILURE_CHOICES, signal ? { signal } : undefined);
-            } finally {
-              records?.dialog('auditor-failure', choice ?? 'none', Date.now() - asked, 'view');
-            }
-            if (signal?.aborted) return { cancelled: true as const };
-            shared.policy = choice === '監査役で再試行する' ? 'auditor' : choice === 'このセッションでは利用者のダイアログで受け持つ' ? 'user' : 'refuse';
-            if (offDuring?.()) return { modeOff: true };
+            shared.policy = 'chosen' in answer && answer.chosen === '監査役で再試行する' ? 'auditor'
+              : 'chosen' in answer && answer.chosen === 'このセッションでは利用者のダイアログで受け持つ' ? 'user' : 'refuse';
           }
+          if (offDuring?.()) return { modeOff: true };
           return { unavailable: `${failed} The request was not decided; ask again later.` };
         }
 
@@ -705,8 +677,9 @@ export function installRequest(pi: ExtensionAPI, options: {
             state.repeats.set(sha256, seen);
             if (seen.reported || seen.times.length < count) return '';
             seen.reported = true;
-            if (canAsk) ctx.ui.notify(`Hiraishi: 判断済みのホストの操作の定義が、${name} としてまた求められました(${minutes} 分間に ${seen.times.length} 回)。`, 'warning');
-            return ` It has been asked for again ${seen.times.length} times within ${minutes} minutes, and ${canAsk ? 'the user has been told' : 'this is recorded in the session log'}.`;
+            const shown = canAsk && !worker;
+            if (shown) ctx.ui.notify(`Hiraishi: 判断済みのホストの操作の定義が、${name} としてまた求められました(${minutes} 分間に ${seen.times.length} 回)。`, 'warning');
+            return ` It has been asked for again ${seen.times.length} times within ${minutes} minutes, and ${shown ? 'the user has been told' : 'this is recorded in the session log'}.`;
           };
           if (judged && judged.verdict !== 'unsure') {
             const told = repeated();
@@ -763,24 +736,24 @@ export function installRequest(pi: ExtensionAPI, options: {
               // Look-alike letters read as the ASCII they imitate (a host name, a flag), so their presence is said.
               ...(nonAscii.length ? [`ASCII 以外の文字: ${nonAscii.length} 個（最初は ${firstNonAscii} 行目）`] : []),
             ].join('\n');
-            let answer: UserAnswer;
-            // Reading the script and coming back is not an answer: the dialog opens again, under the same deadline.
-            for (;;) {
-              answer = await askByDeadline(ctx, title, DEFINE_CHOICES, deadline, signal, records, 'operation-define');
-              if (!('chosen' in answer) || answer.chosen !== READ_SCRIPT) break;
-              answer = await waitByDeadline(closing => readScript(ctx, name, definition.script, closing), deadline, signal, records, 'operation-script', 'read');
-              if (!('chosen' in answer)) break;
-            }
+            const answer = await askDialog(dialogs, ctx, {
+              dialog: 'operation-define', title, choices: DEFINE_CHOICES,
+              continuation: {
+                trigger: READ_SCRIPT, dialog: 'operation-script', title: `ホストの操作 ${name} のスクリプト`,
+                choices: [BACK], back: BACK, script: definition.script,
+              },
+            }, signal, deadline);
             if ('cancelled' in answer) throw new Error('Hiraishi request cancelled');
             if ('deadline' in answer) return done('denied', deadlineText(deadlineMs, 'nothing was defined'), 'deadline', stage, 'user');
-            if (answer.chosen === DEFINE) return admit(stage, 'user');
+            if ('unavailable' in answer) return done('denied', cannotAskText(`the definition ${name}`, answer.reason), 'user-required', stage, 'rules');
+            if ('chosen' in answer && answer.chosen === DEFINE) return admit(stage, 'user');
             // Closing the dialog decides nothing to remember: only the refusal itself is the user's answer to the text.
-            if (answer.chosen !== DEFINE_CHOICES[0]) return done('denied', `The user closed the dialog without deciding on the definition ${name}. Nothing was defined.`, 'dismissed', stage, 'user');
+            if ('closed' in answer || answer.chosen !== DEFINE_CHOICES[0]) return done('denied', `The user closed the dialog without deciding on the definition ${name}. Nothing was defined.`, 'dismissed', stage, 'user');
             remember('user');
             state.refusedScripts.add(scriptDigest(definition.script));
             return done('denied', `The user refused the definition ${name}. Do not define it again in this session.`, 'define-denied', stage, 'user');
           };
-          const cannotAsk = `The definition ${name} needs the user's decision, and this session cannot ask for one.${toCaller} Nothing was defined.`;
+          const cannotAsk = worker ? cannotAskText(`the definition ${name}`) : `The definition ${name} needs the user's decision, and this session cannot ask for one.${toCaller} Nothing was defined.`;
           if (shared.policy === 'refuse')
             return done('denied', `The auditor is not asked in this session, so the definition ${name} is refused. Do not repeat it.`, 'auditor-failure', 'auditor', 'rules');
           const scriptRefused = state.refusedScripts.has(scriptDigest(definition.script));
@@ -799,7 +772,7 @@ export function installRequest(pi: ExtensionAPI, options: {
             const why = scriptRefused ? 'The user refused a definition with this script in this session, so'
               : parentRefused ? 'The session that started this one refused this definition, so the auditor alone cannot admit it here, and'
               : 'The auditor was unsure about this definition earlier in this session, so it is not asked again and';
-            return done('denied', `${why} the definition ${name} needs the user's decision, which this session cannot ask for.${toCaller}${told} Nothing was defined.`,
+            return done('denied', worker ? `${cannotAskText(`the definition ${name}`)}${told}` : `${why} the definition ${name} needs the user's decision, which this session cannot ask for.${toCaller}${told} Nothing was defined.`,
               told ? 'repeated-refused' : 'user-required', 'rules', 'rules');
           }
           const answer = await askSessionAuditor(DEFINITION_INSTRUCTIONS, {
@@ -819,7 +792,7 @@ export function installRequest(pi: ExtensionAPI, options: {
             return done('denied', `The auditor refused the definition ${name}.${findings.length ? ` Its findings: ${findings.join(' / ')}` : ''} Change the definition and define it again; the same text is refused again.`, 'define-denied', 'auditor', 'auditor');
           }
           remember('unsure', answer.findings);
-          return hasUser ? byUser('auditor', answer.findings) : done('denied', `The auditor was unsure about the definition ${name}, and this session cannot ask the user, so it is refused.${toCaller}`, 'user-required', 'auditor', 'rules');
+          return hasUser ? byUser('auditor', answer.findings) : done('denied', worker ? cannotAskText(`the definition ${name}`) : `The auditor was unsure about the definition ${name}, and this session cannot ask the user, so it is refused.${toCaller}`, 'user-required', 'auditor', 'rules');
         };
         // A run of a host operation from the dictionary. The auditor judges it against the user's instructions alone: the
         // reason and the conversation never reach it, and the values the agent chose are data it checks.
@@ -964,27 +937,25 @@ export function installRequest(pi: ExtensionAPI, options: {
               ...(findings.length ? [heading, ...findings.slice(0, 5).map(finding => `- ${recordText(finding, 200)}`)] : []),
               `理由: ${recordText(reason, 300)}`, `スクリプト: ${reviewed.script.split('\n').length} 行、sha256 ${reviewed.sha256}（「${READ_SCRIPT}」で全文）`,
             ].join('\n');
-            let answer: UserAnswer;
-            // The user may never have read this script: the auditor alone may have admitted it. Reading it is not an answer.
-            for (;;) {
-              if (offDuringRun()) return modeOff();
-              answer = await askByDeadline(ctx, title, RUN_CHOICES, deadline, signal, records, 'operation-run');
-              if (!('chosen' in answer) || answer.chosen !== READ_SCRIPT) break;
-              if (offDuringRun()) return modeOff();
-              answer = await waitByDeadline(closing => readScript(ctx, name, reviewed.script, closing), deadline, signal, records, 'operation-script', 'read');
-              if (!('chosen' in answer)) break;
-            }
+            if (offDuringRun()) return modeOff();
+            const answer = await askDialog(dialogs, ctx, {
+              dialog: 'operation-run', title, choices: RUN_CHOICES,
+              continuation: {
+                trigger: READ_SCRIPT, dialog: 'operation-script', title: `ホストの操作 ${name} のスクリプト`,
+                choices: [BACK], back: BACK, script: reviewed.script,
+              },
+            }, signal, deadline, offDuringRun);
+            if (offDuringRun()) return modeOff();
             if ('cancelled' in answer) throw new Error('Hiraishi request cancelled');
             if ('deadline' in answer) return done('denied', deadlineText(deadlineMs, 'nothing ran'), 'deadline', stage, 'user');
-            if (answer.chosen === RUN) return execute(stage, 'user');
-            if (answer.chosen !== RUN_CHOICES[0]) return done('denied', `The user closed the dialog without deciding on the run of ${name}. Nothing ran.`, 'dismissed', stage, 'user');
+            if ('unavailable' in answer) return done('denied', cannotAskText(`the run of ${name}`, answer.reason), 'user-required', stage, 'rules');
+            if ('chosen' in answer && answer.chosen === RUN) return execute(stage, 'user');
+            if ('closed' in answer || answer.chosen !== RUN_CHOICES[0]) return done('denied', `The user closed the dialog without deciding on the run of ${name}. Nothing ran.`, 'dismissed', stage, 'user');
             shared.refusedRuns.add(runKey);
             return done('denied', `The user refused this run of ${name}. Nothing ran. Do not ask for it again unless the user asks for it.`, 'run-denied', stage, 'user');
           };
           const unsure = (stage: Stage, why: string) => {
-            // A subagent's doubt is returned to its caller, which may still ask its user: it bars the subagent, not the caller.
-            state.refusedRuns.add(runKey);
-            return done('denied', `${why} It is not clear that the user's instructions include this run, and this session cannot ask the user, so it is refused. Nothing ran.${toCaller}${session.delegated && !caller ? ' Report it to the session that started this one; do not ask for it again here.' : ''}`, 'user-required', stage, 'rules');
+            return done('denied', worker ? `${why} ${cannotAskText(`the run of ${name}`)} Nothing ran.` : `${why} It is not clear that the user's instructions include this run, and this session cannot ask the user, so it is refused. Nothing ran.${toCaller}${session.delegated && !caller ? ' Report it to the session that started this one; do not ask for it again here.' : ''}`, 'user-required', stage, 'rules');
           };
 
           if (shared.refusedRuns.has(runKey) || state.refusedRuns.has(runKey))
@@ -994,6 +965,8 @@ export function installRequest(pi: ExtensionAPI, options: {
           if (shared.policy === 'user') return canAsk ? byUser('user', []) : unsure('user', 'The auditor does not decide runs in this session.');
           // Nothing the user typed can ask for the run, so there is nothing for the auditor to weigh.
           if (!held.items.length) return canAsk ? byUser('rules', ['このセッションには利用者の指示の記録がない（監査役には聞いていない）'], undefined, [], '判断の材料:') : unsure('rules', 'This session holds no instruction from the user.');
+          const previous = shared.unsureRuns.get(runKey);
+          if (previous) return canAsk ? byUser('auditor', previous) : unsure('auditor', 'The auditor was unsure about this run.');
           const answer = await askSessionAuditor(RUN_INSTRUCTIONS, {
             request: 'run', name, description: reviewed.description, script: reviewed.script,
             args: Object.fromEntries(Object.entries(args).map(([arg, value]) => [arg, { type: reviewed.args[arg], value }])),
@@ -1016,6 +989,7 @@ export function installRequest(pi: ExtensionAPI, options: {
           }
           // An allow that cites no instruction the user typed is not one: it goes where an unsure answer goes.
           const doubts = answer.decision === 'allow' ? ['監査役が許可したが、根拠の指示を記録の中から引けなかった', ...findings] : findings;
+          shared.unsureRuns.set(runKey, doubts);
           return canAsk ? byUser('auditor', doubts, instruction) : unsure('auditor', 'The auditor was unsure about this run.');
         };
         if (command.kind === 'invalid') {
@@ -1079,16 +1053,19 @@ export function installRequest(pi: ExtensionAPI, options: {
         // The user decides an effect: allow makes the grant, and a refusal is remembered for the session.
         const userDecides = async (stage: Stage) => {
           if (offDuringRequest()) return modeOff();
-          // A send reaches this session's own user even in a host command child: that user is the one who answers here.
-          const answer = await askByDeadline(ctx, dialogTitle(effect, host, session, reason), effect === 'send' ? SEND_CHOICES : GET_CHOICES,
-            deadline, signal, records, effect === 'send' ? 'network-send' : 'network-get');
+          const answer = await askDialog(dialogs, ctx, {
+            dialog: effect === 'send' ? 'network-send' : 'network-get', title: dialogTitle(effect, host, session, reason),
+            choices: effect === 'send' ? SEND_CHOICES : GET_CHOICES,
+          }, signal, deadline);
           if ('cancelled' in answer) throw new Error('Hiraishi request cancelled');
           if ('deadline' in answer) return deny(deadlineText(deadlineMs), 'deadline', stage, 'user');
-          if (answer.chosen === ALLOW) return grant(stage, 'user');
+          if ('unavailable' in answer) return deny(cannotAskText(effectText(effect, host), answer.reason), 'user-required', stage, 'rules');
+          if ('chosen' in answer && answer.chosen === ALLOW) return grant(stage, 'user');
+          const choice = 'chosen' in answer ? answer.chosen : '';
           // A refusal is remembered by the session and handed to the runner, in every mode. A send can be refused for the
           // methods that change the remote only, which keeps reads to the same host open; closing the dialog without
           // choosing is that refusal too, because it was not a refusal of the destination.
-          if (effect === 'send' && answer.chosen !== DENY_HOST) {
+          if (effect === 'send' && choice !== DENY_HOST) {
             session.denyNetworkSend(host);
             return deny(`The user refused sending to https://${host}/ in this session. GET and HEAD to it stay admitted; do not ask to send to it again, and do not repeat the method that was refused.`, 'user-denied-send', 'user', 'user');
           }
@@ -1106,19 +1083,19 @@ export function installRequest(pi: ExtensionAPI, options: {
             return deny(`https://${host}/: ${networkDenialActions[verdict.code]}`, verdict.code, remembered ? 'user' : 'rules', remembered ? 'user' : 'rules');
           }
           // A destination the parent's user refused is bounced once here too, so a send cannot be the way around the
-          // refusal the parent's user made: the reasoned re-ask is this session's user's decision.
+          // original refusal. A reasoned retry requires a user decision.
           if (verdict.code === 'inherited') {
             // Only a user reopens what a user refused, and a subagent has none: no bounce, no second try.
             if (caller) return deny(`Sending to https://${host}/ was refused by the caller's user; only that user can reopen it.${toCaller} Nothing was sent.`, 'user-required', 'user', 'rules');
             if (!state.bounced.has(host)) {
               state.bounced.add(host);
-              return deny(`Sending to https://${host}/ was refused by the user in the session that started this one. If it is still needed, ask again with a reason: this session's user decides that request.`, 'inherited', 'user', 'rules');
+              return deny(`Sending to https://${host}/ was refused by the user in the session that started this one. If it is still needed, ask again with a reason: the user decides that request.`, 'inherited', 'user', 'rules');
             }
             if (!reason.trim())
               return deny(`Sending to https://${host}/ was refused by the parent's user. Ask again with a reason if it is still needed.`, 'inherited', 'user', 'rules');
           }
           if (!hasUser)
-            return deny(`Sending to https://${host}/ needs the user's decision, and this session cannot ask for one.${toCaller} Nothing was sent.`, 'user-required', 'user', 'rules');
+            return deny(worker ? cannotAskText(`sending to https://${host}/`) : `Sending to https://${host}/ needs the user's decision, and this session cannot ask for one.${toCaller} Nothing was sent.`, 'user-required', 'user', 'rules');
           return userDecides('user');
         }
 
@@ -1126,18 +1103,17 @@ export function installRequest(pi: ExtensionAPI, options: {
         if (!verdict.allow && verdict.code === 'user-denied')
           return deny(`The user already refused GET https://${host}/ in this session. It is refused without asking again.${marker ? ` ${markerText(marker.kind)}` : ''}`, 'user-denied', 'user', 'user');
 
-        // A destination the parent's user refused: the first request is bounced, a reasoned one this session's user
-        // decides. The auditor is never asked for it, and a grant made here opens it from then on.
+        // A reasoned retry after an inherited refusal must never go to the auditor.
         if (!verdict.allow && verdict.code === 'inherited') {
           if (caller) return deny(`GET https://${host}/ was refused by the caller's user; only that user can reopen it.${toCaller} Nothing was sent.`, 'user-required', 'user', 'rules');
           if (!state.bounced.has(host)) {
             state.bounced.add(host);
-            return deny(`GET https://${host}/ was refused by the user in the session that started this one. If it is still needed, ask again with a reason: this session's user decides that request.${marker ? ` ${markerText(marker.kind)}` : ''}`, 'inherited', 'user', 'rules');
+            return deny(`GET https://${host}/ was refused by the user in the session that started this one. If it is still needed, ask again with a reason: the user decides that request.${marker ? ` ${markerText(marker.kind)}` : ''}`, 'inherited', 'user', 'rules');
           }
           if (!reason.trim())
             return deny(`GET https://${host}/ was refused by the parent's user. Ask again with a reason if it is still needed.${marker ? ` ${markerText(marker.kind)}` : ''}`, 'inherited', 'user', 'rules');
           if (!hasUser)
-            return deny(`GET https://${host}/ needs the user's decision, and this session cannot ask for one.${toCaller} Nothing was sent.`, 'user-required', 'user', 'rules');
+            return deny(worker ? cannotAskText(`GET https://${host}/`) : `GET https://${host}/ needs the user's decision, and this session cannot ask for one.${toCaller} Nothing was sent.`, 'user-required', 'user', 'rules');
           return userDecides('user');
         }
 
@@ -1155,7 +1131,7 @@ export function installRequest(pi: ExtensionAPI, options: {
           else if (shared.policy === 'user')
             outcome = canAsk
               ? await userDecides('user')
-              : userRequired('user', `GET https://${host}/ needs the user's decision, and this session cannot ask for one.${toCaller} Nothing was sent.`);
+              : userRequired('user', worker ? cannotAskText(`GET https://${host}/`) : `GET https://${host}/ needs the user's decision, and this session cannot ask for one.${toCaller} Nothing was sent.`);
           else {
             const payload = { request: 'get', host, workspace: basename(session.cwd), granted: [...new Set(session.activeGrants().filter(entry => entry.effect === 'get').map(entry => entry.host))] };
             const answer = await askSessionAuditor(NETWORK_INSTRUCTIONS, payload);
@@ -1173,7 +1149,7 @@ export function installRequest(pi: ExtensionAPI, options: {
             else if (answer.decision === 'deny') outcome = deny(`The auditor refused GET https://${host}/. Do not repeat the same request; choose another way or ask the user.`, 'auditor-denied', 'auditor', 'auditor');
             else outcome = canAsk
               ? await userDecides('auditor')
-              : userRequired('auditor', `The auditor was unsure about GET https://${host}/, and this session cannot ask the user, so it is refused.${toCaller}`);
+              : userRequired('auditor', worker ? cannotAskText(`GET https://${host}/`) : `The auditor was unsure about GET https://${host}/, and this session cannot ask the user, so it is refused.${toCaller}`);
           }
           return note ? withNote(outcome, note) : outcome;
         };
@@ -1218,16 +1194,17 @@ export function installRequest(pi: ExtensionAPI, options: {
           const title = `通信: GET https://${host}/ の延長（+${extendMinutes}分、今の期限 ${row ? new Date(row.expiresAt).toISOString() : 'なし'}）\n場所: ${session.cwd}\n理由: ${recordText(reason, 300)}`;
           const byUser = async (stage: Stage) => {
             if (offDuringRequest()) return off();
-            const answer = await askByDeadline(ctx, title, EXTEND_CHOICES, deadline, signal, records, 'network-extend');
+            const answer = await askDialog(dialogs, ctx, { dialog: 'network-extend', title, choices: EXTEND_CHOICES }, signal, deadline);
             if ('cancelled' in answer) throw new Error('Hiraishi request cancelled');
             if ('deadline' in answer) return refuse(deadlineText(deadlineMs), 'deadline', stage, 'user');
-            if (answer.chosen === EXTEND) return apply(stage, 'user');
+            if ('unavailable' in answer) return refuse(cannotAskText(`extending GET https://${host}/`, answer.reason), 'user-required', stage, 'rules');
+            if ('chosen' in answer && answer.chosen === EXTEND) return apply(stage, 'user');
             return refuse(`The user refused extending GET https://${host}/ in this session. The grant keeps its expiry; do not ask to extend it again.`, 'extend-denied', stage, 'user');
           };
           if (shared.policy === 'refuse')
             return refuse(`The auditor is not asked in this session, so extending GET https://${host}/ is refused. The grant keeps its expiry. Do not repeat it.`, 'auditor-failure', 'auditor', 'rules');
           if (shared.policy === 'user')
-            return canAsk ? byUser('user') : refuse(`Extending GET https://${host}/ needs the user's decision, and this session cannot ask for one. The grant keeps its expiry.`, 'user-required', 'user', 'rules');
+            return canAsk ? byUser('user') : refuse(worker ? cannotAskText(`extending GET https://${host}/`) : `Extending GET https://${host}/ needs the user's decision, and this session cannot ask for one. The grant keeps its expiry.`, 'user-required', 'user', 'rules');
           const answer = await askSessionAuditor(NETWORK_INSTRUCTIONS, {
             request: 'extend', host, workspace: basename(session.cwd), minutes: extendMinutes, claim,
             use: useOf(state, host), expiresAt: row ? new Date(row.expiresAt).toISOString() : null,
@@ -1244,7 +1221,7 @@ export function installRequest(pi: ExtensionAPI, options: {
           if (answer.decision === 'allow') return apply('auditor', 'auditor');
           if (answer.decision === 'deny')
             return refuse(`The auditor refused extending GET https://${host}/: the reason did not match this session's record. The grant keeps its expiry and no new grant was made. Do not repeat the same request.`, 'extend-denied', 'auditor', 'auditor');
-          return canAsk ? byUser('auditor') : refuse(`The auditor was unsure about extending GET https://${host}/, and this session cannot ask the user, so it is refused. The grant keeps its expiry.`, 'user-required', 'auditor', 'rules');
+          return canAsk ? byUser('auditor') : refuse(worker ? cannotAskText(`extending GET https://${host}/`) : `The auditor was unsure about extending GET https://${host}/, and this session cannot ask the user, so it is refused. The grant keeps its expiry.`, 'user-required', 'auditor', 'rules');
         }
 
         // A marker that raises the destinations the auditor may admit, after they are used up. The add answers this get:
@@ -1286,16 +1263,17 @@ export function installRequest(pi: ExtensionAPI, options: {
             `作業ディレクトリ: ${workspace}`, `理由: ${recordText(reason, 300)}`].join('\n');
           const byUser = async (stage: Stage) => {
             if (offDuringRequest()) return off();
-            const answer = await askByDeadline(ctx, title, QUOTA_CHOICES, deadline, signal, records, 'network-quota');
+            const answer = await askDialog(dialogs, ctx, { dialog: 'network-quota', title, choices: QUOTA_CHOICES }, signal, deadline);
             if ('cancelled' in answer) throw new Error('Hiraishi request cancelled');
             if ('deadline' in answer) return refuse(deadlineText(deadlineMs), 'deadline', stage, 'user');
-            if (answer.chosen === ADD_HOSTS) return apply(stage, 'user');
+            if ('unavailable' in answer) return refuse(cannotAskText(`adding ${addHosts} destinations`, answer.reason), 'user-required', stage, 'rules');
+            if ('chosen' in answer && answer.chosen === ADD_HOSTS) return apply(stage, 'user');
             return refuse(`The user refused adding ${addHosts} destinations in this session. The quota stays at ${shared.quota.limit}, and this destination is refused. Do not ask again.`, 'quota-denied', stage, 'user');
           };
           if (shared.policy === 'refuse')
             return refuse(`The auditor is not asked in this session, so adding destinations is refused. The quota stays at ${shared.quota.limit}. Do not repeat it.`, 'auditor-failure', 'auditor', 'rules');
           if (shared.policy === 'user')
-            return canAsk ? byUser('user') : refuse(`Adding destinations needs the user's decision, and this session cannot ask for one. The destination is refused.`, 'user-required', 'user', 'rules');
+            return canAsk ? byUser('user') : refuse(worker ? cannotAskText(`adding ${addHosts} destinations`) : `Adding destinations needs the user's decision, and this session cannot ask for one. The destination is refused.`, 'user-required', 'user', 'rules');
           const answer = await askSessionAuditor(NETWORK_INSTRUCTIONS, {
             request: 'quota', workspace, requested: addHosts, remaining: shared.quota.limit - shared.quota.hosts.size,
             granted: [...shared.quota.hosts], claim,
@@ -1313,7 +1291,7 @@ export function installRequest(pi: ExtensionAPI, options: {
           if (answer.decision === 'allow') return apply('auditor', 'auditor');
           if (answer.decision === 'deny')
             return refuse(`The auditor refused adding ${addHosts} destinations: the reason did not match this session's record. The quota stays at ${shared.quota.limit}, and this destination is refused. Do not repeat the same request.`, 'quota-denied', 'auditor', 'auditor');
-          return canAsk ? byUser('auditor') : refuse(`The auditor was unsure about adding ${addHosts} destinations, and this session cannot ask the user, so the destination is refused.`, 'user-required', 'auditor', 'rules');
+          return canAsk ? byUser('auditor') : refuse(worker ? cannotAskText(`adding ${addHosts} destinations`) : `The auditor was unsure about adding ${addHosts} destinations, and this session cannot ask the user, so the destination is refused.`, 'user-required', 'auditor', 'rules');
         }
 
         if (verdict.allow) return admitted(verdict);

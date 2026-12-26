@@ -1,13 +1,17 @@
-import { randomBytes } from 'node:crypto';
+import { randomBytes, randomUUID } from 'node:crypto';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { connect as connectSocket, createServer, type Server, type Socket } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { parseInstructionSet, type InstructionSet } from './instructions.ts';
 import { validRouteSocket } from './policy.ts';
+import {
+  DIALOG_LINE_BYTES, DIALOG_CHOICE_CHARACTERS, DIALOG_PENDING_LIMIT, dialogView, dialogQuestionError, type DialogEvents, type DialogQuestion, type DialogResult,
+  type PendingDialog, type RemoteDialog,
+} from './dialogs.ts';
 
 /** One line is at most 256 KiB on both sides; a line that grows past it ends the connection. */
-export const ROUTE_LINE_BYTES = 256 * 1024;
+export const ROUTE_LINE_BYTES = DIALOG_LINE_BYTES;
 /** The server drops a connection that does not say hello within this long. */
 export const HELLO_TIMEOUT_MS = 5_000;
 /** The client treats a route whose first state does not arrive within this long as absent. */
@@ -15,16 +19,35 @@ export const FIRST_STATE_TIMEOUT_MS = 3_000;
 const ROUTE_RETRY_DELAY_MS = 100;
 const ROUTE_RETRY_LIMIT = 3;
 
-/** The state the parent holds and sends whole on every change: its off count, pending input flag and instructions. */
-export interface RouteState { off: boolean; stops: number; pending: boolean; instructions: InstructionSet }
+/** The one replacement shared by tool results and relayed dialog text. */
+export const redactRouteTokens = (text: string, tokens: Iterable<string>): string => {
+  let out = text;
+  for (const token of tokens) if (token) out = out.split(token).join('[redacted]');
+  return out;
+};
+
+export interface RouteState { off: boolean; stops: number; pending: boolean; instructions: InstructionSet; hasUI: boolean }
 
 /** The route a child receives in `{grants}`: where to connect, and the token that names it. */
 export interface RouteAddress { socket: string; token: string }
 
 export interface RouteWorker { name: string; status: 'unconnected' | 'connected' | 'disconnected' }
+interface Connection { answered: Set<string>; failed: boolean; name: string; offStops: number; peer: RemoteDialog['peer']; pending: Set<string> }
 
-interface ServerConnection { name: string; offStops: number; failed: boolean }
-
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const object = (value: unknown): value is Record<string, unknown> => !!value && typeof value === 'object' && !Array.isArray(value);
+const keysOnly = (value: Record<string, unknown>, keys: readonly string[]) => Object.keys(value).every(key => keys.includes(key));
+function parseAsk(value: unknown): { id: string; question: DialogQuestion } | undefined {
+  if (!object(value) || !keysOnly(value, ['type', 'id', 'dialog', 'title', 'choices', 'continuation']) || value.type !== 'ask' ||
+      typeof value.id !== 'string' || !UUID.test(value.id)) return undefined;
+  const question = { dialog: value.dialog, title: value.title, choices: value.choices, ...(value.continuation !== undefined ? { continuation: value.continuation } : {}) };
+  return dialogQuestionError(question) ? undefined : { id: value.id, question: question as DialogQuestion };
+}
+function parseCancel(value: unknown): { id: string; reason: 'deadline' | 'cancelled' } | undefined {
+  if (!object(value) || !keysOnly(value, ['type', 'id', 'reason']) || value.type !== 'cancel' || typeof value.id !== 'string' || !UUID.test(value.id) ||
+      value.reason !== 'deadline' && value.reason !== 'cancelled') return undefined;
+  return { id: value.id, reason: value.reason };
+}
 // Lines are split on the byte 0x0a, which never appears inside a multi-byte UTF-8 character, so buffering bytes and
 // decoding one whole line at a time keeps a character that arrives split across receives intact.
 class LineBuffer {
@@ -46,43 +69,54 @@ class LineBuffer {
   }
 }
 
-const stateLine = (state: RouteState) => `${JSON.stringify({ type: 'state', off: state.off, stops: state.stops, pending: state.pending, instructions: state.instructions })}\n`;
+const stateLine = (state: RouteState) => `${JSON.stringify({ type: 'state', off: state.off, stops: state.stops, pending: state.pending, instructions: state.instructions, hasUI: state.hasUI })}\n`;
 
 function parseState(value: unknown): RouteState {
   const fail = (): never => { throw new Error('Invalid route state'); };
   if (!value || typeof value !== 'object' || Array.isArray(value)) fail();
   const record = value as Record<string, unknown>;
-  if (Object.keys(record).some(key => !['type', 'off', 'stops', 'pending', 'instructions'].includes(key)) || record.type !== 'state' || typeof record.off !== 'boolean' ||
-      typeof record.stops !== 'number' || !Number.isInteger(record.stops) || record.stops < 0 || typeof record.pending !== 'boolean') fail();
-  return { off: record.off as boolean, stops: record.stops as number, pending: record.pending as boolean, instructions: parseInstructionSet(record.instructions) };
+  if (Object.keys(record).some(key => !['type', 'off', 'stops', 'pending', 'instructions', 'hasUI'].includes(key)) || record.type !== 'state' || typeof record.off !== 'boolean' ||
+      typeof record.stops !== 'number' || !Number.isInteger(record.stops) || record.stops < 0 || typeof record.hasUI !== 'boolean' || typeof record.pending !== 'boolean') fail();
+  return { off: record.off as boolean, stops: record.stops as number, pending: record.pending as boolean, instructions: parseInstructionSet(record.instructions), hasUI: record.hasUI as boolean };
 }
 
 export interface RouteServerEvents {
   onConnect?: (name: string) => void;
-  onDisconnect?: (name: string) => void;
+  onDisconnect?: (name: string, peer?: RemoteDialog['peer']) => void;
   /** A state with off: true and a new off count finished writing on this connection; the child need not have read it. */
   onOffSent?: (name: string) => void;
   /** A send failed; the connection was destroyed and this is the only notification for it. */
   onSendFailed?: (name: string) => void;
+  onAsk?: (dialog: RemoteDialog) => void;
+  onCancel?: (peer: RemoteDialog['peer'], id: string, reason: 'deadline' | 'cancelled' | 'unavailable') => void;
 }
 
 /**
  * The parent side of the route: one Unix socket in a 0700 directory under the temporary directory, one token per
- * child. Nothing here decides anything about permissions; it carries the parent's off and instructions to the children
- * this session started, and nothing else travels on it.
+ * child. Nothing here decides anything about permissions; it carries the parent's off, instructions and dialog relay
+ * to the children this session started, and nothing else travels on it.
  */
 export class RouteServer {
   private server: Server | undefined;
   private directory: string | undefined;
   private listening: Promise<string | undefined> | undefined;
   private ended = false;
-  private tokens = new Map<string, { name: string; socket: Socket | undefined; everConnected: boolean; launchFailed: boolean; onConnected?: () => void }>();
-  private connections = new Map<Socket, ServerConnection>();
-  private held: RouteState = { off: false, stops: 0, pending: false, instructions: { items: [], omitted: 0 } };
+  private tokens = new Map<string, { name: string; cwd: string; socket: Socket | undefined; everConnected: boolean; launchFailed: boolean; onConnected?: () => void }>();
+  private readonly issuedTokens: Set<string>;
+  private connections = new Map<Socket, Connection>();
+  private pendingDialogs = new Map<string, RemoteDialog>();
+  private held: RouteState = { pending: false, off: false, stops: 0, instructions: { items: [], omitted: 0 }, hasUI: false };
   private line = stateLine(this.held);
   private readonly events: RouteServerEvents;
+  private readonly receivedToken: () => string | undefined;
 
-  constructor(events: RouteServerEvents = {}) { this.events = events; }
+  constructor(events: RouteServerEvents = {}, receivedToken: () => string | undefined = () => undefined, issuedTokens = new Set<string>()) {
+    this.issuedTokens = issuedTokens;
+    this.events = events;
+    this.receivedToken = receivedToken;
+  }
+
+  redact(text: string): string { return redactRouteTokens(text, [...this.issuedTokens, this.receivedToken() ?? '']); }
 
   /** Whether close() has run: an issue that resolves undefined because of it means the session ended, not that no
    * route could be created. */
@@ -92,12 +126,13 @@ export class RouteServer {
    * Issue a token bound to a child's name, once the socket is listening. Resolves undefined when no route can be
    * created: a route that fails is not an error the child pays for — the child starts without one.
    */
-  async issue(name: string, onConnected?: () => void): Promise<RouteAddress | undefined> {
+  async issue(name: string, cwd: string, onConnected?: () => void): Promise<RouteAddress | undefined> {
     if (this.ended) return undefined;
     const socket = await this.listen();
     if (socket === undefined || this.ended) return undefined;
     const token = randomBytes(32).toString('hex');
-    this.tokens.set(token, { name, socket: undefined, everConnected: false, launchFailed: false, ...(onConnected ? { onConnected } : {}) });
+    this.issuedTokens.add(token);
+    this.tokens.set(token, { name, cwd, socket: undefined, everConnected: false, launchFailed: false, ...(onConnected ? { onConnected } : {}) });
     return { socket, token };
   }
 
@@ -185,8 +220,12 @@ export class RouteServer {
   /** End the route: close every connection, discard every token and remove the directory. */
   close(): void {
     this.ended = true;
-    for (const socket of this.connections.keys()) socket.destroy();
+    for (const [socket, connection] of this.connections) {
+      socket.destroy();
+      for (const id of connection.pending) this.events.onCancel?.(connection.peer, id, 'unavailable');
+    }
     this.connections.clear();
+    this.pendingDialogs.clear();
     this.tokens.clear();
     this.server?.close();
     this.server = undefined;
@@ -194,18 +233,18 @@ export class RouteServer {
       try { rmSync(this.directory, { recursive: true, force: true }); this.directory = undefined; } catch { /* the rest of the session stop must still run */ }
     }
     this.listening = undefined;
-    this.held = { off: false, stops: 0, pending: false, instructions: { items: [], omitted: 0 } };
+    this.held = { off: false, stops: 0, pending: false, instructions: { items: [], omitted: 0 }, hasUI: false };
     this.line = stateLine(this.held);
   }
 
-  private fail(socket: Socket, connection: ServerConnection): void {
+  private fail(socket: Socket, connection: Connection): void {
     if (this.ended || connection.failed) return;
     connection.failed = true;
     socket.destroy();
     try { this.events.onSendFailed?.(connection.name); } catch {}
   }
 
-  private deliver(socket: Socket, connection: ServerConnection): void {
+  private deliver(socket: Socket, connection: Connection): void {
     if (this.ended || connection.failed) return;
     if (socket.destroyed || !socket.writable) { this.fail(socket, connection); return; }
     const line = this.line;
@@ -222,6 +261,48 @@ export class RouteServer {
     } catch { this.fail(socket, connection); }
   }
 
+  // Choices stay identical on the wire, so a token in one is a shape violation, not text to replace.
+  private choiceHasToken(question: DialogQuestion): boolean {
+    const continuation = question.continuation;
+    return [...question.choices, ...(continuation ? [continuation.trigger, continuation.back, ...continuation.choices] : [])]
+      .some(choice => this.redact(choice) !== choice);
+  }
+
+  private dialogHandle(socket: Socket, connection: Connection, id: string, question: DialogQuestion): RemoteDialog {
+    const active = () => this.pendingDialogs.get(id) === handle;
+    let choices = question.choices;
+    let shownView = -1;
+    const send = (message: Record<string, unknown>) => {
+      if (!active()) return;
+      try { socket.write(`${JSON.stringify(message)}\n`); }
+      catch { socket.destroy(); }
+    };
+    const handle: RemoteDialog = {
+      peer: connection.peer, id, question,
+      redact: text => this.redact(text),
+      shown: shown => {
+        choices = dialogView(question, shown.view)?.choices ?? [];
+        shownView = shown.view;
+        send({ type: 'shown', id, ...shown });
+      },
+      record: record => send({ type: 'record', id, ...record }),
+      answer: result => {
+        if (!active()) return;
+        let answer = result;
+        if (answer.kind === 'chosen' && (shownView < 0 || !choices.includes(answer.choice))) answer = { kind: 'unavailable', reason: 'ui' };
+        send({
+          type: 'answer', id, result: answer.kind,
+          ...(answer.kind === 'chosen' ? { choice: answer.choice } : {}),
+        });
+        this.pendingDialogs.delete(id);
+        connection.pending.delete(id);
+        connection.answered.add(id);
+        if (connection.answered.size > 64) connection.answered.delete(connection.answered.values().next().value!);
+      },
+    };
+    return handle;
+  }
+
   private accept(socket: Socket): void {
     socket.unref();
     const lines = new LineBuffer();
@@ -233,10 +314,33 @@ export class RouteServer {
       const received = lines.feed(chunk);
       if (!received) { socket.destroy(); return; }
       for (const line of received) {
-        // After hello, any line from the child is a protocol violation: this unit has nothing to receive.
-        if (token !== undefined) { socket.destroy(); return; }
         let message: unknown;
         try { message = JSON.parse(line.toString('utf8')); } catch { socket.destroy(); return; }
+        if (token !== undefined) {
+          const connection = this.connections.get(socket);
+          if (!connection) { socket.destroy(); return; }
+          if (object(message) && message.type === 'ask') {
+            const asked = parseAsk(message);
+            if (!asked || this.choiceHasToken(asked.question) || connection.answered.has(asked.id) || this.pendingDialogs.has(asked.id) || connection.pending.size >= DIALOG_PENDING_LIMIT) { socket.destroy(); return; }
+            const handle = this.dialogHandle(socket, connection, asked.id, asked.question);
+            this.pendingDialogs.set(asked.id, handle);
+            connection.pending.add(asked.id);
+            if (this.events.onAsk) this.events.onAsk(handle);
+            else handle.answer({ kind: 'unavailable', reason: 'route' });
+            continue;
+          }
+          if (object(message) && message.type === 'cancel') {
+            const cancelled = parseCancel(message);
+            if (cancelled && connection.answered.delete(cancelled.id)) continue;
+            if (!cancelled || !connection.pending.has(cancelled.id)) { socket.destroy(); return; }
+            this.pendingDialogs.delete(cancelled.id);
+            connection.pending.delete(cancelled.id);
+            this.events.onCancel?.(connection.peer, cancelled.id, cancelled.reason);
+            continue;
+          }
+          socket.destroy();
+          return;
+        }
         const hello = message as Record<string, unknown> | null;
         if (!hello || typeof hello !== 'object' || Array.isArray(hello) || hello.type !== 'hello' || typeof hello.token !== 'string' ||
             Object.keys(hello).some(key => key !== 'type' && key !== 'token')) { socket.destroy(); return; }
@@ -248,7 +352,9 @@ export class RouteServer {
         row.everConnected = true;
         row.socket = socket;
         clearTimeout(timer);
-        const connection = { name: row.name, offStops: -1, failed: false };
+        const connection: Connection = {
+          name: row.name, offStops: -1, peer: { name: row.name, cwd: row.cwd }, failed: false, answered: new Set(), pending: new Set(),
+        };
         this.connections.set(socket, connection);
         row.onConnected?.();
         this.events.onConnect?.(row.name);
@@ -257,12 +363,17 @@ export class RouteServer {
     });
     socket.on('close', () => {
       clearTimeout(timer);
+      const connection = this.connections.get(socket);
+      if (connection) {
+        for (const id of connection.pending) this.pendingDialogs.delete(id);
+        connection.pending.clear();
+      }
       if (token === undefined) return;
       const row = this.tokens.get(token);
       if (row?.socket !== socket) return;
       row.socket = undefined;
       this.connections.delete(socket);
-      this.events.onDisconnect?.(row.name);
+      this.events.onDisconnect?.(row.name, connection?.peer);
     });
     socket.on('error', () => { /* the close that follows does the work */ });
   }
@@ -273,7 +384,16 @@ export interface RouteClientEvents {
   onDisconnect: () => void;
 }
 
-export interface RouteConnection { close(): void }
+export interface RouteConnection {
+  close(): void;
+  ask(question: DialogQuestion, events: DialogEvents): PendingDialog;
+}
+interface PendingRouteDialog {
+  question: DialogQuestion;
+  events: DialogEvents;
+  resolve(result: DialogResult): void;
+  nextView: number;
+}
 
 /**
  * Connect to a parent, say hello and wait for the first state. Resolves undefined when the route is absent: the
@@ -299,21 +419,119 @@ export function connectRoute(address: RouteAddress, events: RouteClientEvents): 
       socket?.unref();
       resolve(value);
     };
-    const deliver = (line: Buffer): boolean => {
-      let state: RouteState;
-      try { state = parseState(JSON.parse(line.toString('utf8'))); } catch { return false; }
-      events.onState(state);
-      return true;
-    };
     const connect = () => {
       if (settled) return;
       attempt++;
       const next = connectSocket(address.socket);
       socket = next;
       const lines = new LineBuffer();
+      const pending = new Map<string, PendingRouteDialog>();
+      // A shown, record or answer already written by the parent can cross our cancel on the wire. It is late, not a new question.
+      const cancelled = new Map<string, PendingRouteDialog>();
       let connected = false;
       let opened = false;
       let broken = false;
+      const disconnected = () => {
+        for (const row of pending.values()) row.resolve({ kind: 'unavailable', reason: 'route' });
+        pending.clear();
+      };
+      const connection: RouteConnection = {
+        close: () => next.destroy(),
+        ask: (question, dialogEvents) => {
+          const id = randomUUID();
+          let resolveDialog!: (result: DialogResult) => void;
+          const result = new Promise<DialogResult>(done => { resolveDialog = done; });
+          const invalid = dialogQuestionError(question);
+          const line = `${JSON.stringify({ type: 'ask', id, ...question })}\n`;
+          if (invalid || pending.size >= DIALOG_PENDING_LIMIT || next.destroyed || Buffer.byteLength(line, 'utf8') > ROUTE_LINE_BYTES) {
+            resolveDialog({ kind: 'unavailable', reason: invalid === 'title-too-large' || Buffer.byteLength(line, 'utf8') > ROUTE_LINE_BYTES ? 'title-too-large' : invalid ? 'invalid' : next.destroyed ? 'route' : 'limit' });
+            return { id, result, sent: false, cancel: () => {} };
+          }
+          pending.set(id, { question, events: dialogEvents, resolve: resolveDialog, nextView: 0 });
+          try { next.write(line); }
+          catch {
+            pending.delete(id);
+            resolveDialog({ kind: 'unavailable', reason: 'route' });
+            return { id, result, sent: false, cancel: () => {} };
+          }
+          return {
+            id, result, sent: true,
+            cancel: (reason, result) => {
+              const row = pending.get(id);
+              if (!row) return;
+              pending.delete(id);
+              cancelled.set(id, row);
+              if (cancelled.size > 64) cancelled.delete(cancelled.keys().next().value!);
+              try { next.write(`${JSON.stringify({ type: 'cancel', id, reason })}\n`); } catch { /* the local result is already settled */ }
+              row.resolve(result ?? { kind: reason });
+            },
+          };
+        },
+      };
+      const dialogMessage = (value: unknown): boolean => {
+        if (!object(value) || typeof value.id !== 'string') return false;
+        const active = pending.get(value.id);
+        const row = active ?? cancelled.get(value.id);
+        if (!row) return false;
+        const late = active === undefined;
+        if (value.type === 'shown') {
+          if (!keysOnly(value, ['type', 'id', 'view', 'dialog', 'dialogKind', 'queuedMs', 'shownBeforeMs']) ||
+              typeof value.view !== 'number' || !Number.isInteger(value.view) || value.view !== row.nextView ||
+              typeof value.queuedMs !== 'number' || !Number.isFinite(value.queuedMs) || value.queuedMs < 0 ||
+              typeof value.shownBeforeMs !== 'number' || !Number.isFinite(value.shownBeforeMs) || value.shownBeforeMs < 0) return false;
+          const expected = dialogView(row.question, value.view);
+          if (!expected || value.dialog !== expected.dialog || value.dialogKind !== expected.dialogKind) return false;
+          row.nextView++;
+          if (!late) row.events.onShown?.({
+            view: value.view, dialog: expected.dialog, dialogKind: expected.dialogKind,
+            queuedMs: value.queuedMs, shownBeforeMs: value.shownBeforeMs,
+          });
+          return true;
+        }
+        if (value.type === 'record') {
+          if (!keysOnly(value, ['type', 'id', 'view', 'dialog', 'dialogKind', 'decision', 'waitMs', 'queuedMs', 'shownMs', 'final']) ||
+              typeof value.view !== 'number' || !Number.isInteger(value.view) || value.view < 0 || value.view >= row.nextView ||
+              typeof value.decision !== 'string' || [...value.decision].length > DIALOG_CHOICE_CHARACTERS || typeof value.final !== 'boolean' ||
+              typeof value.waitMs !== 'number' || !Number.isFinite(value.waitMs) || value.waitMs < 0 ||
+              typeof value.queuedMs !== 'number' || !Number.isFinite(value.queuedMs) || value.queuedMs < 0 ||
+              typeof value.shownMs !== 'number' || !Number.isFinite(value.shownMs) || value.shownMs < 0) return false;
+          const expected = dialogView(row.question, value.view);
+          if (!expected || value.dialog !== expected.dialog || value.dialogKind !== expected.dialogKind) return false;
+          if (!late) row.events.onRecord?.({
+            view: value.view, dialog: expected.dialog, dialogKind: expected.dialogKind, decision: value.decision,
+            waitMs: value.waitMs, queuedMs: value.queuedMs, shownMs: value.shownMs, final: value.final,
+          });
+          return true;
+        }
+        if (value.type === 'answer') {
+          if (!keysOnly(value, ['type', 'id', 'result', 'choice']) ||
+              value.result !== 'chosen' && value.result !== 'closed' && value.result !== 'unavailable') return false;
+          if (value.result === 'chosen') {
+            const expected = dialogView(row.question, row.nextView - 1);
+            if (!expected || typeof value.choice !== 'string' || !expected.choices.includes(value.choice)) return false;
+            if (late) return true;
+            pending.delete(value.id);
+            row.resolve({ kind: 'chosen', choice: value.choice, fromParent: true });
+            return true;
+          }
+          if (value.choice !== undefined) return false;
+          if (late) return true;
+          pending.delete(value.id);
+          row.resolve(value.result === 'closed' ? { kind: 'closed', fromParent: true } : { kind: 'unavailable', reason: 'ui', fromParent: true });
+          return true;
+        }
+        return false;
+      };
+      const deliver = (line: Buffer): boolean => {
+        let message: unknown;
+        try { message = JSON.parse(line.toString('utf8')); } catch { return false; }
+        if (object(message) && message.type === 'state') {
+          try { events.onState(parseState(message)); }
+          catch { return false; }
+          return true;
+        }
+        return dialogMessage(message);
+      };
       next.on('connect', () => {
         if (settled) return;
         connected = true;
@@ -331,7 +549,7 @@ export function connectRoute(address: RouteAddress, events: RouteClientEvents): 
         let state: RouteState;
         try { state = parseState(JSON.parse(first.toString('utf8'))); } catch { broken = true; next.destroy(); return; }
         opened = true;
-        finish({ connection: { close: () => next.destroy() }, first: state });
+        finish({ connection, first: state });
         // The caller reads the first state in the continuation of this promise; the rest of this chunk follows it.
         if (rest.length) queueMicrotask(() => {
           for (const line of rest) if (!deliver(line)) { next.destroy(); return; }
@@ -339,7 +557,7 @@ export function connectRoute(address: RouteAddress, events: RouteClientEvents): 
       });
       next.on('close', () => {
         socket = undefined;
-        if (opened) { events.onDisconnect(); return; }
+        if (opened) { disconnected(); events.onDisconnect(); return; }
         if (settled) return;
         // Only a connection that opened and was then closed before its first state can be the old-connection race.
         // A missing socket and a broken state keep their immediate refusal; the deadline is the one from the first try.
