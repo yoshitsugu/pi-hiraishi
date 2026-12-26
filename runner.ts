@@ -1,4 +1,5 @@
 import { spawn, type ChildProcess } from 'node:child_process';
+import { lstatSync } from 'node:fs';
 import { SandboxManager } from '@anthropic-ai/sandbox-runtime';
 import type { SandboxRuntimeConfig } from '@anthropic-ai/sandbox-runtime';
 import { isRealPath, networkVerdict, runtimePolicy, storeGrant, type NetworkGrant } from './policy.ts';
@@ -113,9 +114,9 @@ async function execute(request: Exclude<Request, { op: 'cancel' | 'shutdown' }>)
     const plan = await SandboxManager.wrapWithSandboxArgv(environment + `/bin/bash --noprofile --norc -c ${quote(command)}`, '/bin/bash', { filesystem, credentials: policy.credentials }, controller.signal, state.cwd);
     wrapped = true;
     if (closing || cancelled) throw new Error('Tool execution cancelled');
-    // Preparing the sandbox takes a while, and bubblewrap follows a link that took a directory's place meanwhile.
-    const moved = reads.find(path => !isRealPath(path));
-    if (moved !== undefined) throw new Error(`${moved} changed while the command was starting, so nothing ran. Try again`);
+    // SRT and bubblewrap follow a link that took the place of a directory, or of one above it. A path that is gone opens nothing.
+    const moved = [state.cwd, ...state.paths.binds.write, ...reads].find(path => !isRealPath(path) && lstatSync(path, { throwIfNoEntry: false }));
+    if (moved !== undefined) throw new Error(`${moved} is no longer the path this session opened: it, or a directory above it, was replaced by a link. Nothing ran`);
     child = spawn(plan.argv[0]!, plan.argv.slice(1), { cwd: state.cwd, env: plan.env, detached: true, stdio: ['pipe', 'pipe', 'pipe'] });
     if (child.pid) send({ type: 'spawned', id: request.id, pid: child.pid });
     const output: Buffer[] = []; let bytes = 0;

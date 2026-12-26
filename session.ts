@@ -4,7 +4,7 @@ import { homedir, tmpdir } from 'node:os';
 import { dirname, isAbsolute, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { once } from 'node:events';
-import { grantKey, linkHomeGrants, networkRank, networkRefusalReport, normalizeHost, openReads, readDenialActions, readVerdict, sandboxPaths, srtPackageRoot, within, type Config, type NetworkGrant, type NetworkMode, type ReadGrant, type ReadQuery, type ReadVerdict, type SessionNetwork } from './policy.ts';
+import { grantKey, linkHomeGrants, networkRank, networkRefusalReport, normalizeHost, openReads, readBinds, readDenialActions, readVerdict, sandboxPaths, srtPackageRoot, within, type Config, type NetworkGrant, type NetworkMode, type ReadGrant, type ReadQuery, type ReadVerdict, type SessionNetwork } from './policy.ts';
 import type { Admitter } from './decision.ts';
 import type { DenialCount, DenyMessage, FileRequest, GrantMessage, NetworkDenial, NetworkUse, Request, Response, RunnerInit } from './protocol.ts';
 
@@ -241,12 +241,13 @@ export class SandboxSession {
   /** The read grants still in force. */
   activeReads(now = Date.now()): ReadGrant[] { return [...this.reads.values()].filter(grant => grant.expiresAt > now); }
   /**
-   * What the next command may read besides the session's own roots, and what to tell the agent about grants that ended.
+   * What the next command may read besides the writable roots, and what to tell the agent about grants that ended.
    * `told` drops those once the agent has read it.
    */
   private startReads(): { reads: string[]; ended: string; told: () => void } {
     const now = Date.now();
-    if (this.stopped()) return { reads: [], ended: this.activeReads(now).length ? '[Hiraishi: the user stopped everything with /hiraishi off, so the read grants open nothing until /hiraishi on.]' : '', told: () => {} };
+    const configured = readBinds(this.config.readOnly, this.writable);
+    if (this.stopped()) return { reads: configured, ended: this.activeReads(now).length ? '[Hiraishi: the user stopped everything with /hiraishi off, so the read grants open nothing until /hiraishi on.]' : '', told: () => {} };
     const { binds, closed } = openReads(this.readQuery(now));
     const lines = [
       ...[...this.reads.values()].filter(grant => grant.expiresAt <= now).map(({ path }) => ({ path, why: 'the read grant for it has expired. Ask hiraishi_request for it again if it is still needed.' })),
@@ -254,7 +255,7 @@ export class SandboxSession {
     ];
     const rows = lines.map(({ path }) => this.reads.get(path));
     return {
-      reads: binds, ended: lines.map(({ path, why }) => `[Hiraishi: ${JSON.stringify(path)}: ${why}]`).join('\n'),
+      reads: [...new Set([...configured, ...binds])], ended: lines.map(({ path, why }) => `[Hiraishi: ${JSON.stringify(path)}: ${why}]`).join('\n'),
       told: () => { for (const row of rows) if (row && this.reads.get(row.path) === row) this.reads.delete(row.path); },
     };
   }
@@ -289,14 +290,16 @@ export class SandboxSession {
   private async launch(mode: NetworkMode) {
     const resolved = realpathSync(this.cwd);
     if (resolved !== this.cwd) throw new Error(`Working directory does not resolve to itself: ${this.cwd} (resolves to ${resolved})`);
-    this.directory = mkdtempSync(join(tmpdir(), 'hiraishi-'));
+    this.directory = realpathSync(mkdtempSync(join(tmpdir(), 'hiraishi-')));
     const temp = join(this.directory, 'work'); const home = join(this.directory, 'home'); const runtime = join(this.directory, 'runtime');
     for (const p of [temp, home, runtime]) mkdirSync(p, { mode: 0o700 });
+    // HOME: SRT makes ~/.npm/_logs and ~/.claude/debug writable where a read grant opens them. In this directory, which no
+    // grant can reach, there are none.
     const env: NodeJS.ProcessEnv = {
       PATH: [...new Set([dirname(process.execPath), '/usr/bin', '/bin', ...(process.env.PATH ?? '').split(':').filter(isAbsolute)])].filter(p => {
         try { const path = realpathSync(p); return ![this.cwd, ...this.config.readWrite].some(root => within(path, realpathSync(root))); } catch { return false; }
       }).join(':'),
-      HOME: homedir(), TMPDIR: runtime, CLAUDE_CODE_TMPDIR: temp, LANG: 'C.UTF-8', TERM: 'xterm-256color',
+      HOME: this.directory, TMPDIR: runtime, CLAUDE_CODE_TMPDIR: temp, LANG: 'C.UTF-8', TERM: 'xterm-256color',
     };
     const init: Omit<RunnerInit, 'paths'> = {
       cwd: this.cwd, configPath: this.configPath, config: this.config, mode, runtimeRoot, srtRoot: srtPackageRoot,
@@ -393,7 +396,7 @@ export class SandboxSession {
     if (this.cleanupFailure) throw this.cleanupFailure;
     if (this.directory) { rmSync(this.directory, { recursive: true, force: true }); this.directory = undefined; }
   }
-  request(request: Omit<Extract<Request, {op: 'bash'}>, 'id'> | FileRequest, options: { signal?: AbortSignal; onData?: (data: Buffer) => void; onDenials?: (denials: DenialCount[]) => void; onUses?: (uses: NetworkUse[]) => void } = {}) {
+  async request(request: Omit<Extract<Request, {op: 'bash'}>, 'id'> | FileRequest, options: { signal?: AbortSignal; onData?: (data: Buffer) => void; onDenials?: (denials: DenialCount[]) => void; onUses?: (uses: NetworkUse[]) => void } = {}) {
     if (this.state !== 'ready') return Promise.reject(this.notReadyError());
     if (options.signal?.aborted) return Promise.reject(new Error('Tool execution cancelled'));
     if (request.op === 'bash' && request.timeout !== undefined && (!Number.isFinite(request.timeout) || request.timeout <= 0 || request.timeout > 3600)) return Promise.reject(new Error('Invalid timeout'));

@@ -45,6 +45,9 @@ Apply changes with a new session or `/reload`.
 - Use absolute paths or `~/...`. Globs are rejected.
 - Grants must name existing directories.
 - A `readOnly` grant may contain the working directory or a `readWrite` directory: those writable roots stay writable, while their siblings under the grant remain read-only.
+- A symlink never widens a grant: what it leads to can be read only where another grant covers it. Around a writable root, a grant is opened entry by entry, and the symlinks among those entries do not appear in the sandbox at all, even when they lead to something it can read. Use the real path instead; for a target outside the grant, add the target to `readOnly` first.
+- The paths are checked again for every command. A `readOnly` directory that was replaced by a symlink is not opened, and a working or `readWrite` directory that was replaced by one stops every command until it is put back.
+- Do not name a path inside a directory that some session can write: a symlink its sandbox leaves there is followed when the next session or worker reads the configuration, like a symlink you made.
 - HOME and pi's state directory cannot be granted whole. Grant the specific subdirectories you need.
 
 ## Opening a directory while a session runs
@@ -52,7 +55,7 @@ Apply changes with a new session or `/reload`.
 The agent can ask for a directory outside the ones above with `hiraishi_request` and the effect `read <directory>`: an absolute path or `~/...`, never a file. The grant opens the directory and everything below it for reading only, for a limited time (60 minutes by default, at most 120), and ends with the session. The auditor is not asked, because a directory cannot be judged by its name.
 
 - Inside `maxReadOnly` or `maxReadWrite`, the directory opens without a dialog. Outside them, and always for a host command worker, which does not receive these two settings, you decide, in a dialog that shows the real path, the minutes and the reason. A request that reaches its deadline is [held](network.md#requests-you-did-not-answer-in-time).
-- These are refused without asking: HOME and the directories above it, pi's state directory, this session's log, known credential paths, `denyRead`, `/proc`, `/sys`, `/dev`, and `~/.npm/_logs` and `~/.claude/debug`, which the sandbox runtime would make writable. When one of them lies inside a directory that opens, it stays hidden, except the last two: they are never writable, but can be read when a directory around them opens whole. The refusal tells the agent whether a directory exists.
+- These are refused without asking: HOME and the directories above it, pi's state directory, this session's log, known credential paths, `denyRead`, `/proc`, `/sys` and `/dev`. When one of them lies inside a directory that opens, it stays hidden. The refusal tells the agent whether a directory exists.
 - A grant applies from the next command, without a restart. Every command checks its expiry and its path again, so a grant whose directory was moved or replaced by a symlink is dropped, and the agent is told. A command that is already running when the grant ends keeps it. A swap in the short time between the last check and the mount is not caught. This session's sandbox cannot make one, because it cannot write to the path; a host program, or another session that can write there, could.
 - The agent uses the absolute path. A grant adds no name to the sandbox's HOME, so `~/...` does not reach the directory from a shell command.
 - When the directory contains the working directory or a `readWrite` directory, its entries are opened one by one: symlinks beside the writable directory are left out, and more than 1,000 entries are refused as too wide.

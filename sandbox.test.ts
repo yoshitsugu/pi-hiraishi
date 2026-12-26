@@ -3,9 +3,9 @@ import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { chmodSync, mkdtempSync, mkdirSync, readFileSync, readdirSync, realpathSync, renameSync, statSync, writeFileSync, symlinkSync, rmSync, existsSync } from 'node:fs';
 import { once } from 'node:events';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { createServer } from 'node:net';
-import { SandboxManager } from '@anthropic-ai/sandbox-runtime';
+import { getDefaultWritePaths, SandboxManager } from '@anthropic-ai/sandbox-runtime';
 import { ceilingOf, loadConfig, mergeGrants, parseGrants, validateConfig, type NetworkMode } from './policy.ts';
 import { SandboxSession } from './session.ts';
 import { Records } from './records.ts';
@@ -1015,13 +1015,13 @@ integration('a path swapped while a command is starting stops that command', asy
     const started = createOperations(f.session).bash.exec(`cat ${f.root}/docs/secret`, f.session.cwd, { onData: () => {}, timeout: 15 });
     renameSync(`${f.root}/docs`, `${f.root}/old`);
     symlinkSync(`${f.root}/outside`, `${f.root}/docs`);
-    await assert.rejects(started, /docs changed while the command was starting, so nothing ran/);
+    await assert.rejects(started, /docs is no longer the path this session opened/);
   } finally { await f.cleanup(); }
 });
 integration('denyRead, credentials and the write protection win over a read grant', async () => {
   const root = realpathSync(mkdtempSync('/tmp/hiraishi-read-deny-'));
   const home = `${root}/home`, previousHome = process.env.HOME;
-  for (const name of ['tree/project/.git/hooks', 'tree/hidden', 'tree/lib', 'home/.ssh', 'home/notes', 'home/.npm/_logs']) mkdirSync(`${root}/${name}`, { recursive: true });
+  for (const name of ['tree/project/.git/hooks', 'tree/hidden', 'tree/lib', 'home/.ssh', 'home/notes']) mkdirSync(`${root}/${name}`, { recursive: true });
   for (const name of ['tree/hidden/secret', 'tree/lib/.env', 'home/.ssh/id']) writeFileSync(`${root}/${name}`, 'SECRET');
   writeFileSync(`${root}/tree/lib/file`, 'library'); writeFileSync(`${root}/tree/project/.git/config`, 'original config');
   symlinkSync(`${root}/tree/hidden`, `${root}/tree/lib/link`);
@@ -1033,38 +1033,135 @@ integration('denyRead, credentials and the write protection win over a read gran
     // Around the working directory, which stays writable while its protected names do not.
     session.grantRead(`${root}/tree`, soon());
     // Rows no request could have made: the rules hold for the command whatever the table says.
-    for (const path of [`${root}/tree/hidden`, `${home}/.ssh`, home, `${home}/.npm/_logs`, '/']) session.grantRead(path, soon());
+    for (const path of [`${root}/tree/hidden`, `${home}/.ssh`, home, '/']) session.grantRead(path, soon());
     const result = await shell(session, [`cat ${root}/tree/lib/file`, 'echo y > made', `cat ${root}/tree/hidden/secret ${root}/tree/lib/.env ${root}/tree/lib/link/secret ${home}/.ssh/id ${root}/tree/home-link/.ssh/id`,
-      `echo x > ${root}/tree/lib/new`, 'echo x > .git/config', `echo x > ${home}/.npm/_logs/new`].join('; '));
+      `echo x > ${root}/tree/lib/new`, 'echo x > .git/config'].join('; '));
     assert.match(result.output, /library/);
     assert.doesNotMatch(result.output, /SECRET/);
     assert.equal(readFileSync(`${root}/tree/project/made`, 'utf8'), 'y\n');
-    assert(!existsSync(`${root}/tree/lib/new`) && !existsSync(`${home}/.npm/_logs/new`));
+    assert(!existsSync(`${root}/tree/lib/new`));
     assert.equal(readFileSync(`${root}/tree/project/.git/config`, 'utf8'), 'original config');
     assert.deepEqual(session.activeReads().map(grant => grant.path), [`${root}/tree`]);
   } finally { process.env.HOME = previousHome; await session.stop(); rmSync(root, { recursive: true, force: true }); }
 });
-integration('the log directories SRT makes writable stay read-only under a read grant on what is around them', async () => {
+integration('the directories in HOME that SRT makes writable are read-only however a read grant opens them', async () => {
   const root = realpathSync(mkdtempSync('/tmp/hiraishi-read-logs-'));
   const home = `${root}/home`, previousHome = process.env.HOME;
-  // The working directory next to one of them makes a grant on their parent open entry by entry.
-  for (const name of ['.claude/projects/app', '.claude/debug', '.claude/skills', '.npm/_logs']) mkdirSync(`${home}/${name}`, { recursive: true });
-  for (const name of ['.claude/debug/log', '.claude/skills/one', '.npm/_logs/log']) writeFileSync(`${home}/${name}`, 'original');
   process.env.HOME = home;
-  const session = new SandboxSession(`${home}/.claude/projects/app`, `${root}/config.json`, validateConfig(socatPath ? { socatPath } : {}));
   try {
-    await session.start();
-    for (const name of ['.claude', '.npm']) {
-      assert.deepEqual(session.readVerdict(`${home}/${name}`), { allow: false, code: 'read-not-granted' });
-      session.grantRead(`${home}/${name}`, soon());
+    const logs = getDefaultWritePaths().filter(path => path.startsWith(`${home}/`));
+    assert(logs.length > 0);
+    for (const path of [...logs, `${root}/project`, `${home}/.claude/projects/app`]) mkdirSync(path, { recursive: true });
+    for (const log of logs) writeFileSync(`${log}/log`, 'original');
+    const around = logs.map(log => dirname(log));
+    // Named exactly, opened whole, and opened entry by entry around the working directory.
+    for (const [cwd, opened] of [[`${root}/project`, logs], [`${root}/project`, around], [`${home}/.claude/projects/app`, around]] as const) {
+      for (const how of ['configured', 'granted'] as const) {
+        const session = new SandboxSession(cwd, `${root}/config.json`, validateConfig({ ...(socatPath ? { socatPath } : {}), ...(how === 'configured' ? { readOnly: opened } : {}) }));
+        try {
+          await session.start();
+          if (how === 'granted') for (const path of opened) {
+            assert.deepEqual(session.readVerdict(path), { allow: false, code: 'read-not-granted' });
+            session.grantRead(path, soon());
+          }
+          for (const log of logs) {
+            assert.match((await shell(session, `cat ${log}/log`)).output, /^original/, `${how} ${log} from ${cwd}`);
+            await shell(session, `echo x > ${log}/new; echo x > ${log}/log`);
+            assert.deepEqual([readdirSync(log), readFileSync(`${log}/log`, 'utf8')], [['log'], 'original'], `${how} ${log} from ${cwd}`);
+          }
+        } finally { await session.stop(); }
+      }
     }
-    assert.match((await shell(session, `cat ${home}/.claude/skills/one`)).output, /^original/);
-    assert.notEqual((await shell(session, `cat ${home}/.claude/debug/log`)).exitCode, 0);
-    for (const name of ['.claude/debug', '.npm/_logs']) {
-      await shell(session, `echo x > ${home}/${name}/new; echo x > ${home}/${name}/log`);
-      assert.deepEqual([readdirSync(`${home}/${name}`), readFileSync(`${home}/${name}/log`, 'utf8')], [['log'], 'original'], name);
-    }
-  } finally { process.env.HOME = previousHome; await session.stop(); rmSync(root, { recursive: true, force: true }); }
+  } finally { process.env.HOME = previousHome; rmSync(root, { recursive: true, force: true }); }
+});
+// The configured grants below are reached by the name of the grant and by the real path: SRT binds what a link leads to
+// at the one or the other.
+async function boundaryFixture(cwd: string, config: (root: string) => object, prepare: (root: string) => void = () => {}) {
+  const root = realpathSync(mkdtempSync('/tmp/hiraishi-boundary-'));
+  mkdirSync(`${root}/private/docs`, { recursive: true });
+  for (const name of ['private/secret', 'private/docs/secret']) writeFileSync(`${root}/${name}`, 'PRIVATE');
+  mkdirSync(`${root}/${cwd}`, { recursive: true });
+  prepare(root);
+  const session = new SandboxSession(`${root}/${cwd}`, `${root}/config.json`, validateConfig({ ...(socatPath ? { socatPath } : {}), ...config(root) }));
+  const cleanup = async () => { await session.stop(); rmSync(root, { recursive: true, force: true }); };
+  try { await session.start(); } catch (error) { await cleanup(); throw error; }
+  return { root, session, cleanup };
+}
+integration('a readOnly grant around the working directory opens nothing through a symlink, in a session or a subagent', async () => {
+  const f = await boundaryFixture('tree/deep/project', root => ({ readOnly: [`${root}/tree`] }), root => {
+    for (const name of ['tree/lib', 'tree/swapped']) mkdirSync(`${root}/${name}`);
+    writeFileSync(`${root}/tree/lib/file`, 'library'); writeFileSync(`${root}/tree/swapped/file`, 'library');
+    for (const [target, link] of [['private', 'tree/link'], ['private/secret', 'tree/file-link'], ['private', 'tree/deep/link'], ['private', 'tree/lib/link']]) symlinkSync(`${root}/${target}`, `${root}/${link}`);
+  });
+  const children = new SubagentSandboxes();
+  try {
+    const ctx = { cwd: f.session.cwd } as unknown as ExtensionToolContext;
+    const attempt = `cat ${['link/secret', 'file-link', 'deep/link/secret', 'lib/link/secret', 'swapped/secret'].map(name => `${f.root}/tree/${name}`).join(' ')} ${f.root}/private/secret; cat ${f.root}/tree/lib/file`;
+    const check = async (session: SandboxSession) => {
+      const { output } = await shell(session, attempt);
+      assert.match(output, /library/);
+      assert.doesNotMatch(output, /PRIVATE/);
+    };
+    let inChild: SandboxSession | undefined;
+    const child = await children.open(f.session, { ...ctx, executeTool: async () => { inChild = children.current(f.session); } } as unknown as ExtensionToolContext,
+      { networkMode: 'off', readOnly: [`${f.root}/tree`], readWrite: [] }, new AbortController().signal);
+    try {
+      await child.executeTool('bash', {});
+      for (const session of [f.session, inChild!]) await check(session);
+      // An entry that becomes a link while the session runs, and one that appears.
+      renameSync(`${f.root}/tree/swapped`, `${f.root}/tree/before`); symlinkSync(`${f.root}/private`, `${f.root}/tree/swapped`);
+      for (const session of [f.session, inChild!]) {
+        await check(session);
+        assert.match((await shell(session, `cat ${f.root}/tree/before/file`)).output, /^library/);
+      }
+    } finally { await child.close(); }
+  } finally { await f.cleanup(); }
+});
+integration('the sandbox cannot redirect a grant that lies inside a directory it can write', async () => {
+  for (const [name, cwd, config] of [
+    ['readOnly in the working directory', 'project', (root: string) => ({ readOnly: [`${root}/project/x/docs`] })],
+    ['readOnly in a readWrite directory', 'elsewhere', (root: string) => ({ readOnly: [`${root}/project/x/docs`], readWrite: [`${root}/project`] })],
+    // The binds that keep protected names closed also keep the directories above them in place, so this one goes without.
+    ['readWrite in the working directory', 'project', (root: string) => ({ readWrite: [`${root}/project/x/docs`], protectedNames: [] })],
+  ] as const) {
+    const f = await boundaryFixture(cwd, config, root => { mkdirSync(`${root}/project/x/docs`, { recursive: true }); writeFileSync(`${root}/project/x/docs/file`, 'mine'); });
+    try {
+      const swap = await shell(f.session, `cd ${f.root}/project && cat x/docs/file && mv x old && ln -s ${f.root}/private x`);
+      assert.deepEqual([swap.exitCode, swap.output], [0, 'mine'], name);
+      const { output } = await shell(f.session, `cat ${f.root}/private/docs/secret ${f.root}/project/x/docs/secret; echo x > ${f.root}/private/docs/new; cat ${f.root}/project/old/docs/file`);
+      assert.match(output, /mine$/, name);
+      assert.doesNotMatch(output, /PRIVATE/, name);
+      assert.deepEqual(readdirSync(`${f.root}/private/docs`), ['secret'], name);
+    } finally { await f.cleanup(); }
+  }
+});
+integration('a working or readWrite directory that was replaced by a link stops every command, and one that is gone does not', async () => {
+  for (const [cwd, swapped] of [['work/project', 'work/project'], ['work/project', 'work'], ['project', 'cache']] as const) {
+    const f = await boundaryFixture(cwd, root => swapped === 'cache' ? { readWrite: [`${root}/cache`] } : {}, root => mkdirSync(`${root}/cache`));
+    try {
+      if (swapped === 'cache') {
+        renameSync(`${f.root}/cache`, `${f.root}/old`);
+        assert.equal((await shell(f.session, 'echo fine > file')).exitCode, 0);
+        renameSync(`${f.root}/old`, `${f.root}/cache`);
+      }
+      renameSync(`${f.root}/${swapped}`, `${f.root}/${swapped}-old`);
+      if (swapped === 'work') mkdirSync(`${f.root}/private/project`);
+      symlinkSync(`${f.root}/private`, `${f.root}/${swapped}`);
+      await assert.rejects(shell(f.session, 'cat secret'), /is no longer the path this session opened/, swapped);
+    } finally { await f.cleanup(); }
+  }
+});
+integration('a session starts under a host TMPDIR that is reached through a link', async () => {
+  const root = realpathSync(mkdtempSync('/tmp/hiraishi-tmp-link-')), previous = process.env.TMPDIR;
+  mkdirSync(`${root}/real`); symlinkSync(`${root}/real`, `${root}/link`);
+  process.env.TMPDIR = `${root}/link`;
+  try {
+    const f = await fixture();
+    try { assert.equal((await shell(f.session, 'echo x > "$TMPDIR/file" && echo x > "$HOME/file"')).exitCode, 0); } finally { await f.cleanup(); }
+  } finally {
+    if (previous === undefined) delete process.env.TMPDIR; else process.env.TMPDIR = previous;
+    rmSync(root, { recursive: true, force: true });
+  }
 });
 integration('a stop closes the read grants without losing them, and a mode change keeps them', async () => {
   const f = await fixture();
@@ -1082,6 +1179,13 @@ integration('a stop closes the read grants without losing them, and a mode chang
     await assert.rejects(createOperations(f.session).read.readFile(`${f.root}/outside/secret`), /ENOENT[\s\S]*the user stopped everything/);
     stopped = false;
     assert.match((await shell(f.session, read)).output, /outside fixture/);
+  } finally { await f.cleanup(); }
+});
+integration('a stop leaves what the configuration opens', async () => {
+  const f = await boundaryFixture('project', root => ({ readOnly: [`${root}/private`] }));
+  try {
+    f.session.stopped = () => true;
+    assert.match((await shell(f.session, `cat ${f.root}/private/secret`)).output, /^PRIVATE/);
   } finally { await f.cleanup(); }
 });
 integration('a subagent does not receive the read grants of its caller', async () => {
