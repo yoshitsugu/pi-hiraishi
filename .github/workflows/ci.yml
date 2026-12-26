@@ -55,9 +55,9 @@ jobs:
           fi
           node ci/release-age.ts "$BASE" package-lock.json ci/package-lock.json
 
-      # lockfile-lint cannot check its own lockfile before it is installed, so npm refuses other hosts here.
+      # lockfile-lint cannot check its own lockfile before it is installed, so npm refuses other hosts and git here.
       - name: Install lockfile-lint
-        run: npm ci --ignore-scripts --allow-remote=none --prefix ci
+        run: npm ci --ignore-scripts --allow-remote=none --allow-git=none --prefix ci
 
       - name: Check where every package comes from
         run: |
