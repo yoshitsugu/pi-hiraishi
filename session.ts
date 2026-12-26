@@ -4,7 +4,7 @@ import { homedir, tmpdir } from 'node:os';
 import { dirname, isAbsolute, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { once } from 'node:events';
-import { grantKey, hostPath, isRealPath, linkHomeGrants, networkRank, networkRefusalReport, normalizeHost, openReads, pathEntries, readDenialActions, readVerdict, sandboxPaths, sandboxReach, srtPackageRoot, type Config, type NetworkGrant, type NetworkMode, type ReadGrant, type ReadQuery, type ReadVerdict, type SessionNetwork } from './policy.ts';
+import { droppedPathNote, grantKey, hostPath, isRealPath, linkHomeGrants, networkRank, networkRefusalReport, normalizeHost, openReads, pathEntries, readDenialActions, readVerdict, sandboxPaths, sandboxReach, srtPackageRoot, within, type Config, type NetworkGrant, type NetworkMode, type ReadGrant, type ReadQuery, type ReadVerdict, type SessionNetwork } from './policy.ts';
 import type { Admitter } from './decision.ts';
 import type { DenialCount, DenyMessage, FileRequest, GrantMessage, NetworkDenial, NetworkUse, Request, Response, RunnerInit } from './protocol.ts';
 
@@ -297,17 +297,19 @@ export class SandboxSession {
     for (const p of [temp, home, runtime]) mkdirSync(p, { mode: 0o700 });
     const lookup = [dirname(process.execPath), '/usr/bin', '/bin', ...pathEntries()];
     // SRT finds bwrap, socat and ripgrep through this PATH and runs them outside the sandbox.
-    const hostLookup = hostPath(lookup, sandboxReach(this.config, this.cwd)).kept.join(':');
-    // The commands in the sandbox may also use what only another sandbox can write: they gain nothing by it.
-    const sandboxLookup = hostPath(lookup, [this.cwd, ...this.config.readWrite]).kept.join(':');
+    const host = hostPath(lookup, sandboxReach(this.config, this.cwd));
+    // A program found in the sandbox gains nothing there, so its commands lose only what they can write themselves.
+    const inside = [...new Set(lookup.filter(isAbsolute))].filter(entry => {
+      try { const path = realpathSync(entry); return ![this.cwd, ...this.config.readWrite].some(root => within(path, root)); } catch { return false; }
+    });
     const env: NodeJS.ProcessEnv = {
-      PATH: hostLookup,
+      PATH: host.kept.join(':'),
       HOME: homedir(), TMPDIR: runtime, CLAUDE_CODE_TMPDIR: temp, LANG: 'C.UTF-8', TERM: 'xterm-256color',
     };
     const init: Omit<RunnerInit, 'paths'> = {
       cwd: this.cwd, configPath: this.configPath, config: this.config, mode, runtimeRoot, srtRoot: srtPackageRoot,
       temp, home, agentDir: this.agentDir, delegated: this.delegated,
-      ...(sandboxLookup === hostLookup ? {} : { path: sandboxLookup }),
+      ...(inside.some(entry => host.dropped.includes(entry)) ? { path: inside.join(':') } : {}),
     };
     // The session boundary, HOME and writable-ancestor checks in sandboxPaths run before SRT is forked. The result is
     // handed to the runner unchanged, so the runner's SRT policy is built from these binds.
@@ -346,7 +348,10 @@ export class SandboxSession {
         const message = raw as Response;
         if (message.type === 'spawned') { this.processes.set(message.id, message.pid); return; }
         if (message.type === 'reaped') { this.processes.delete(message.id); return; }
-        if (message.type === 'fatal') { const error = new Error(message.error); this.fatal(error); finish(error); return; }
+        if (message.type === 'fatal') {
+          const note = /not found|not installed/.test(message.error) ? droppedPathNote(host.dropped) : '';
+          const error = new Error(note ? `${message.error}. ${note}` : message.error); this.fatal(error); finish(error); return;
+        }
         // Before the session is published as ready: a request can only be sent after this, so the runner's table and
         // this grant list agree at every point a request exists.
         if (message.type === 'ready') { this.sendNetworkState(child); finish(); return; }

@@ -1824,12 +1824,19 @@ integration('the programs that start the sandbox are not looked up where a subag
   const session = new SandboxSession(project, `${root}/config.json`, config);
   try {
     await session.start();
-    const pid = (session as unknown as { runner: { pid: number } }).runner.pid;
-    const runner = readFileSync(`/proc/${pid}/environ`, 'utf8').split('\0').find(entry => entry.startsWith('PATH='))!.slice(5).split(':');
-    assert.deepEqual([project, ceiling, parent, own, outside].filter(dir => runner.includes(dir)), [outside]);
+    const runnerPath = (of: SandboxSession) => readFileSync(`/proc/${(of as unknown as { runner: { pid: number } }).runner.pid}/environ`, 'utf8')
+      .split('\0').find(entry => entry.startsWith('PATH='))!.slice(5).split(':');
+    const found = (path: string[]) => [project, ceiling, parent, own, outside].filter(dir => path.includes(dir));
+    assert.deepEqual(found(runnerPath(session)), [outside]);
     // Inside the sandbox a program from there runs with the sandbox's own permissions, so it can still be found.
     const inside = (await shellIn(session, 'printf %s "$PATH"')).output.split(':');
-    assert.deepEqual([project, ceiling, parent, own, outside].filter(dir => inside.includes(dir)), [ceiling, parent, outside]);
+    assert.deepEqual(found(inside), [ceiling, parent, outside]);
+    // A subagent that holds none of these grants starts its own sandbox on the host just the same.
+    let child: SandboxSession | undefined;
+    const children = new SubagentSandboxes((from, childConfig, cwd) => child = new SandboxSession(cwd, from.configPath, childConfig, from.agentDir, true));
+    mkdirSync(`${project}/sub`);
+    const opened = await children.open(session, {} as ExtensionToolContext, { networkMode: 'off', readOnly: [], readWrite: [], workspace: `${project}/sub` }, new AbortController().signal);
+    try { assert.deepEqual(found(runnerPath(child!)), [outside]); } finally { await opened.close(); }
   } finally {
     if (previous === undefined) delete process.env.PATH; else process.env.PATH = previous;
     await session.stop();

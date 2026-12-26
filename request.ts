@@ -1,7 +1,7 @@
-import { basename, isAbsolute, resolve } from 'node:path';
+import { basename } from 'node:path';
 import { checkArgumentShapes, type ArgumentSchema } from './argument-shapes.ts';
 import type { ExtensionAPI, ExtensionToolContext, ToolInfo } from '@earendil-works/pi-coding-agent';
-import { AUDITOR_HOST_LIMIT, canonicalPath, DEFAULT_DEFINITION_REPEATS, hostPath, MAX_GRANT_MINUTES, networkDenialActions, networkVerdict, normalizeHost, pathEntries, QUOTA_STEP_LIMIT, readDenialActions, readTarget, sandboxReach, type AuditorThinking, type NetworkDenialCode, type NetworkMode, type NetworkVerdict, type ReadDenialCode, within } from './policy.ts';
+import { AUDITOR_HOST_LIMIT, canonicalPath, DEFAULT_DEFINITION_REPEATS, hostPath, MAX_GRANT_MINUTES, networkDenialActions, networkVerdict, NO_HOST_PATH, normalizeHost, pathEntries, QUOTA_STEP_LIMIT, readDenialActions, readTarget, sandboxReach, type AuditorThinking, type NetworkDenialCode, type NetworkMode, type NetworkVerdict, type ReadDenialCode } from './policy.ts';
 import { recordedResult, type Admitter, type AuditorFailure, type Decider, type DenialReason, type ReasonFor, type RequestStatus, type RunOutcome, type Stage } from './decision.ts';
 import { recordText, type Records } from './records.ts';
 import type { SandboxSession } from './session.ts';
@@ -874,7 +874,7 @@ export function installRequest(pi: ExtensionAPI, options: {
           // and a later instruction is judged afresh.
           const instructionKey = (current: InstructionSet) => JSON.stringify(current);
           const runKey = JSON.stringify([reviewed.sha256, cwd, args, instructionKey(held)]);
-          const reach = [...sandboxReach(judge.config, judge.cwd), ...sandboxReach(session.config, session.cwd)];
+          const reach = sandboxReach(session.config, session.cwd);
 
           // Only the reviewed copy runs, and only while it is still the dictionary's: a revoke during the decision stops it.
           // Nothing is awaited between the last check and the start.
@@ -916,8 +916,8 @@ export function installRequest(pi: ExtensionAPI, options: {
             const path = hostPath(pathEntries(), reach);
             // With an empty PATH, bash looks a bare command up in the working directory, which the sandbox can write.
             if (!path.kept.length)
-              return done('denied', `No PATH entry is left once the directories the sandbox can write are left out, so ${name} cannot find its programs. Nothing ran.`, 'no-path', 'rules', 'rules');
-            if (path.dropped.length) note += ` ${path.dropped.length} PATH entr${path.dropped.length === 1 ? 'y was' : 'ies were'} left out because the sandbox can write there or ${path.dropped.length === 1 ? 'it is' : 'they are'} not absolute or not usable.`;
+              return done('denied', `${NO_HOST_PATH} Nothing ran.`, 'no-path', 'rules', 'rules');
+            if (path.dropped.length) note += ` ${path.dropped.length} PATH entr${path.dropped.length === 1 ? 'y was' : 'ies were'} left out because an agent can write there or ${path.dropped.length === 1 ? 'it is' : 'they are'} relative.`;
             let ran: ScriptRun;
             try { ran = await options.run!(reviewed.script, { name, cwd, env: runEnvironment(reviewed, args, path.kept), timeout: reviewed.timeoutSeconds }, signal); }
             catch (error) { ran = { output: '', truncated: false, exitCode: null, timedOut: false, aborted: false, error: (error as Error).message }; }

@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { homedir } from 'node:os';
 import { chmodSync, existsSync, mkdtempSync, mkdirSync, readdirSync, readlinkSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
-import { runtimePolicy as buildRuntimePolicy, normalizeHost, networkVerdict, networkRefusalReport, networkDenialActions, NETWORK_DENIAL_GUIDANCE, SUBAGENT_NETWORK_DENIAL_GUIDANCE, INHERITED_LIST_LIMIT, validateConfig, parseJsonc, parseGrants, ceilingViolations, ceilingOf, configuredNetwork, exceedsNetworkCeiling, mergeGrants, networkRank, expand, restrictGrants, validateWorkspace, sandboxPaths, linkHomeGrants, startedByCaller, storeGrant, grantKey, isLoadedFrom, openReads, readBinds, READ_BIND_LIMIT, readVerdict, SandboxPathError, ObsoleteSettingError, type HostCommand } from './policy.ts';
+import { runtimePolicy as buildRuntimePolicy, normalizeHost, networkVerdict, networkRefusalReport, networkDenialActions, NETWORK_DENIAL_GUIDANCE, SUBAGENT_NETWORK_DENIAL_GUIDANCE, INHERITED_LIST_LIMIT, validateConfig, parseJsonc, parseGrants, ceilingViolations, ceilingOf, configuredNetwork, hostPath, reachedAt, exceedsNetworkCeiling, mergeGrants, networkRank, expand, restrictGrants, validateWorkspace, sandboxPaths, linkHomeGrants, startedByCaller, storeGrant, grantKey, isLoadedFrom, openReads, readBinds, READ_BIND_LIMIT, readVerdict, SandboxPathError, ObsoleteSettingError, type HostCommand } from './policy.ts';
 
 // The runner always hands runtimePolicy the sets the session built; a policy test builds them the same way, from the same
 // input, so what is asserted about the SRT policy is what a session would launch.
@@ -245,6 +245,12 @@ test('CLI grants add to the baseline, cap at maxNetworkMode, and never shrink de
     assert(ceilingViolations(parseGrants(JSON.stringify({ replace: { readOnly: ['/etc'] } })), ceiling).length === 1);
     const crossed = parseGrants(JSON.stringify({ readOnly: [`${root}/cache`] }));
     assert.equal(ceilingViolations(crossed, ceiling).length, 1);
+    // A sandbox that swaps a root for a link does not carry the ceiling to where the link leads.
+    const held = ceilingOf(validateConfig({ maxReadWrite: [`${root}/cache`] }), undefined, { mode: 'off', max: 'off' });
+    renameSync(`${root}/cache`, `${root}/cache-moved`);
+    symlinkSync(`${root}/docs`, `${root}/cache`);
+    assert.equal(ceilingViolations(parseGrants(JSON.stringify({ readWrite: [`${root}/docs`] })), held).length, 1);
+    assert.equal(ceilingViolations(parseGrants(JSON.stringify({ readWrite: [`${root}/cache`] })), held).length, 1);
     const home = parseGrants(JSON.stringify({ readOnly: ['~/reference'] }));
     assert.deepEqual(home.readOnly, [expand('~/reference')]);
     assert.equal(ceilingViolations(home, { network: { mode: 'off', max: 'off' }, readOnly: [expand('~/reference')], readWrite: [] }).length, 0);
@@ -1090,5 +1096,27 @@ test('the grants of one command open real directories only, and a wide one never
       assert.deepEqual(readVerdict({ ...query, path: `${root}/outside`, grants: [] }), { allow: false, code: 'read-protected' });
     } finally { process.env.HOME = previousHome; }
     assert.deepEqual(readVerdict({ ...query, path: `${root}/tree/lib`, grants: [grant('tree', now + 5), grant('tree/lib', now + 9)] }), { allow: true, by: 'readable', expiresAt: now + 9 });
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test('the reach is judged link by link, and never covers a system directory', () => {
+  const root = realpathSync(mkdtempSync('/tmp/hiraishi-reach-'));
+  try {
+    for (const dir of ['reach', 'reach2', 'out']) mkdirSync(`${root}/${dir}`);
+    symlinkSync('../reach', `${root}/out/relative`);
+    symlinkSync('relative/later', `${root}/out/chain`);
+    symlinkSync('loop', `${root}/out/loop`);
+    symlinkSync(`${root}/out`, `${root}/reach/back`);
+    mkdirSync(`${root}/out/a:b`);
+    const reach = [`${root}/reach`];
+    for (const path of ['reach', 'reach/x/../y', 'out/relative/tool', 'out/chain', 'reach/back/tool'])
+      assert.equal(reachedAt(`${root}/${path}`, reach), `${root}/reach`, path);
+    for (const path of ['reach2/tool', 'out/tool', 'missing/tool', 'reach/../out']) assert.equal(reachedAt(`${root}/${path}`, reach), undefined, path);
+    assert.throws(() => reachedAt(`${root}/out/loop`, reach), /Too many links/);
+
+    assert.deepEqual(hostPath([`${root}/out/relative`, `${root}/out`, 'bin', '', `${root}/out/loop`, `${root}/out/a:b`, `${root}/out/`], reach),
+      { kept: [`${root}/out`], dropped: [`${root}/out/relative`, 'bin', ''] });
+    // No sandbox can be granted a system directory, so the widest ceiling leaves the host its own programs.
+    assert.deepEqual(hostPath(['/usr/bin', root], ['/', '/usr']), { kept: [realpathSync('/usr/bin')], dropped: [root] });
   } finally { rmSync(root, { recursive: true, force: true }); }
 });

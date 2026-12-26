@@ -456,7 +456,7 @@ test('cancellation and failing commands are reported without starting work', asy
 test('a host command that an agent could have replaced is not started, and the refusal says how to fix it', async () => {
   const { root, roots, baseline } = setup();
   try {
-    const reach = [`${root}/workspace`, `${root}/cache`, `${root}/other`].map(canonicalPath);
+    const reach = [`${root}/workspace`, `${root}/cache`].map(canonicalPath);
     writeFileSync(`${root}/outside/hc`, '');
     symlinkSync(`${root}/outside`, `${root}/workspace/link`);
     symlinkSync(`${root}/cache/hc`, `${root}/outside/to-cache`);
@@ -466,18 +466,17 @@ test('a host command that an agent could have replaced is not started, and the r
       const outcome = await h.run({ command: 'hc', operation: 'list' });
       return { status: outcome.details.status, text: outcome.content[0]!.text, calls: h.calls.length };
     };
-    for (const [path, why] of [
-      ['workspace/hc', 'the working directory'],
-      ['cache/hc', 'what only a subagent can write'],
-      ['other/hc', 'what only the sandboxes of the parents can write'],
-      ['workspace/link/hc', 'outside, but the agent can point the link elsewhere'],
-      ['outside/to-cache', 'a link from outside into the reach'],
+    for (const [path, through, why] of [
+      ['workspace/hc', 'workspace', 'the working directory'],
+      ['cache/hc', 'cache', 'what the session cannot write itself'],
+      ['workspace/link/hc', 'workspace', 'outside, but the agent can point the link elsewhere'],
+      ['outside/to-cache', 'cache', 'a link from outside into the reach'],
     ] as const) {
       const refused = await start(`${root}/${path}`);
       assert.equal(refused.status, 'blocked', why);
       assert.equal(refused.calls, 0, why);
       assert.match(refused.text, /an agent may have replaced it.*put the program outside those directories and change its path in hostCommands/, why);
-      assert(refused.text.includes(`${root}/${path}`), why);
+      assert(refused.text.includes(`its path ${root}/${path} goes through ${root}/${through}, which`), refused.text);
     }
     for (const path of ['outside/hc', 'outside/safe']) assert.equal((await start(`${root}/${path}`)).status, 'complete', path);
   } finally { rmSync(root, { recursive: true, force: true }); }
@@ -505,13 +504,13 @@ test('a host command finds no program that an agent could have planted on the PA
     const absent = await h.run({ command: 'hc', operation: 'show' });
     assert.equal(absent.details.status, 'failed');
     assert.match(absent.content[0]!.text, /tool.*not found/);
-    assert(absent.content[0]!.text.includes(`PATH without "${root}/workspace", "${root}/cache", "${root}/other", "."`), absent.content[0]!.text);
+    assert(absent.content[0]!.text.includes(`PATH was used without "${root}/workspace", "${root}/cache", "${root}/other", "."`), absent.content[0]!.text);
 
     // With nothing left, a shell would look in its working directory, so the command does not start.
     process.env.PATH = planted;
     const none = await h.run({ command: 'hc', operation: 'show' });
     assert.equal(none.details.status, 'blocked');
-    assert.match(none.content[0]!.text, /no PATH entry is left/);
+    assert.match(none.content[0]!.text, /No PATH entry is left/);
   } finally {
     if (previous === undefined) delete process.env.PATH; else process.env.PATH = previous;
     rmSync(root, { recursive: true, force: true });
@@ -901,13 +900,33 @@ test('a request for a child this bridge never started is refused before spawn', 
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
 
+test('a directory that a sandbox swapped for a link after the configuration was read opens nothing new', async () => {
+  const { root, roots } = setup();
+  try {
+    // Both lie in the working directory, so an agent can replace them.
+    for (const dir of ['out', 'packages']) mkdirSync(`${root}/workspace/${dir}`);
+    const baseline = validateConfig({ readWrite: [`${root}/workspace/out`], maxReadWrite: [`${root}/workspace/packages`] });
+    const ceiling = { networkMode: 'http-get' as const, readOnly: [], readWrite: [...baseline.readWrite, ...baseline.maxReadWrite, `${root}/workspace`] };
+    const swap = (dir: string) => { rmSync(`${root}/workspace/${dir}`, { recursive: true }); symlinkSync(`${root}/outside`, `${root}/workspace/${dir}`); };
+    const h = harness(commands, roots, { baseline, ceiling });
+    swap('packages');
+    const elsewhere = await h.run({ command: 'hc', operation: 'run', name: 'one', cwd: `${root}/outside`, task: 'work' });
+    assert.match(elsewhere.content[0]!.text, /outside is outside this session's writable workspace and write ceiling/);
+    swap('out');
+    const child = await h.run({ command: 'hc', operation: 'run', name: 'two', cwd: `${root}/workspace`, task: 'work' });
+    assert.match(child.content[0]!.text, /workspace\/out is no longer the directory the configuration named/);
+    assert.equal(h.calls.length, 0);
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
 test('every child is marked as one', async () => {
   const { root, roots } = setup();
   try {
-    const h = harness(commands, roots);
+    const reach = ['workspace', 'cache', 'other'].map(name => realpathSync(`${root}/${name}`));
+    const h = harness(commands, roots, { reach });
     await h.run({ command: 'hc', operation: 'run', name: 'fix', cwd: `${root}/workspace`, task: 'work' });
-    // The write roots of this session travel too: a host operation the child runs must not take its programs from there.
-    assert.deepEqual(grantsOf(h.calls[0]!).parent, { protectedNames: ['.git', '.pi'], writeRoots: [realpathSync(`${root}/workspace`)], cwd: realpathSync(`${root}/workspace`) });
+    // What an agent can write here travels too: nothing the child runs on the host may come from there.
+    assert.deepEqual(grantsOf(h.calls[0]!).parent, { protectedNames: ['.git', '.pi'], writeRoots: reach, cwd: realpathSync(`${root}/workspace`) });
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
 

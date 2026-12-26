@@ -21,7 +21,7 @@ Requires Linux (x86-64 or ARM64), Node.js 22.19+, pi 1.11.x, bubblewrap, socat a
 pi install git:github.com/yoshitsugu/pi-hiraishi
 ```
 
-- Keep Hiraishi, its dependencies, Node, the configuration and the programs of `hostCommands` outside writable grants.
+- Keep Hiraishi, its dependencies, Node, the configuration and the programs of `hostCommands` outside the working directory, `readWrite` and `maxReadWrite`.
 - Use a separate installed copy when developing this repository.
 - If isolation fails, tools are refused; there is no unconfined fallback.
 

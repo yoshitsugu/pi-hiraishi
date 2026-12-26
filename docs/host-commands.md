@@ -98,9 +98,14 @@ A host command runs outside the sandbox, so Hiraishi takes no program from a pla
 - A `path` in one of them, or reached through a link in one of them, is refused, and nothing runs. Put the program somewhere else, such as `~/.local/bin` or `/usr/local/bin`, and change its `path`.
 - `PATH` is the one pi was started with, without the directories in those places and without relative entries. A script that calls `git` therefore gets the host's own, not one in the project's `node_modules/.bin` or virtualenv. When a command fails, the result names the entries that were left out. If it needs a program from one of them, install that program elsewhere.
 - With no `PATH` entry left, no host command starts.
-- A wide `maxReadWrite` has a price here. With `~` in it, a program anywhere in your home is refused, `~/.local/bin` included. List the directories you want to delegate instead.
+- The same `PATH` rule holds for bubblewrap, socat and ripgrep, which start the sandbox itself. If one of them is only in such a place, the session does not start, and the message says so.
+- A wide `maxReadWrite` has a price here. With `~` in it, a program anywhere in your home is refused, `~/.local/bin` included. List the directories you want to delegate instead. System directories such as `/usr` are never affected, because no sandbox can be given one.
 
-Hiraishi does not know a directory that you allowed a subagent to write beyond `maxReadWrite`, or one that another pi process can write. It checks the program you name and the directories of `PATH`, not what a program loads by itself, and not a link in a kept directory that leads to a program in one of those places.
+What this check does not know:
+
+- A directory that you allowed a subagent to write beyond `maxReadWrite`, one that another pi process can write, and one that was in these settings earlier. After you take a directory out of `readWrite` or `maxReadWrite`, look at the programs in it before you use them on the host.
+- What a program loads by itself, and a link in a kept `PATH` directory that leads to a program in one of those places.
+- A second name for the same file or directory: a hard link into the project, or a bind mount of it.
 
 ## Environment variables (`env`)
 

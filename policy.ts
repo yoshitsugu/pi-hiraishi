@@ -323,56 +323,64 @@ export const exceedsNetworkCeiling = (requested: NetworkMode | undefined, limit:
 export const configuredNetwork = (config: FileConfig): SessionNetwork => ({ mode: config.networkMode, max: config.maxNetworkMode });
 // The ceiling a session may use. A running session passes its own network, so the mode it has now travels with the
 // ceiling and a caller compares a child against the right one.
+const writeCeiling = (config: FileConfig, cwd: string | undefined) => [...config.readWrite, ...config.maxReadWrite, ...(cwd ? [cwd] : [])];
 export const ceilingOf = (config: FileConfig, cwd: string | undefined, network: SessionNetwork): Ceiling => ({
   network,
   readOnly: [...config.readOnly, ...config.maxReadOnly, ...config.maxReadWrite, ...(cwd ? [cwd] : [])],
-  readWrite: [...config.readWrite, ...config.maxReadWrite, ...(cwd ? [cwd] : [])],
+  readWrite: writeCeiling(config, cwd),
 });
 
 /**
  * Every directory that a sandbox of this session, of a subagent it may start without asking, or of the sessions that
- * started it can write. What the host runs outside a sandbox must not be found there. The paths are taken as they were
- * resolved when the session was configured.
+ * started it can write. What the host runs outside a sandbox must not be found there.
  */
 export const sandboxReach = (config: Config, cwd: string): string[] =>
-  [...new Set([cwd, ...config.readWrite, ...config.maxReadWrite, ...(config.parentWriteRoots ?? [])])];
+  [...new Set([...writeCeiling(config, cwd), ...(config.parentWriteRoots ?? [])])];
 /**
- * Whether a sandbox can decide what is at this path: it lies in the reach, or a link on the way to it does, even when
- * the path ends outside. A path that cannot be followed counts as decided.
+ * The place through which an agent can decide what is at this path: the path itself or a link on the way to it, even when
+ * the path ends outside the reach. undefined when there is none. Throws when the path cannot be followed.
  */
-export function inSandboxReach(path: string, reach: readonly string[]): boolean {
+export function reachedAt(path: string, reach: readonly string[]): string | undefined {
+  // sandboxPaths refuses a write grant on a system directory, so a reach of `/` does not cover one.
+  const reached = (place: string) => reach.some(root => within(place, root)) && !systemWriteRoots.some(root => within(place, root));
+  const parts = (text: string) => text.split(sep).filter(Boolean);
   let real: string = sep, links = 0;
-  const parts = (text: string) => text.split(sep).filter(part => part && part !== '.');
   const rest = parts(resolve(path));
   while (rest.length) {
-    const part = rest.shift()!;
-    if (part === '..') { real = dirname(real); continue; }
-    const next = join(real, part);
-    if (reach.some(root => within(next, root))) return true;
-    let target: string | undefined;
-    try { if (lstatSync(next, { throwIfNoEntry: false })?.isSymbolicLink()) target = readlinkSync(next); } catch { return true; }
-    if (target === undefined) { real = next; continue; }
-    if (++links > 40) return true;
+    const next = join(real, rest.shift()!);
+    if (reached(next)) return next;
+    if (!lstatSync(next, { throwIfNoEntry: false })?.isSymbolicLink()) { real = next; continue; }
+    if (++links > 40) throw new Error(`Too many links: ${path}`);
+    const target = readlinkSync(next);
     rest.unshift(...parts(target));
     if (isAbsolute(target)) real = sep;
   }
-  return false;
+  return undefined;
 }
 /**
  * The PATH entries the host may look programs up in, as real paths, so a link swapped later cannot lead a lookup
- * elsewhere. Left out are relative entries, those in the reach (a virtualenv or node_modules/.bin in the project), and
- * a real path with a colon, which would be read back as two entries.
+ * elsewhere. Dropped are relative entries and those in the reach (a virtualenv or node_modules/.bin in the project). An
+ * entry that cannot be used at all, because it is unreadable or holds a colon, is in neither list.
  */
 export function hostPath(entries: readonly string[], reach: readonly string[]): { kept: string[]; dropped: string[] } {
-  const kept = new Set<string>(), dropped: string[] = [];
+  const kept = new Set<string>(), dropped = new Set<string>();
   for (const entry of entries) {
-    let path: string | undefined;
-    try { if (isAbsolute(entry) && !inSandboxReach(entry, reach)) path = canonicalPath(entry); } catch { /* not usable */ }
-    if (path === undefined || path.includes(':')) dropped.push(entry); else kept.add(path);
+    try {
+      if (!isAbsolute(entry) || reachedAt(entry, reach) !== undefined) { dropped.add(entry); continue; }
+      const path = canonicalPath(entry);
+      if (!path.includes(':')) kept.add(path);
+    } catch { /* not usable */ }
   }
-  return { kept: [...kept], dropped };
+  return { kept: [...kept], dropped: [...dropped] };
 }
-/** The PATH pi itself was started with. */
+/** What to tell about the entries hostPath dropped, when a program was not found or may not have been. */
+export const droppedPathNote = (dropped: readonly string[]): string => {
+  if (!dropped.length) return '';
+  const named = dropped.slice(0, 5).map(entry => JSON.stringify(entry)).join(', ') + (dropped.length > 5 ? ` and ${dropped.length - 5} more` : '');
+  return `PATH was used without ${named}, because an agent can write there or the entry is relative. A program that is needed from there has to be installed outside the working directory, readWrite and maxReadWrite.`;
+};
+export const NO_HOST_PATH = 'No PATH entry is left once the directories that an agent can write are left out (the working directory, readWrite and maxReadWrite). The user can start pi with a PATH that has a directory outside them.';
+/** pi's own PATH. */
 export const pathEntries = (): string[] => process.env.PATH ? process.env.PATH.split(':') : [];
 
 const PARENT_WRITE_ROOTS = 256;
@@ -499,7 +507,9 @@ export function ceilingViolations(grants: Grants, ceiling: Ceiling): string[] {
       violations.push(`${key} ${value} exceeds the session ceiling ${ceiling.network.max}`);
   }
   for (const name of ['readOnly', 'readWrite'] as const) {
-    const roots = ceiling[name].map(canonicalPath);
+    // The roots stay as they were resolved when the session was configured: resolved again, a root that a sandbox swapped
+    // for a link would carry the ceiling to wherever the link leads.
+    const roots = ceiling[name];
     for (const path of [...(grants[name] ?? []), ...(grants.replace?.[name] ?? [])]) {
       if (!roots.some(root => within(canonicalPath(path), root)))
         violations.push(`${name} ${path} is outside the session ceiling`);

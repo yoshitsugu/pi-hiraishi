@@ -4,7 +4,7 @@ import { homedir } from 'node:os';
 import { isAbsolute } from 'node:path';
 import { checkArgumentShapes, type ArgumentSchema } from './argument-shapes.ts';
 import type { ExtensionAPI, ExtensionToolContext, ToolInfo } from '@earendil-works/pi-coding-agent';
-import { canonicalPath, ceilingViolations, exceedsNetworkCeiling, inheritedRefusals, INHERITED_DEFINITION_LIMIT, INHERITED_LIST_LIMIT, hostPath, inSandboxReach, narrowerMode, networkRank, parseGrants, pathEntries, isLoadedFrom, within, type Ceiling, type Config, type Grants, type HostCommand, type HostOperation, type NetworkMode } from './policy.ts';
+import { canonicalPath, ceilingViolations, exceedsNetworkCeiling, inheritedRefusals, INHERITED_DEFINITION_LIMIT, INHERITED_LIST_LIMIT, droppedPathNote, hostPath, narrowerMode, NO_HOST_PATH, networkRank, parseGrants, pathEntries, reachedAt, isLoadedFrom, within, type Ceiling, type Config, type Grants, type HostCommand, type HostOperation, type NetworkMode } from './policy.ts';
 import type { Records } from './records.ts';
 import { INSTRUCTIONS_BUDGET, newest, type InstructionSet } from './instructions.ts';
 import { initialControl, isStopped, offSince, type Control } from './control.ts';
@@ -436,12 +436,13 @@ export function installHostBridge(pi: ExtensionAPI, options: HostOptions) {
     const delegate = (name: 'readOnly' | 'readWrite') => {
       const wanted = [...new Set([...(requested?.[name] ?? []), ...(requested?.replace?.[name] ?? [])].map(canonicalPath))];
       for (const path of wanted)
-        if (!baseline[name].some(root => within(path, canonicalPath(root))))
+        if (!baseline[name].some(root => within(path, root)))
           throw new Error(`${name} ${path} is not in the configuration baseline, so a host-launched child cannot hold it; ask the user to add it to the configuration.`);
-      return unique([
-        ...wanted,
-        ...baseline[name].filter(path => scope.ceiling[name].some(root => within(path, canonicalPath(root)))),
-      ]);
+      const passed = [...new Set([...wanted, ...baseline[name].filter(path => scope.ceiling[name].some(root => within(path, root)))])];
+      // The child resolves what it is given, so a directory that a sandbox swapped for a link would give it the link's target.
+      const moved = passed.find(path => canonicalPath(path) !== path);
+      if (moved !== undefined) throw new Refused(`${moved} is no longer the directory the configuration named: it, or a directory above it, was replaced by a link. Nothing was started. The user has to put it back.`);
+      return passed;
     };
     // A child the caller says nothing about works as this session does now, so delegating a task does not take the
     // network away from it. Raising only the ceiling leaves the child at that mode until it is raised there.
@@ -524,8 +525,8 @@ export function installHostBridge(pi: ExtensionAPI, options: HostOptions) {
       workspace = requestedWorkspace;
     }
     const preview = used.has('{grants}') ? childGrants(requested, scope, request, childCeiling, workspace) : undefined;
-    const cwdOutside = cwd !== undefined && !scope.writable.some(root => within(cwd, canonicalPath(root))) &&
-      !scope.ceiling.readWrite.some(root => within(cwd, canonicalPath(root)));
+    const cwdOutside = cwd !== undefined && !scope.writable.some(root => within(cwd, root)) &&
+      !scope.ceiling.readWrite.some(root => within(cwd, root));
     // The paths the user is about to see. A directory swapped for a symlink while the dialog is open must not become the
     // child's workspace or a grant after the answer.
     const checkedPaths = [...new Set([...(cwd !== undefined ? [cwd] : []), ...(workspace !== undefined ? [workspace] : []), ...grantPaths(requested)])];
@@ -646,12 +647,13 @@ export function installHostBridge(pi: ExtensionAPI, options: HostOptions) {
         for (const [placeholder, value] of [['{name}', p.name], ['{cwd}', p.cwd], ['{task}', p.task], ['{grants}', p.grants], ['{lines}', p.lines]] as const)
           if (value !== undefined && !used.has(placeholder)) throw new Error(`${operation.name} does not accept ${placeholder.slice(1, -1)}`);
         const bin = canonicalPath(command.path);
-        if (inSandboxReach(command.path, scope.reach))
-          throw new Error(`Host command ${command.name} was not started: ${command.path} is, or is reached through, a place that an agent can write (the working directory, readWrite, maxReadWrite, or the same of the session that started this one), so an agent may have replaced it. The user can put the program outside those directories and change its path in hostCommands.`);
+        const reached = reachedAt(command.path, scope.reach);
+        if (reached !== undefined)
+          throw new Refused(`Host command ${command.name} was not started: its path ${command.path} goes through ${reached}, which an agent can write (the working directory, readWrite, maxReadWrite, or the same of the session that started this one), so an agent may have replaced it. The user can put the program outside those directories and change its path in hostCommands.`);
         const path = hostPath(pathEntries(), scope.reach);
         // With an empty PATH, a shell looks a bare command up in its working directory.
         if (!path.kept.length)
-          throw new Error(`Host command ${command.name} was not started: no PATH entry is left once the directories that an agent can write are left out. The user can start pi with a PATH that has a directory outside the working directory, readWrite and maxReadWrite.`);
+          throw new Refused(`Host command ${command.name} was not started. ${NO_HOST_PATH}`);
         const timeout = Math.min(p.timeoutSeconds ?? operation.timeoutSeconds ?? 120, operation.timeoutSeconds ?? 3600);
         const usesName = used.has('{name}');
         const { argv, issued } = await substitute(operation.argv, p, operation, command.name, scope, timeout, signal, ctx, () => {
@@ -675,11 +677,9 @@ export function installHostBridge(pi: ExtensionAPI, options: HostOptions) {
         // A use of a registered operation is recorded with how it ended; a program that does not exist shows as failed.
         records?.grant('host-command', `${command.name} ${operation.name}`, { usesName, status: outcome.aborted ? 'cancelled' : outcome.failed ? 'failed' : 'complete' });
         // Redact before clipping: a child's output can echo its argv, token included, from any operation.
-        const missing = outcome.failed && path.dropped.length
-          ? `\n[Hiraishi: this program was given a PATH without ${path.dropped.map(entry => JSON.stringify(entry)).join(', ')}, because an agent can write there or the entry is not usable. If it needs a program from there, the user can install that program outside the working directory, readWrite and maxReadWrite.]` : '';
         const text = redact(outcome.output || `${command.name} ${operation.name} finished without output.`);
         if (outcome.aborted) return result('cancelled', 'Host command cancelled.');
-        if (outcome.failed) return result('failed', clip(text) + redact(missing));
+        if (outcome.failed) return result('failed', clip(text) + (path.dropped.length ? `\n[Hiraishi: ${redact(droppedPathNote(path.dropped))}]` : ''));
         if (usesName && command.starts === operation.name && p.name) trackedChildren(command.name).add(p.name);
         return result('complete', clip(text));
       } catch (error) {
