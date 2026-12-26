@@ -1086,14 +1086,14 @@ integration('whatever is in HOME at those places, a session starts and a read gr
   const home = `${root}/home`, project = `${root}/project`, debug = `${home}/.claude/debug`, previousHome = process.env.HOME;
   mkdirSync(`${home}/.npm`, { recursive: true }); mkdirSync(`${project}/logs`, { recursive: true });
   process.env.HOME = `${home}//`;
-  const session = async (body: (session: SandboxSession) => Promise<void>) => {
-    const started = new SandboxSession(project, `${root}/config.json`, validateConfig(socatPath ? { socatPath } : {}));
+  const session = async (body: (session: SandboxSession) => Promise<void>, readWrite: string[] = []) => {
+    const started = new SandboxSession(project, `${root}/config.json`, validateConfig({ ...(socatPath ? { socatPath } : {}), readWrite }));
     try { await started.start(); await body(started); } finally { await started.stop(); }
   };
   try {
     // A file in the place of a directory, and a link a sandbox with ~/.npm could leave.
     writeFileSync(`${home}/.claude`, ''); symlinkSync('_logs', `${home}/.npm/_logs`);
-    await session(async started => assert.equal((await shell(started, 'echo x > file')).exitCode, 0));
+    for (const readWrite of [[], [`${home}/.npm`]]) await session(async started => assert.equal((await shell(started, 'echo x > file')).exitCode, 0), readWrite);
     rmSync(`${home}/.claude`); mkdirSync(`${home}/.claude`); symlinkSync(`${project}/logs`, debug);
     await session(async started => {
       assert.equal((await shell(started, 'echo x > logs/file')).exitCode, 0, 'a link there does not take the working directory away');
@@ -1141,6 +1141,10 @@ integration('a readOnly grant around the working directory opens nothing through
       // An entry that becomes a link while the session runs.
       renameSync(`${f.root}/tree/swapped`, `${f.root}/tree/before`); symlinkSync(`${f.root}/private`, `${f.root}/tree/swapped`);
       for (const session of [f.session, inChild!]) await check(session);
+      // The entries are listed again when the sandbox starts again.
+      await f.session.changeMode('off');
+      assert.match((await shell(f.session, `cat ${f.root}/tree/before/file`)).output, /^library/);
+      await check(f.session);
     } finally { await child.close(); }
   } finally { await f.cleanup(); }
 });
