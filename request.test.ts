@@ -55,9 +55,9 @@ function harness(options: { mode?: NetworkMode; allow?: string[]; deny?: string[
     stops: options.stops?.() ?? 0,
   }));
   const heldNotices: string[] = [];
-  let heldNumber = 0;
+  let heldCount = 0;
   const held: HeldRequests = new HeldRequests({
-    records, worker: () => false, nextNumber: () => ++heldNumber, toParent: () => undefined, toWorker: () => {}, stopped: () => false, redact: text => text, notify: text => { heldNotices.push(text); }, changed: () => {},
+    records, worker: () => false, newCode: () => `k${++heldCount}`, toParent: () => undefined, toWorker: () => {}, stopped: () => false, redact: text => text, notify: text => { heldNotices.push(text); }, changed: () => {},
     decide: (asked, allow) => installed.decideHeld(session, asked, allow),
   });
   const installed = installRequest(pi as any, { session: () => session, held, caller: active => active === session ? caller : undefined, records, control, ...(options.deadlineMs !== undefined ? { deadlineMs: options.deadlineMs } : {}), ...(options.operations ? { operations: options.operations } : {}), ...(options.instructions ? { instructions: instructed } : {}), ...(options.runner ? { run: options.runner } : {}), ...(options.fromParent ? { fromParent: options.fromParent } : {}), dialogs: options.dialogs ?? new DialogService({ records }), ...(options.worker ? { worker: () => true } : {}), ...(options.refuseInChildren ? { refuseInChildren: options.refuseInChildren } : {}), ...(options.pendingInstructions ? { pendingInstructions: options.pendingInstructions } : {}) });
@@ -3025,7 +3025,7 @@ test('every question an off makes pointless can be taken back, and a definition 
   } finally { h.close(); }
 });
 
-/** A session whose user was away: one request for `effect` ran out of time and is held as number 1. */
+/** A session whose user was away: one request for `effect` ran out of time and is held as k1. */
 const heldHarness = async (effect: 'get' | 'send', options: Parameters<typeof harness>[0] = {}, input: Record<string, unknown> = {}) => {
   const h = harness({ deadlineMs: 40, hold: true, ...(effect === 'get' ? { auditor: false as const } : {}), ...options });
   const outcome = await h.run({ effect: `${effect} away.invalid`, reason: 'fetch the release', ...input });
@@ -3039,10 +3039,10 @@ test('a get or a send that ran out of time is held, and allowing it later grants
     const { h, text } = await heldHarness(effect, {}, { minutes: 5 });
     try {
       assert.match(text, /The request is held: the user may still allow it later/);
-      assert.match(h.installed.screen(h.session), new RegExp(`保留: 1 件.*\n- 1: ${effect} https://away\\.invalid/\\(5分`));
+      assert.match(h.installed.screen(h.session), new RegExp(`保留: 1 件.*\n- k1: ${effect} https://away\\.invalid/\\(5分`));
       assert.deepEqual(h.session.activeGrants(), []);
       const allowedAt = Date.now();
-      assert.equal(h.held.answer('1', true), undefined);
+      assert.equal(h.held.answer('k1', true), undefined);
       const [grant] = h.session.activeGrants();
       assert.deepEqual({ host: grant!.host, effect: grant!.effect }, { host: 'away.invalid', effect });
       assert(grant!.expiresAt >= allowedAt + 5 * 60_000 && grant!.expiresAt < allowedAt + 6 * 60_000, 'the minutes count from the allow');
@@ -3064,17 +3064,17 @@ test('an allow after the deadline passes the rules as they are then: an off, a r
     const off = await heldHarness(effect, { halted: () => halted });
     try {
       halted = true;
-      off.h.held.answer('1', true);
+      off.h.held.answer('k1', true);
       assert.deepEqual(off.h.session.activeGrants(), [], 'off');
       assert.equal(off.h.messages.length, 0);
       assert.equal(off.h.held.count, 1, 'an off keeps the request for after the on');
       halted = false;
       off.h.session.mode = 'off';
-      off.h.held.answer('1', true);
+      off.h.held.answer('k1', true);
       assert.deepEqual(off.h.session.activeGrants(), [], 'a mode that admits nothing is an off too');
       assert.equal(off.h.held.count, 1);
       off.h.session.mode = 'allowlist';
-      off.h.held.answer('1', true);
+      off.h.held.answer('k1', true);
       assert.equal(off.h.session.activeGrants().length, 1, 'the user allowed it again after the on');
     } finally { off.h.close(); }
 
@@ -3087,7 +3087,7 @@ test('an allow after the deadline passes the rules as they are then: an off, a r
       const { h } = await heldHarness(effect);
       try {
         change(h);
-        h.held.answer('1', true);
+        h.held.answer('k1', true);
         assert.deepEqual(h.session.activeGrants(), [], name);
         assert.equal(h.messages.length, 0, name);
         assert.equal(h.held.count, 0, name);
@@ -3100,7 +3100,7 @@ test('an allow after the deadline passes the rules as they are then: an off, a r
     const { h } = await heldHarness(effect);
     try {
       (h.session as unknown as { state: string }).state = 'changing';
-      h.held.answer('1', true);
+      h.held.answer('k1', true);
       assert.deepEqual(h.session.activeGrants(), [], 'a sandbox that is changing takes no grant');
       assert.equal(h.held.count, 1);
     } finally { h.close(); }
@@ -3111,7 +3111,7 @@ test('denying a held request is the refusal the dialog makes, and starts nothing
   for (const effect of ['get', 'send'] as const) {
     const { h } = await heldHarness(effect);
     try {
-      h.held.answer('1', false);
+      h.held.answer('k1', false);
       assert.deepEqual([h.session.deniedHosts(), h.session.deniedSendHosts()], effect === 'get' ? [['away.invalid'], []] : [[], ['away.invalid']]);
       assert.equal(h.held.count, 0);
       assert.equal(h.messages.length, 0);
@@ -3129,7 +3129,7 @@ test('an answer to a held request is not recorded as part of the call that happe
     const { h } = await heldHarness('send');
     try {
       h.records.enter('call-7', 'bash', 'npm test');
-      h.held.answer('1', allow);
+      h.held.answer('k1', allow);
       const recorded = h.entries.filter(entry => entry.data.kind === 'request' || entry.data.kind === 'held').slice(-2).map(entry => entry.data);
       assert.deepEqual(recorded.map(data => [data.kind, data.tool, data.command]), [['request', undefined, undefined], ['held', undefined, undefined]]);
     } finally { h.close(); }
@@ -3141,7 +3141,7 @@ test('allowing what is open by then keeps the grant that opened it, and still te
   try {
     const expiresAt = Date.now() + 100 * 60_000;
     h.session.grantNetwork('away.invalid', expiresAt, 'get', 'auditor');
-    h.held.answer('1', true);
+    h.held.answer('k1', true);
     assert.deepEqual(h.session.grantFor('away.invalid', 'get'), { host: 'away.invalid', effect: 'get', expiresAt, by: 'auditor' });
     assert.equal(h.held.count, 0);
     assert.match(h.messages[0]!.message.content, /already admits GET https:\/\/away\.invalid/);
@@ -3167,7 +3167,7 @@ test('an answer to a held request stands over an auditor that was still judging 
         h.outputs.push({ get stopReason() {
           if (h.held.count) {
             if ('extendMinutes' in input && allow) h.session.grantNetwork('a0.invalid', at + 60 * 60_000, 'get', 'user');
-            h.held.answer('1', allow);
+            h.held.answer('k1', allow);
           }
           return answer.stopReason;
         }, content: answer.content });
@@ -3194,7 +3194,7 @@ test('an off or a changing sandbox while the auditor judges is never answered as
         const answer = reply(decision);
         h.outputs.push({ get stopReason() {
           if (h.held.count) {
-            h.held.answer('1', true);
+            h.held.answer('k1', true);
             if (change === 'off') halted = true; else (h.session as unknown as { state: string }).state = 'changing';
           }
           return answer.stopReason;
@@ -3210,7 +3210,7 @@ test('an off or a changing sandbox while the auditor judges is never answered as
 test('a refusal that arrives while a dialog for the same host is open stands over an allow in it', async () => {
   for (const [effect, scope] of [['get', 'host'], ['send', 'send'], ['send', 'host']] as const) {
     const h = harness({ auditor: false, dialogs: { canAsk: () => true, ask: async () => {
-      if (scope === 'send') h.held.answer('1', false); else h.session.denyNetwork('a.invalid');
+      if (scope === 'send') h.held.answer('k1', false); else h.session.denyNetwork('a.invalid');
       return { kind: 'chosen', choice: '許可' };
     } } as unknown as DialogService });
     try {
@@ -3226,7 +3226,7 @@ test('a refusal of the user is handed to the running subagents', async () => {
   const refused: unknown[] = [];
   const { h } = await heldHarness('send', { refuseInChildren: (...refusal) => { refused.push(refusal); } });
   try {
-    h.held.answer('1', false);
+    h.held.answer('k1', false);
     assert.deepEqual(refused, [['send', 'away.invalid']]);
   } finally { h.close(); }
 });
@@ -3240,7 +3240,7 @@ test('a grant or a refusal for the same host takes back the held requests it dec
     const h = harness();
     try {
       hold(h);
-      h.held.answer(effect === 'get' ? '1' : '2', allow);
+      h.held.answer(effect === 'get' ? 'k1' : 'k2', allow);
       assert.deepEqual(h.held.lines().filter(line => line.includes('//a.invalid')).map(line => /(get|send) https/.exec(line)![1]), left, `${effect} ${allow}`);
       assert.equal(h.held.count, left.length + 1, 'another host is untouched');
     } finally { h.close(); }

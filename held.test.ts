@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
-import { HELD_LIMIT, HeldRequests, parseHeldDecision, parseHeldRequest, type HeldDecision, type HeldPeer, type HeldRequest } from './held.ts';
+import { HELD_LIMIT, heldCode, HeldRequests, parseHeldDecision, parseHeldRequest, type HeldDecision, type HeldPeer, type HeldRequest } from './held.ts';
 import { Records } from './records.ts';
 import { connectRoute, ROUTE_VERSION, RouteServer, type RouteConnection } from './route.ts';
 import { connect as connectSocket } from 'node:net';
@@ -13,14 +13,14 @@ const waitFor = async (predicate: () => boolean, message: string) => {
 };
 
 /** One session's held requests. `outcome` is what running the rules says; `decided` lists what was run. */
-function held(options: { worker?: boolean; toParent?: () => RouteConnection | undefined; server?: () => RouteServer } = {}) {
+function held(options: { worker?: boolean; toParent?: () => RouteConnection | undefined; server?: () => RouteServer; newCode?: () => string } = {}) {
   const entries: any[] = [];
   const records = new Records();
   records.attach((_type, data) => entries.push(data));
-  let number = 0;
+  let made = 0;
   const state = { outcome: { outcome: 'granted' } as HeldDecision, stopped: false, onDecide: () => {}, decided: [] as [HeldRequest, boolean][], notices: [] as string[], entries, changes: 0 };
   const requests: HeldRequests = new HeldRequests({
-    records, worker: () => options.worker ?? false, nextNumber: () => ++number, toParent: options.toParent ?? (() => undefined),
+    records, worker: () => options.worker ?? false, newCode: options.newCode ?? (() => `k${++made}`), toParent: options.toParent ?? (() => undefined),
     toWorker: (peer, id, allow) => options.server?.().decide(peer, id, allow),
     stopped: () => state.stopped,
     decide: (request, allow) => { state.decided.push([request, allow]); state.onDecide(); return allow ? state.outcome : { outcome: 'denied' }; },
@@ -31,21 +31,21 @@ function held(options: { worker?: boolean; toParent?: () => RouteConnection | un
 }
 const outcomes = (entries: any[]) => entries.filter(entry => entry.kind === 'held').map(entry => entry.outcome);
 
-test('a held request is announced, listed with its number, and leaves the list when it is decided', () => {
+test('a held request is announced, listed with its code, and leaves the list when it is decided', () => {
   const h = held();
   assert.deepEqual(h.requests.lines(), []);
   assert.equal(h.requests.hold(asked('upload.invalid', 'send', 'line one\nline two\u202e')), true);
   assert.equal(h.requests.count, 1);
-  assert.deepEqual(h.notices, ['Hiraishi: 時間切れの要求を保留にしました。1: send https://upload.invalid/(60分、すべてのメソッド。リモートを変えうる)。許可: /hiraishi allow 1、拒否: /hiraishi deny 1']);
-  assert.deepEqual(h.requests.lines(Date.now() + 5 * 60_000 + 1000), ['保留: 1 件(許可: /hiraishi allow <番号>、拒否: /hiraishi deny <番号>)',
-    '- 1: send https://upload.invalid/(60分、すべてのメソッド。リモートを変えうる)、5分前、理由: line one line two']);
-  assert.equal(h.requests.answer('1', true), undefined);
+  assert.deepEqual(h.notices, ['Hiraishi: 時間切れの要求を保留にしました。k1: send https://upload.invalid/(60分、すべてのメソッド。リモートを変えうる)。許可: /hiraishi allow k1、拒否: /hiraishi deny k1']);
+  assert.deepEqual(h.requests.lines(Date.now() + 5 * 60_000 + 1000), ['保留: 1 件(許可: /hiraishi allow <符号>、拒否: /hiraishi deny <符号>)',
+    '- k1: send https://upload.invalid/(60分、すべてのメソッド。リモートを変えうる)、5分前、理由: line one line two']);
+  assert.equal(h.requests.answer('k1', true), undefined);
   assert.deepEqual(h.decided, [[asked('upload.invalid', 'send', 'line one line two'), true]]);
-  assert.match(h.notices.at(-1)!, /保留 1 を許可しました/);
+  assert.match(h.notices.at(-1)!, /保留 k1 を許可しました/);
   assert.equal(h.requests.count, 0);
   assert.deepEqual(outcomes(h.entries), ['held', 'granted']);
   assert.equal(new Set(h.entries.map(entry => entry.id)).size, 1);
-  assert.match(h.requests.answer('1', true)!, /今は保留がありません/, 'a decided number decides nothing again');
+  assert.match(h.requests.answer('k1', true)!, /今は保留がありません/, 'a decided code decides nothing again');
   assert.equal(h.decided.length, 1);
 });
 
@@ -54,38 +54,59 @@ test('an answer that cannot take effect yet keeps the request, and the rules end
   h.requests.hold(asked());
   for (const outcome of ['stopped', 'not-ready'] as const) {
     h.outcome = { outcome };
-    assert.equal(h.requests.answer('1', true), undefined);
-    assert.match(h.notices.at(-1)!, /保留 1 は残っています/, outcome);
+    assert.equal(h.requests.answer('k1', true), undefined);
+    assert.match(h.notices.at(-1)!, /保留 k1 は残っています/, outcome);
     assert.equal(h.requests.count, 1, outcome);
   }
   h.outcome = { outcome: 'open' };
-  h.requests.answer('1', true);
-  assert.match(h.notices.at(-1)!, /保留 1 の宛先は、.*すでに通ります。新しい付与は作っていません/);
+  h.requests.answer('k1', true);
+  assert.match(h.notices.at(-1)!, /保留 k1 の宛先は、.*すでに通ります。新しい付与は作っていません/);
   h.requests.hold(asked());
   h.outcome = { outcome: 'rules', code: 'deny-list' };
-  h.requests.answer('2', true);
+  h.requests.answer('k2', true);
   assert.match(h.notices.at(-1)!, /許可できません.*deny-list/);
   assert.equal(h.requests.count, 0);
   h.requests.hold(asked());
-  h.requests.answer('3', false);
-  assert.match(h.notices.at(-1)!, /保留 3 を拒否しました.*への送信/);
+  h.requests.answer('k3', false);
+  assert.match(h.notices.at(-1)!, /保留 k3 を拒否しました.*への送信/);
   assert.deepEqual(outcomes(h.entries), ['held', 'open', 'held', 'rules', 'held', 'denied']);
 });
 
-test('only a number of the list decides, and the message names the numbers that are there', () => {
+test('only a code of the list decides, and the message names the codes that are there', () => {
   const h = held();
   h.requests.hold(asked('a.invalid'));
   h.requests.hold(asked('b.invalid'));
-  for (const argument of ['', '3', '0', '-1', '1 2', '1.0', 'a.invalid', '１']) assert.match(h.requests.answer(argument, true)!, /番号を指定してください: \/hiraishi allow <番号>\(今の保留: 1、2\)/, argument);
+  for (const argument of ['', 'k3', '1', 'k', 'k1 k2', 'K1', 'a.invalid', 'ｋ１']) assert.match(h.requests.answer(argument, true)!, /符号を指定してください: \/hiraishi allow <符号>\(今の保留: k1、k2\)/, argument);
   assert.equal(h.decided.length, 0);
 });
 
-test('asking for the same effect again replaces the request under a new number', () => {
+test('a code is four characters that are not read as one another, and does not follow the one before it', () => {
+  const codes = Array.from({ length: 2000 }, heldCode);
+  for (const code of codes) assert.match(code, /^[2-9a-hjkmnp-z]{4}$/);
+  // 2000 random codes of 923521 repeat about twice.
+  assert(new Set(codes).size > 1900);
+  // Every place takes every character. A counter, which starts over with pi, would leave the first places as they are.
+  for (let place = 0; place < 4; place++) assert.equal(new Set(codes.map(code => code[place])).size, 31, `place ${place}`);
+});
+
+test('a code that a held request has is not given to another', () => {
+  const codes = ['aaaa', 'aaaa', 'bbbb', 'bbbb', 'aaaa', 'cccc', 'cccc', 'dddd', 'dddd', 'eeee'];
+  const h = held({ newCode: () => codes.shift()! });
+  for (const host of ['a.invalid', 'b.invalid', 'c.invalid']) h.requests.hold(asked(host));
+  // Nor to one of a worker, or the other way round.
+  h.requests.receive({ name: 'fix', cwd: '/w' }, randomUUID(), asked('d.invalid'));
+  h.requests.hold(asked('e.invalid'));
+  h.requests.answer('bbbb', true);
+  assert.deepEqual(h.decided.map(([request]) => request.host), ['b.invalid']);
+  assert.match(h.requests.answer('bbbb', true)!, /今の保留: aaaa、cccc、dddd、eeee/);
+});
+
+test('asking for the same effect again replaces the request under a new code', () => {
   const h = held();
   h.requests.hold(asked('a.invalid'));
   h.requests.hold({ ...asked('a.invalid'), minutes: 5 });
   h.requests.hold(asked('a.invalid', 'get'));
-  assert.match(h.requests.answer('1', true)!, /今の保留: 2、3/);
+  assert.match(h.requests.answer('k1', true)!, /今の保留: k2、k3/);
   assert.equal(h.decided.length, 0);
 });
 
@@ -100,10 +121,10 @@ test('a decision that throws leaves the request where it was', () => {
   const h = held();
   h.requests.hold(asked());
   h.onDecide = () => { throw new Error('broken'); };
-  assert.throws(() => h.requests.answer('1', true), /broken/);
+  assert.throws(() => h.requests.answer('k1', true), /broken/);
   assert.equal(h.requests.count, 1);
   h.onDecide = () => {};
-  h.requests.answer('1', true);
+  h.requests.answer('k1', true);
   assert.equal(h.requests.count, 0);
 });
 
@@ -112,7 +133,7 @@ test('a request that settles others while it is decided is still the one reporte
   h.requests.hold(asked('a.invalid', 'get'));
   h.requests.hold(asked('a.invalid', 'send'));
   h.onDecide = () => h.requests.settle(request => request.host === 'a.invalid');
-  h.requests.answer('2', true);
+  h.requests.answer('k2', true);
   assert.equal(h.requests.count, 0);
   assert.deepEqual(outcomes(h.entries), ['held', 'held', 'dropped', 'granted']);
 });
@@ -163,27 +184,27 @@ test('a worker request is listed and decided by the parent, while the worker run
     assert.equal(h.worker.requests.hold(asked('upload.invalid', 'send', `token ${h.token}`)), true);
     await waitFor(() => h.parent.requests.count === 1, 'the parent lists it');
     assert.deepEqual(h.worker.notices, [], 'the worker shows no notice of its own');
-    assert.match(h.parent.notices[0]!, /1: send https:\/\/upload\.invalid\/\(60分、すべてのメソッド。リモートを変えうる、作業者 fix\("\/work"\)\)/);
+    assert.match(h.parent.notices[0]!, /k1: send https:\/\/upload\.invalid\/\(60分、すべてのメソッド。リモートを変えうる、作業者 fix\("\/work"\)\)/);
     assert(!h.parent.requests.lines().join('\n').includes(h.token), 'a token never reaches the screen');
     assert.match(h.worker.requests.lines()[0]!, /保留: 1 件\(親の画面で決める\)/);
 
-    assert.match(h.worker.requests.answer('1', true)!, /親の画面で決めてください/);
+    assert.match(h.worker.requests.answer('k1', true)!, /親の画面で決めてください/);
     assert.equal(h.worker.decided.length, 0, 'whatever types into the worker decides nothing');
     assert.equal(h.worker.entries.at(-1)!.kind, 'denial');
 
     h.worker.outcome = { outcome: 'stopped' };
-    assert.equal(h.parent.requests.answer('1', true), undefined);
-    assert.match(h.parent.requests.answer('1', true)!, /返事を待っています/);
+    assert.equal(h.parent.requests.answer('k1', true), undefined);
+    assert.match(h.parent.requests.answer('k1', true)!, /返事を待っています/);
     await waitFor(() => h.parent.notices.length === 2, 'the reply');
     assert.match(h.parent.notices[1]!, /残っています。親と作業者の両方で \/hiraishi on/);
 
     // The parent knows its own off, so an allow does not depend on whether the worker has heard of it.
     h.worker.outcome = { outcome: 'granted' };
     h.parent.stopped = true;
-    h.parent.requests.answer('1', true);
+    h.parent.requests.answer('k1', true);
     assert.match(h.parent.notices[2]!, /残っています。親と作業者の両方で/);
     h.parent.stopped = false;
-    h.parent.requests.answer('1', true);
+    h.parent.requests.answer('k1', true);
     await waitFor(() => h.parent.requests.count === 0, 'the row is gone');
     assert.equal(h.worker.requests.count, 0);
     assert.equal(h.parent.decided.length, 0, 'the parent runs no rule for a worker');
@@ -202,7 +223,7 @@ test('a worker that takes its request back while the answer is on its way decide
     h.worker.requests.hold(asked());
     await waitFor(() => h.parent.requests.count === 1, 'the parent lists it');
     // Both sides write before either reads: the answer and the withdrawal cross on the wire.
-    h.parent.requests.answer('1', true);
+    h.parent.requests.answer('k1', true);
     h.worker.requests.settle(() => true);
     await waitFor(() => h.parent.requests.count === 0, 'the row is gone');
     assert.match(h.parent.notices.at(-1)!, /先に取り下げました/);
@@ -263,7 +284,7 @@ test('a failure while a held line is read ends that connection, not pi', async (
     h.worker.requests.hold(asked());
     await waitFor(() => h.parent.requests.count === 1, 'the parent lists it');
     h.worker.onDecide = () => { throw new Error('broken'); };
-    h.parent.requests.answer('1', true);
+    h.parent.requests.answer('k1', true);
     await waitFor(() => h.parent.requests.count === 0, 'the connection ended');
     assert(h.disconnected());
   } finally { h.close(); }
@@ -285,7 +306,7 @@ test('the requests of a worker end with its connection', async () => {
     await waitFor(() => h.parent.requests.count === 2, 'the parent lists both');
     h.connection.close();
     await waitFor(() => h.parent.requests.count === 1, 'the worker row is gone');
-    assert.match(h.parent.notices.at(-1)!, /作業者 fix との接続が切れたので、保留 2 は消えました/);
+    assert.match(h.parent.notices.at(-1)!, /作業者 fix との接続が切れたので、保留 k2 は消えました/);
     assert.match(h.parent.requests.lines()[1]!, /own\.invalid/, "the parent's own request stays");
     assert.equal(h.worker.requests.hold(asked('late.invalid')), false, 'a request that cannot be handed over is not held');
     assert.equal(h.worker.requests.count, 1);

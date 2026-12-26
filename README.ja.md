@@ -48,7 +48,7 @@ pi install git:github.com/yoshitsugu/pi-hiraishi
 | `denyRead` | `.env`など、読ませないファイルやディレクトリ。 |
 | `network` | 通信の宛先の一覧`allow`と`deny`。 |
 
-設定を変更したら、新しいセッションか`/reload`で反映されます。Hiraishiを更新したときは、動いている親もすべて`/reload`するか再起動してください。設定項目の一覧、パスの書き方、保護する名前は[設定](docs/configuration.ja.md)にあります。
+設定を変更したら、新しいセッションか`/reload`で反映されます。Hiraishiを更新したときは、動いている作業者を終わらせ、動いている親もすべて`/reload`するか再起動してから、作業者を親から起動し直してください。動かしたままの作業者は親につながり直さず、親の`off`も届きません。設定項目の一覧、パスの書き方、保護する名前は[設定](docs/configuration.ja.md)にあります。
 
 ## コマンド
 
@@ -58,7 +58,7 @@ pi install git:github.com/yoshitsugu/pi-hiraishi
 | `/hiraishi off` | 許可の一覧（`network.allow`）も期限内の付与も拒否し、走っているツール、サブエージェントのサンドボックス、ホストの操作を止め、`/hiraishi on`か別のモードを選ぶまでホストの操作を実行しません。実行中のhost commandは止まりません。offは、このセッションへの[経路](docs/host-commands.ja.md#親への経路)を持つ作業者にも届きます。offのまま`/tree`で移動したときは戻り方を1回知らせます。親がoffの間は、`/hiraishi on`を案内せず、親offの戻り方を案内します。 |
 | `/hiraishi on` | [決め方の規則](docs/network.ja.md#モードとhiraishi)に従って覚えているモードに戻します。何も選んでいないときの戻り先は設定のモードで、設定が`off`のときだけ`allowlist`です。セッションの上限は超えません。`/tree`と、セッションの切り替え中に打ったoffの扱いも同じ節にあります。 |
 | `/hiraishi <mode>` | `off`、`allowlist`、`http-get`、`http-all`に、`maxNetworkMode`まで切り替えます。実行中のツールと接続は止まります。 |
-| `/hiraishi allow <番号>`、`/hiraishi deny <番号>` | ダイアログが[時間切れになった要求](docs/network.ja.md#時間内に答えなかった要求)を、作業者の分も含めて決めます。許可すると規則を通し直し、求めたエージェントを再び動かします。 |
+| `/hiraishi allow <符号>`、`/hiraishi deny <符号>` | ダイアログが[時間切れになった要求](docs/network.ja.md#時間内に答えなかった要求)を、作業者の分も含めて決めます。許可すると規則を通し直し、求めたエージェントを再び動かします。 |
 | `/hiraishi revoke <名前>` | 全プロジェクトから、辞書のホストの操作を取り消します。 |
 
 `/hiraishi-network`は同じコマンドの古い名前です。詳しくは[ネットワーク](docs/network.ja.md)を参照してください。

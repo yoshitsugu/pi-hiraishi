@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto';
+import { randomInt, randomUUID } from 'node:crypto';
 import { keysOnly, object, visible } from './dialogs.ts';
 import { MAX_GRANT_MINUTES, networkDenialActions, normalizeHost, type NetworkDenialCode } from './policy.ts';
 import { recordText, type Records } from './records.ts';
@@ -6,6 +6,10 @@ import { recordText, type Records } from './records.ts';
 /** How many requests one session may hold. A worker's count on their own, on both ends of the route. */
 export const HELD_LIMIT = 16;
 const REASON_CHARACTERS = 300;
+// Without 0, o, 1, l and i, which are easily read as one another.
+const CODE_CHARACTERS = '23456789abcdefghjkmnpqrstuvwxyz';
+/** What the user types to name a held request: random, so a code read before pi was restarted names a later one only by chance. */
+export const heldCode = (): string => Array.from({ length: 4 }, () => CODE_CHARACTERS[randomInt(CODE_CHARACTERS.length)]).join('');
 
 /** What a held request keeps: values only. The call that asked has ended, and an allow runs the rules from the start. */
 export interface HeldRequest {
@@ -16,7 +20,7 @@ export interface HeldRequest {
 /** The worker a row belongs to, one object per connection. A row without one is this session's own. */
 export interface HeldPeer { readonly name: string; readonly cwd: string }
 export interface HeldRow {
-  readonly id: string; readonly number: number; readonly at: number; readonly request: HeldRequest;
+  readonly id: string; readonly code: string; readonly at: number; readonly request: HeldRequest;
   readonly peer?: HeldPeer;
   /** The worker's name and directory as they are shown and recorded. */
   readonly worker?: { readonly name: string; readonly cwd: string };
@@ -45,7 +49,7 @@ export function parseHeldDecision(value: unknown): HeldDecision | undefined {
     ? { outcome: value.outcome } : undefined;
 }
 
-/** What the dialog showed before its choices, on one line: an answer by number must not know less than an answer there. */
+/** What the dialog showed before its choices, on one line: an answer by code must not know less than an answer there. */
 const describe = ({ request, worker }: HeldRow): string => [
   `${request.effect} https://${request.host}/(${Number(request.minutes.toFixed(2))}分`,
   ...(request.effect === 'send' ? ['すべてのメソッド。リモートを変えうる'] : []),
@@ -56,8 +60,8 @@ const describe = ({ request, worker }: HeldRow): string => [
 export interface HeldOptions {
   records?: Records;
   worker: () => boolean;
-  /** A number no request of this pi process had before, so an old one never allows a new request. */
-  nextNumber: () => number;
+  /** For the tests: the codes to use instead of random ones. */
+  newCode?: () => string;
   /** A worker's connection to the session that shows its requests. False when the request cannot be handed over. */
   toParent: () => { hold(id: string, request: HeldRequest): boolean; release(id: string): void; decided(id: string, decision: HeldDecision): void } | undefined;
   /** Hand the user's answer to the worker that holds the request. */
@@ -111,7 +115,7 @@ export class HeldRequests {
     const row = this.find(peer, id);
     if (!row) return;
     this.drop(row, 'dropped');
-    if (row.deciding) this.options.notify(`Hiraishi: 保留 ${row.number} は、作業者が先に取り下げました。`);
+    if (row.deciding) this.options.notify(`Hiraishi: 保留 ${row.code} は、作業者が先に取り下げました。`);
   }
 
   /** The user's answer reached the worker that holds the request. */
@@ -127,19 +131,19 @@ export class HeldRequests {
     if (row?.deciding) this.report(row, decision);
   }
 
-  /** `/hiraishi allow <number>` and `/hiraishi deny <number>`. Returns what to say when nothing was decided. */
+  /** `/hiraishi allow <code>` and `/hiraishi deny <code>`. Returns what to say when nothing was decided. */
   answer(argument: string, allow: boolean): string | undefined {
     const verb = allow ? 'allow' : 'deny';
     if (this.options.worker()) {
       this.options.records?.denial('held', `${verb} ${argument}`, 'worker');
       return '作業者の保留は、親の画面で決めてください。この画面からは決められません。';
     }
-    const row = /^\d+$/.test(argument) ? this.rows.find(row => row.number === Number(argument)) : undefined;
+    const row = this.rows.find(row => row.code === argument);
     if (!row) {
-      const numbers = this.rows.map(row => row.number).join('、');
-      return `番号を指定してください: /hiraishi ${verb} <番号>(${numbers ? `今の保留: ${numbers}` : '今は保留がありません'})`;
+      const codes = this.rows.map(row => row.code).join('、');
+      return `符号を指定してください: /hiraishi ${verb} <符号>(${codes ? `今の保留: ${codes}` : '今は保留がありません'})`;
     }
-    if (row.deciding) return `保留 ${row.number} は、作業者の返事を待っています。`;
+    if (row.deciding) return `保留 ${row.code} は、作業者の返事を待っています。`;
     if (row.peer) {
       if (allow && this.options.stopped()) { this.report(row, { outcome: 'stopped' }); return undefined; }
       this.replace({ ...row, deciding: true });
@@ -154,7 +158,7 @@ export class HeldRequests {
   removePeer(peer?: HeldPeer): void {
     const rows = this.rows.filter(row => row.peer && (!peer || row.peer === peer));
     for (const row of rows) this.drop(row, 'dropped');
-    if (peer && rows.length) this.options.notify(`Hiraishi: 作業者 ${rows[0]!.worker!.name} との接続が切れたので、保留 ${rows.map(row => row.number).join('、')} は消えました。`);
+    if (peer && rows.length) this.options.notify(`Hiraishi: 作業者 ${rows[0]!.worker!.name} との接続が切れたので、保留 ${rows.map(row => row.code).join('、')} は消えました。`);
   }
 
   clear(): void { for (const row of this.rows) this.drop(row, 'dropped'); }
@@ -163,28 +167,30 @@ export class HeldRequests {
   lines(now = Date.now()): string[] {
     if (!this.count) return [];
     const worker = this.options.worker();
-    return [`保留: ${this.count} 件(${worker ? '親の画面で決める' : '許可: /hiraishi allow <番号>、拒否: /hiraishi deny <番号>'})`,
-      ...this.rows.map(row => `- ${worker ? '' : `${row.number}: `}${describe(row)}、${Math.max(0, Math.floor((now - row.at) / 60_000))}分前、理由: ${recordText(row.request.reason, REASON_CHARACTERS)}`)];
+    return [`保留: ${this.count} 件(${worker ? '親の画面で決める' : '許可: /hiraishi allow <符号>、拒否: /hiraishi deny <符号>'})`,
+      ...this.rows.map(row => `- ${worker ? '' : `${row.code}: `}${describe(row)}、${Math.max(0, Math.floor((now - row.at) / 60_000))}分前、理由: ${recordText(row.request.reason, REASON_CHARACTERS)}`)];
   }
 
   private find(peer: HeldPeer | undefined, id: string): HeldRow | undefined { return this.rows.find(row => row.id === id && row.peer === peer); }
-  private replace(row: HeldRow): void { this.rows = this.rows.map(old => old.number === row.number ? row : old); }
+  private replace(row: HeldRow): void { this.rows = this.rows.map(old => old.code === row.code ? row : old); }
 
   private add(id: string, request: HeldRequest, peer?: HeldPeer): void {
     const shown = (text: string) => visible(this.options.redact(text), false);
+    let code: string;
+    do code = (this.options.newCode ?? heldCode)(); while (this.rows.some(row => row.code === code));
     const row: HeldRow = {
-      id, number: this.options.nextNumber(), at: Date.now(), request,
+      id, code, at: Date.now(), request,
       ...(peer ? { peer, worker: { name: shown(peer.name), cwd: shown(peer.cwd) } } : {}),
     };
     this.rows = [...this.rows, row];
     this.record(row, 'held');
     this.options.changed();
     if (!this.options.worker())
-      this.options.notify(`Hiraishi: 時間切れの要求を保留にしました。${row.number}: ${describe(row)}。許可: /hiraishi allow ${row.number}、拒否: /hiraishi deny ${row.number}`);
+      this.options.notify(`Hiraishi: 時間切れの要求を保留にしました。${row.code}: ${describe(row)}。許可: /hiraishi allow ${row.code}、拒否: /hiraishi deny ${row.code}`);
   }
 
   private drop(row: HeldRow, outcome: string): void {
-    this.rows = this.rows.filter(other => other.number !== row.number);
+    this.rows = this.rows.filter(other => other.code !== row.code);
     this.record(row, outcome);
     this.options.changed();
   }
@@ -210,18 +216,18 @@ export class HeldRequests {
 
   /** Tell the user what became of the answer, and close a worker's row once it is settled. */
   private report(row: HeldRow, decision: HeldDecision): void {
-    const { request, number } = row;
+    const { request, code } = row;
     if (row.peer) {
       if (settled(decision)) this.drop(row, decision.outcome);
       else { const { deciding: _, ...waiting } = row; this.replace(waiting); }
     }
     const where = row.peer ? '親と作業者の両方で ' : '';
-    this.options.notify(`Hiraishi: ${decision.outcome === 'granted' ? `保留 ${number} を許可しました: ${describe(row)}。エージェントに知らせを送りました。`
-      : decision.outcome === 'denied' ? `保留 ${number} を拒否しました。このあとも ${request.effect === 'send' ? `https://${request.host}/ への送信` : `https://${request.host}/`} を拒否し続けます。`
-      : decision.outcome === 'stopped' ? `off の間は許可できません。保留 ${number} は残っています。${where}/hiraishi on を打ってから、もう一度許可してください。`
-      : decision.outcome === 'open' ? `保留 ${number} の宛先は、今のモードか付与ですでに通ります。新しい付与は作っていません。エージェントに知らせを送りました。`
-      : decision.outcome === 'not-ready' ? `今は受け取れません。会話の要約中、エージェントの応答の切れ目、サンドボックスの切り替え中か、サンドボックスが使えない状態です。保留 ${number} は残っています。少し待ってから、もう一度決めてください。`
-      : `保留 ${number} は許可できません。今の規則が ${describe(row)} を拒否します(${decision.outcome === 'rules' ? decision.code : ''})。一覧から外しました。`}`);
+    this.options.notify(`Hiraishi: ${decision.outcome === 'granted' ? `保留 ${code} を許可しました: ${describe(row)}。エージェントに知らせを送りました。`
+      : decision.outcome === 'denied' ? `保留 ${code} を拒否しました。このあとも ${request.effect === 'send' ? `https://${request.host}/ への送信` : `https://${request.host}/`} を拒否し続けます。`
+      : decision.outcome === 'stopped' ? `off の間は許可できません。保留 ${code} は残っています。${where}/hiraishi on を打ってから、もう一度許可してください。`
+      : decision.outcome === 'open' ? `保留 ${code} の宛先は、今のモードか付与ですでに通ります。新しい付与は作っていません。エージェントに知らせを送りました。`
+      : decision.outcome === 'not-ready' ? `今は受け取れません。会話の要約中、エージェントの応答の切れ目、サンドボックスの切り替え中か、サンドボックスが使えない状態です。保留 ${code} は残っています。少し待ってから、もう一度決めてください。`
+      : `保留 ${code} は許可できません。今の規則が ${describe(row)} を拒否します(${decision.outcome === 'rules' ? decision.code : ''})。一覧から外しました。`}`);
   }
 
   private record(row: HeldRow, outcome: string): void {
