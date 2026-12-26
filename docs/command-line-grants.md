@@ -21,14 +21,15 @@ Fields of the JSON:
 | `noHostCommands` | `true` drops every host command. Combined with `hostCommands`, only those names stay. |
 
 - Every field either narrows the session or stays inside the configured ceilings. `socatPath`, `maxReadOnly` and `maxReadWrite` are rejected.
-- `parent` is written by the Hiraishi host bridge that started the session, not by a person: it carries what the child keeps of its parent (protected names, write roots, expected directory) and `parent.route`, the [route back to the parent](host-commands.md#the-route-to-the-parent) over which the parent's off and later instructions arrive. A `parent` written into a host command's `{grants}` by the caller is rebuilt by the bridge and never reaches the child; written directly on a command line, it is the person's own choice, like `instructions`.
+- `parent` is written by the Hiraishi host bridge that started the session, not by a person: it carries what the child keeps of its parent (protected names, write roots, expected directory) and `parent.route`, the [route back to the parent](host-commands.md#the-route-to-the-parent) over which the parent's off, later instructions and [worker dialogs](host-commands.md#worker-dialogs) travel. A `parent` written into a host command's `{grants}` by the caller is rebuilt by the bridge and never reaches the child; written directly on a command line, it is the person's own choice, like `instructions`.
 - `{"networkMode":"off","maxNetworkMode":"http-get"}` starts with the network off and allows raising it up to `http-get`. A `networkMode` above `maxNetworkMode` is rejected. A value above the configured `maxNetworkMode` needs the user's approval, and the approved value becomes the ceiling.
 - An empty `hostCommands: []` drops everything, like `noHostCommands: true`.
-- A session started with a non-empty `--hiraishi-grants` never asks its user about a [host operation run](host-operations.md#running-an-operation): a run that would need a person is refused. When the session was started by another Hiraishi session, it runs operations only in that session's working directory.
+- A manual session started with a non-empty `--hiraishi-grants` and no `parent` keeps its previous behavior: a [host operation run](host-operations.md#running-an-operation) that would need a person is refused. A bridge-started worker instead asks in a dialog on the parent's screen; without a connected route and parent screen it is refused as unavailable. When the session was started by another Hiraishi session, it runs operations only in that session's working directory.
 
 ## Requests beyond the ceiling
 
 - Interactive sessions ask the user: allow as requested, start with the baseline, or refuse.
+- A worker's startup request above the ceiling is refused before the route connects, even when its own terminal has a UI; it is not relayed.
 - "Start with the baseline" drops only what the request adds. Restrictions still apply: added `denyRead`, `noHostCommands`, `hostCommands` and `replace` narrowing, and a lowered ceiling.
 - Without an interactive UI, a refused or malformed request, like any other startup failure, prints the reason to stderr and leaves the tools unavailable. Pi's print and JSON modes still answer the prompt, and their exit code does not show it, so a script must check stderr.
 

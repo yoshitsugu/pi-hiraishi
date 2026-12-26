@@ -1,6 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, mkdtempSync, rmSync, statSync } from 'node:fs';
 import { connect as connectSocket, createServer, type Socket } from 'node:net';
 import { tmpdir } from 'node:os';
@@ -8,9 +9,11 @@ import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { once } from 'node:events';
 import { connectRoute, RouteServer, FIRST_STATE_TIMEOUT_MS, HELLO_TIMEOUT_MS, ROUTE_LINE_BYTES, type RouteState } from './route.ts';
+import { DIALOG_CHOICE_CHARACTERS, DIALOG_CHOICE_LIMIT, DIALOG_PENDING_LIMIT, DIALOG_TITLE_BYTES, type RemoteDialog } from './dialogs.ts';
+import { SCRIPT_BYTES } from './operations.ts';
 
 const empty = { items: [], omitted: 0 };
-const state = (off: boolean, text = '', stops = off ? 1 : 0, pending = false): RouteState => ({ off, stops, pending, instructions: text ? { items: [{ text, at: new Date(0).toISOString() }], omitted: 0 } : empty });
+const state = (off: boolean, text = '', stops = off ? 1 : 0, pending = false): RouteState => ({ off, hasUI: true, stops, pending, instructions: text ? { items: [{ text, at: new Date(0).toISOString() }], omitted: 0 } : empty });
 
 const here = fileURLToPath(new URL('./route.ts', import.meta.url));
 // Run a script in a fresh process and report its exit code and stdout, whatever the code.
@@ -23,7 +26,7 @@ const run = (source: string) => new Promise<{ code: number | null; stdout: strin
 
 // Issue a token, asserting the route was created (these tests use a tmpdir that accepts one).
 const issue = async (server: RouteServer, name = 'fix', connected?: () => void) => {
-  const address = await server.issue(name, connected);
+  const address = await server.issue(name, '/', connected);
   assert(address, 'the route was created');
   return address;
 };
@@ -34,7 +37,8 @@ const raw = (path: string) => {
   const chunks: Buffer[] = [];
   socket.on('data', chunk => chunks.push(chunk));
   socket.on('error', () => {});
-  return { socket, text: () => Buffer.concat(chunks).toString('utf8'), closed: once(socket, 'close') };
+  const closed = new Promise<void>(resolve => socket.once('close', () => resolve()));
+  return { socket, text: () => Buffer.concat(chunks).toString('utf8'), closed };
 }
 
 const jsonLines = (text: string) => {
@@ -49,6 +53,22 @@ const waitFor = async (predicate: () => boolean, message: string) => {
   }
   assert(predicate(), message);
 };
+
+const connectedRaw = async (address: { socket: string; token: string }) => {
+  const client = raw(address.socket);
+  client.socket.write(`${JSON.stringify({ type: 'hello', token: address.token })}\n`);
+  await once(client.socket, 'data');
+  return client;
+};
+const settlesWithin = async <T>(promise: Promise<T>, ms = 2000): Promise<T> => {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([promise, new Promise<T>((_, reject) => { timer = setTimeout(() => reject(new Error('timed out waiting for a result')), ms); })]);
+  } finally { if (timer) clearTimeout(timer); }
+};
+const askLine = (id: string, question: Record<string, unknown> = {}) => JSON.stringify({
+  type: 'ask', id, dialog: 'network-get', title: 'question', choices: ['拒否', '許可'], ...question,
+});
 
 // Wait for a socket to close, bounded: a connection that stays open fails the assertion instead of hanging the test.
 const closesWithin = (socket: Socket, ms = 2000): Promise<boolean> => new Promise(resolve => {
@@ -68,7 +88,7 @@ test('the server refuses bad connections and revoking a start preserves a child 
     await stranger.closed;
     assert.equal(stranger.text(), '');
     // A first line that is not a hello, and a hello with an extra key, are dropped the same way.
-    for (const line of [JSON.stringify({ type: 'state', off: false, stops: 0 }), JSON.stringify({ type: 'hello', token: address.token, extra: 1 }), 'not json']) {
+    for (const line of [JSON.stringify({ type: 'state', off: false, hasUI: true, stops: 0 }), JSON.stringify({ type: 'hello', token: address.token, extra: 1 }), 'not json']) {
       const wrong = raw(address.socket);
       wrong.socket.write(`${line}\n`);
       await wrong.closed;
@@ -184,7 +204,7 @@ test('a line after the hello and a line over 256 KiB end the connection, on both
   const path = join(directory, 'fat.sock');
   const fat = createServer(socket => {
     socket.once('data', () => {
-      const line = JSON.stringify({ type: 'state', off: false, stops: 0, pending: false, instructions: { items: [], omitted: 0 } });
+      const line = JSON.stringify({ type: 'state', off: false, hasUI: true, stops: 0, pending: false, instructions: { items: [], omitted: 0 } });
       socket.write(`${line.slice(0, -1)}${' '.repeat(ROUTE_LINE_BYTES)}}\n`);
     });
   });
@@ -242,7 +262,7 @@ test('lines may arrive split across receives, several to one receive, and split 
     await new Promise(resolve => setTimeout(resolve, 100));
     const lines = jsonLines(client.text());
     assert.equal(lines.length, 2, client.text());
-    assert.deepEqual(lines[1], { type: 'state', off: true, stops: 1, pending: false, instructions: { items: [{ text: '日本語の指示', at: new Date(0).toISOString() }], omitted: 0 } });
+    assert.deepEqual(lines[1], { type: 'state', off: true, hasUI: true, stops: 1, pending: false, instructions: { items: [{ text: '日本語の指示', at: new Date(0).toISOString() }], omitted: 0 } });
     client.socket.destroy();
   } finally { server.close(); }
 
@@ -252,12 +272,12 @@ test('lines may arrive split across receives, several to one receive, and split 
   const path = join(directory, 'fake.sock');
   const fake = createServer(socket => {
     socket.once('data', () => {
-      const line = Buffer.from(`${JSON.stringify({ type: 'state', off: false, stops: 0, pending: false, instructions: { items: [{ text: '日本語の指示', at: '2026-01-01T00:00:00.000Z' }], omitted: 0 } })}\n`, 'utf8');
+      const line = Buffer.from(`${JSON.stringify({ type: 'state', off: false, hasUI: true, stops: 0, pending: false, instructions: { items: [{ text: '日本語の指示', at: '2026-01-01T00:00:00.000Z' }], omitted: 0 } })}\n`, 'utf8');
       // Split inside the first character of 日本語: the client must reassemble the bytes before decoding.
       const cut = line.indexOf(Buffer.from('日', 'utf8')) + 1;
       socket.write(line.subarray(0, cut));
       setTimeout(() => {
-        socket.write(Buffer.concat([line.subarray(cut), Buffer.from(`${JSON.stringify({ type: 'state', off: true, stops: 1, pending: false, instructions: { items: [], omitted: 0 } })}\n`, 'utf8')]));
+        socket.write(Buffer.concat([line.subarray(cut), Buffer.from(`${JSON.stringify({ type: 'state', off: true, hasUI: true, stops: 1, pending: false, instructions: { items: [], omitted: 0 } })}\n`, 'utf8')]));
       }, 20);
     });
   });
@@ -308,7 +328,7 @@ test('the client treats a broken state line as a disconnect, and a silent server
     silent.close();
     // A state whose instructions do not parse is broken too.
     const badInstructions = createServer(socket => {
-      socket.once('data', () => { socket.write('{"type":"state","off":false,"stops":0,"pending":false,"instructions":{"items":"no"}}\n'); });
+      socket.once('data', () => { socket.write('{"type":"state","off":false,"hasUI":true,"stops":0,"pending":false,"instructions":{"items":"no"}}\n'); });
     });
     badInstructions.unref();
     const badPath = join(directory, 'bad.sock');
@@ -321,7 +341,7 @@ test('the client treats a broken state line as a disconnect, and a silent server
     const secondPath = join(directory, 'second.sock');
     const secondBroken = createServer(socket => {
       socket.once('data', () => {
-        socket.write('{"type":"state","off":false,"stops":0,"pending":false,"instructions":{"items":[],"omitted":0}}\n');
+        socket.write('{"type":"state","off":false,"hasUI":true,"stops":0,"pending":false,"instructions":{"items":[],"omitted":0}}\n');
         setTimeout(() => socket.write('{"type":"state","off":"yes"}\n'), 20);
       });
     });
@@ -357,7 +377,7 @@ test('the server, its connections and its timers do not keep a process alive', a
   const serverSide = await run(`import { RouteServer } from ${JSON.stringify(here)};
     const s = new RouteServer();
     process.on('exit', () => s.close());
-    void s.issue('fix');
+    void s.issue('fix', '/');
     console.log('issued');`);
   assert.equal(serverSide.code, 0, serverSide.stdout);
   assert.match(serverSide.stdout, /issued/);
@@ -388,19 +408,19 @@ test('a route that cannot be created resolves undefined instead of throwing or c
     mkdirSync(longTmp);
     process.env.TMPDIR = longTmp;
     const long = new RouteServer();
-    assert.equal(await long.issue('fix'), undefined);
-    assert.equal(await long.issue('fix'), undefined, 'a failed listen stays failed for this server');
+    assert.equal(await long.issue('fix', '/'), undefined);
+    assert.equal(await long.issue('fix', '/'), undefined, 'a failed listen stays failed for this server');
     long.close();
     // A tmpdir that does not exist: mkdtemp itself fails.
     process.env.TMPDIR = join(base, 'no-such-tmpdir');
     const missing = new RouteServer();
-    assert.equal(await missing.issue('fix'), undefined);
+    assert.equal(await missing.issue('fix', '/'), undefined);
     missing.close();
     // A tmpdir with a control character: the child's parseParent would reject that path too.
     mkdirSync(controlTmp);
     process.env.TMPDIR = controlTmp;
     const control = new RouteServer();
-    assert.equal(await control.issue('fix'), undefined);
+    assert.equal(await control.issue('fix', '/'), undefined);
     control.close();
   } finally {
     if (previous === undefined) delete process.env.TMPDIR; else process.env.TMPDIR = previous;
@@ -414,7 +434,7 @@ test('a route that cannot be created resolves undefined instead of throwing or c
     const spawned = await run(`process.env.TMPDIR = ${JSON.stringify(longTmp2)};
       const { RouteServer } = await import(${JSON.stringify(here)});
       const s = new RouteServer();
-      const a = await s.issue('fix');
+      const a = await s.issue('fix', '/');
       console.log(a === undefined ? 'none' : 'route');`);
     assert.equal(spawned.code, 0, spawned.stdout);
     assert.match(spawned.stdout, /none/);
@@ -448,7 +468,7 @@ test('the state parser accepts an off count and a pending boolean and refuses ev
   let pending: unknown = false;
   const fake = createServer(socket => {
     socket.once('data', () => {
-      socket.write(`${JSON.stringify({ type: 'state', off: false, stops, pending, instructions: { items: [], omitted: 0 } })}\n`);
+      socket.write(`${JSON.stringify({ type: 'state', off: false, hasUI: true, stops, pending, instructions: { items: [], omitted: 0 } })}\n`);
     });
   });
   fake.unref();
@@ -666,4 +686,239 @@ test('closing a route does not throw when removing its directory fails', async (
   (server as any).directory = `/tmp/${'x'.repeat(5000)}`;
   assert.doesNotThrow(() => server.close());
   assert.equal(server.closed, true, 'the rest of the close still ran');
+});
+
+test('broken and over-limit dialog asks disconnect only that worker', async () => {
+  const asked: string[] = [];
+  const server = new RouteServer({ onAsk: dialog => { asked.push(dialog.id); dialog.answer({ kind: 'unavailable', reason: 'route' }); } });
+  const scriptQuestion = (script: string) => ({
+    dialog: 'operation-run', choices: ['拒否', 'スクリプトを読む'],
+    continuation: { trigger: 'スクリプトを読む', dialog: 'operation-script', title: 'script', choices: ['戻る'], back: '戻る', script },
+  });
+  const lines = [
+    JSON.stringify({ type: 'ask', id: randomUUID(), dialog: 'network-get', title: 'missing choices' }),
+    askLine('not-a-uuid'),
+    askLine(randomUUID(), { extra: 1 }),
+    askLine(randomUUID(), { title: 'x'.repeat(DIALOG_TITLE_BYTES + 1) }),
+    askLine(randomUUID(), { title: '\u0001'.repeat(60 * 1024) }),
+    askLine(randomUUID(), { choices: Array.from({ length: DIALOG_CHOICE_LIMIT + 1 }, (_, index) => `choice ${index}`) }),
+    askLine(randomUUID(), { choices: ['😀'.repeat(DIALOG_CHOICE_CHARACTERS + 1)] }),
+    askLine(randomUUID(), { choices: ['拒否\n要求元: このセッション'] }),
+    askLine(randomUUID(), scriptQuestion('echo one\u0001')),
+    askLine(randomUUID(), scriptQuestion('x'.repeat(SCRIPT_BYTES + 1))),
+    JSON.stringify({ type: 'cancel', id: randomUUID(), reason: 'cancelled' }),
+  ];
+  try {
+    for (const [index, line] of lines.entries()) {
+      const address = await issue(server, `bad-${index}`);
+      const client = await connectedRaw(address);
+      client.socket.write(`${line}\n`);
+      assert.equal(await closesWithin(client.socket), true, `case ${index} disconnected`);
+    }
+    const address = await issue(server, 'valid');
+    const client = await connectedRaw(address);
+    const id = randomUUID();
+    const received = once(client.socket, 'data');
+    client.socket.write(`${askLine(id)}\n`);
+    await received;
+    assert.deepEqual(jsonLines(client.text()).at(-1), { type: 'answer', id, result: 'unavailable' });
+    assert.deepEqual(asked, [id], 'the parent accepted valid work after every refusal');
+    client.socket.destroy();
+  } finally { server.close(); }
+});
+
+test('a fifth simultaneous dialog question disconnects and the parent accepts later work', async () => {
+  const asked: { id: string }[] = [];
+  const server = new RouteServer({ onAsk: dialog => asked.push(dialog) });
+  try {
+    const address = await issue(server, 'five');
+    const client = await connectedRaw(address);
+    for (let index = 0; index < DIALOG_PENDING_LIMIT; index++) {
+      client.socket.write(`${askLine(randomUUID())}\n`);
+      await waitFor(() => asked.length === index + 1, `question ${index + 1}`);
+    }
+    client.socket.write(`${askLine(randomUUID())}\n`);
+    assert.equal(await closesWithin(client.socket), true, 'the fifth pending question disconnected');
+    const validAddress = await issue(server, 'valid');
+    const valid = await connectedRaw(validAddress);
+    const id = randomUUID();
+    valid.socket.write(`${askLine(id)}\n`);
+    await waitFor(() => asked.length === DIALOG_PENDING_LIMIT + 1, 'valid work after the refusal');
+    assert.equal(asked.at(-1)!.id, id);
+    valid.socket.destroy();
+  } finally { server.close(); }
+});
+
+test('a duplicate active dialog id disconnects on one connection and across two', async () => {
+  const asked: { id: string }[] = [];
+  const server = new RouteServer({ onAsk: dialog => asked.push(dialog) });
+  try {
+    const sameAddress = await issue(server, 'same');
+    const same = await connectedRaw(sameAddress);
+    const sameId = randomUUID();
+    same.socket.write(`${askLine(sameId)}\n`);
+    await waitFor(() => asked.length === 1, 'the first question');
+    same.socket.write(`${askLine(sameId)}\n`);
+    assert.equal(await closesWithin(same.socket), true, 'a duplicate on one connection disconnected');
+
+    asked.length = 0;
+    const firstAddress = await issue(server, 'first');
+    const secondAddress = await issue(server, 'second');
+    const first = await connectedRaw(firstAddress);
+    const second = await connectedRaw(secondAddress);
+    const id = randomUUID();
+    first.socket.write(`${askLine(id)}\n`);
+    await waitFor(() => asked.length === 1, 'the first connection question');
+    second.socket.write(`${askLine(id)}\n`);
+    assert.equal(await closesWithin(second.socket), true, 'a duplicate on another connection disconnected');
+    assert.equal(first.socket.destroyed, false, 'the connection that owns the id stays up');
+    const nextId = randomUUID();
+    first.socket.write(`${JSON.stringify({ type: 'cancel', id, reason: 'cancelled' })}\n${askLine(nextId)}\n`);
+    await waitFor(() => asked.length === 2, 'new work after cancelling the id');
+    assert.deepEqual(asked.map(dialog => dialog.id), [id, nextId]);
+    first.socket.destroy();
+  } finally { server.close(); }
+});
+
+test('the worker disconnects when a parent answer is outside the sent choices', async () => {
+  const directory = mkdtempSync(join(tmpdir(), 'hiraishi-route-test-'));
+  const path = join(directory, 'answer.sock');
+  const fake = createServer(socket => {
+    let buffered = '';
+    socket.on('data', chunk => {
+      buffered += chunk.toString('utf8');
+      for (;;) {
+        const end = buffered.indexOf('\n');
+        if (end < 0) return;
+        const message = JSON.parse(buffered.slice(0, end));
+        buffered = buffered.slice(end + 1);
+        if (message.type === 'hello') {
+          socket.write(`${JSON.stringify({ type: 'state', pending: false, off: false, hasUI: true, stops: 0, instructions: empty })}\n`);
+        } else if (message.type === 'ask') {
+          socket.write(`${JSON.stringify({ type: 'shown', id: message.id, view: 0, dialog: 'network-get', dialogKind: 'view', queuedMs: 0, shownBeforeMs: 0 })}\n`);
+          socket.write(`${JSON.stringify({ type: 'answer', id: message.id, result: 'chosen', choice: '拒否' })}\n`);
+        }
+      }
+    });
+  });
+  fake.unref();
+  fake.listen(path);
+  await once(fake, 'listening');
+  let connection: { close(): void } | undefined;
+  let disconnected = false;
+  try {
+    const opened = await connectRoute({ socket: path, token: 't' }, { onState: () => {}, onDisconnect: () => { disconnected = true; } });
+    assert(opened);
+    connection = opened.connection;
+    const pending = opened.connection.ask({ dialog: 'network-get', title: 'question', choices: ['許可'] }, {});
+    assert.deepEqual(await settlesWithin(pending.result), { kind: 'unavailable', reason: 'route' });
+    await waitFor(() => disconnected, 'the disconnect after the invalid answer');
+  } finally { connection?.close(); fake.close(); rmSync(directory, { recursive: true, force: true }); }
+});
+
+test('the parent returns unavailable for an answer outside the shown choices and keeps working', async () => {
+  let calls = 0;
+  const server = new RouteServer({
+    onAsk: dialog => {
+      dialog.shown({ view: 0, dialog: 'network-get', dialogKind: 'view', queuedMs: 0, shownBeforeMs: 0 });
+      calls++;
+      dialog.answer({ kind: 'chosen', choice: calls === 1 ? '拒否' : '許可' });
+    },
+  });
+  const address = await issue(server);
+  let connection: { close(): void } | undefined;
+  try {
+    const opened = await connectRoute(address, { onState: () => {}, onDisconnect: () => {} });
+    assert(opened);
+    connection = opened.connection;
+    const ask = () => opened.connection.ask({ dialog: 'network-get', title: 'question', choices: ['許可'] }, {});
+    assert.deepEqual(await settlesWithin(ask().result), { kind: 'unavailable', reason: 'ui' });
+    assert.deepEqual(await settlesWithin(ask().result), { kind: 'chosen', choice: '許可' });
+    assert.equal(calls, 2);
+  } finally { connection?.close(); server.close(); }
+});
+
+test('a cancel crossing an answer leaves the route open', async () => {
+  const asked: string[] = [];
+  const server = new RouteServer({ onAsk: dialog => {
+    asked.push(dialog.id);
+    dialog.answer({ kind: 'unavailable', reason: 'ui' });
+  } });
+  try {
+    const client = await connectedRaw(await issue(server));
+    const id = randomUUID();
+    const next = randomUUID();
+    client.socket.write(`${askLine(id)}\n${JSON.stringify({ type: 'cancel', id, reason: 'deadline' })}\n${askLine(next)}\n`);
+    await waitFor(() => asked.length === 2, 'the next question');
+    assert.deepEqual(asked, [id, next]);
+    client.socket.destroy();
+  } finally { server.close(); }
+});
+
+test('a late answer cannot settle a replacement after cancellation', async () => {
+  const asked: RemoteDialog[] = [];
+  const server = new RouteServer({ onAsk: dialog => asked.push(dialog) });
+  try {
+    const client = await connectedRaw(await issue(server));
+    const id = randomUUID();
+    client.socket.write(`${askLine(id)}\n${JSON.stringify({ type: 'cancel', id, reason: 'cancelled' })}\n${askLine(id)}\n`);
+    await waitFor(() => asked.length === 2, 'the replacement');
+    asked[0]!.answer({ kind: 'closed' });
+    asked[1]!.answer({ kind: 'unavailable' });
+    await waitFor(() => jsonLines(client.text()).length > 1, 'the replacement answer');
+    assert.equal(jsonLines(client.text())[1].result, 'unavailable');
+    client.socket.destroy();
+  } finally { server.close(); }
+});
+
+test('a new parent route still redacts tokens issued before a tree switch', async () => {
+  const tokens = new Set<string>();
+  const first = new RouteServer({}, undefined, tokens);
+  const next = new RouteServer({}, undefined, tokens);
+  try {
+    const { token } = await issue(first);
+    first.close();
+    assert.equal(next.redact(token), '[redacted]');
+  } finally { first.close(); next.close(); }
+});
+
+test('a shown, record and answer that cross a cancel leave the worker connected and its next question unaffected', async () => {
+  const directory = mkdtempSync(join(tmpdir(), 'hiraishi-route-test-'));
+  const path = join(directory, 'late.sock');
+  const line = (message: unknown) => `${JSON.stringify(message)}\n`;
+  const shown = (id: string) => line({ type: 'shown', id, view: 0, dialog: 'network-get', dialogKind: 'view', queuedMs: 0, shownBeforeMs: 0 });
+  const fake = createServer(socket => {
+    let buffered = '';
+    let asked = 0;
+    socket.on('data', chunk => {
+      buffered += chunk.toString('utf8');
+      for (let end = buffered.indexOf('\n'); end >= 0; end = buffered.indexOf('\n')) {
+        const message = JSON.parse(buffered.slice(0, end));
+        buffered = buffered.slice(end + 1);
+        if (message.type === 'hello') socket.write(line({ type: 'state', ...state(false) }));
+        else if (message.type === 'ask' && ++asked === 2) socket.write(shown(message.id) + line({ type: 'answer', id: message.id, result: 'chosen', choice: '許可' }));
+        else if (message.type === 'cancel') socket.write(shown(message.id) +
+          line({ type: 'record', id: message.id, view: 0, dialog: 'network-get', dialogKind: 'view', decision: '許可', waitMs: 1, queuedMs: 0, shownMs: 1, final: true }) +
+          line({ type: 'answer', id: message.id, result: 'chosen', choice: '許可' }));
+      }
+    });
+  });
+  fake.unref();
+  fake.listen(path);
+  await once(fake, 'listening');
+  let connection: { close(): void } | undefined;
+  let disconnected = false;
+  const events: string[] = [];
+  try {
+    const opened = await connectRoute({ socket: path, token: 't' }, { onState: () => {}, onDisconnect: () => { disconnected = true; } });
+    assert(opened);
+    connection = opened.connection;
+    const ask = () => opened.connection.ask({ dialog: 'network-get', title: 'question', choices: ['許可'] }, { onShown: () => events.push('shown'), onRecord: () => events.push('record') });
+    const first = ask();
+    first.cancel('deadline');
+    assert.deepEqual(await settlesWithin(first.result), { kind: 'deadline' });
+    assert.deepEqual(await settlesWithin(ask().result), { kind: 'chosen', choice: '許可' });
+    assert.deepEqual(events, ['shown'], 'only the second question reports its view');
+    assert.equal(disconnected, false);
+  } finally { connection?.close(); fake.close(); rmSync(directory, { recursive: true, force: true }); }
 });

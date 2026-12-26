@@ -19,6 +19,7 @@ import type { DenialCount, NetworkDenial, NetworkUse } from './protocol.ts';
 import { Records } from './records.ts';
 import { INSTRUCTION_ENTRY, InstructionCapture, newest, onBranch, recordedInProcess, type InstructionSet } from './instructions.ts';
 import { connectRoute, RouteServer, type RouteConnection, type RouteState } from './route.ts';
+import { DialogService } from './dialogs.ts';
 
 // The session log is where the judgment record lives, so a log the sandbox could rewrite has to end the session.
 class SessionLogError extends Error {}
@@ -73,6 +74,8 @@ export default function hiraishi(pi: ExtensionAPI) {
   let received: InstructionSet | undefined;
   // The route the parent's bridge passed, held here like the instructions: it never reaches the Config or the runner.
   let receivedRoute: ParentRoute | undefined;
+  // Only grants with a parent make this a worker. A manual --hiraishi-grants session without one keeps its local UI.
+  let worker = false;
   // The last whole state heard from the parent for each route token, on globalThis like the instructions record: pi
   // re-creates the extension on /new and reloads its module on /reload, and a child that could not reconnect must keep
   // the off and the instructions it last received on that token.
@@ -103,6 +106,7 @@ export default function hiraishi(pi: ExtensionAPI) {
   // The parent typed human input that it has not recorded yet. The text itself never travels on the route.
   let parentPending = false;
   const parentPendingWarning = 'Hiraishi: 親で打たれた文が届かないまま、経路が切れました。監査役だけの許可では実行しません。親がまだ動いていれば、この作業者で /new か /reload をするとつなぎ直せます。つながらなければ、親からこの作業者を起動し直してください。';
+  let parentHasUI = false;
   // The last parent off count issued here. An instructions-only state with the same count is not another off.
   let parentOffStops = -1;
   // Set once the session has ended: no new route server is created for a child started from a finished session.
@@ -150,6 +154,9 @@ export default function hiraishi(pi: ExtensionAPI) {
     sessionStarted = false;
   };
   const children = new SubagentSandboxes(undefined, (_child, denial) => records.denial(denial.kind, denial.target, denial.code));
+  const dialogs = new DialogService({
+    records, worker: () => worker, relay: () => routeClient, canRelay: () => routeStatus === 'connected' && parentHasUI,
+  });
   const sourcePath = fileURLToPath(import.meta.url);
   const schemas = new Map<string, object>();
   const owns = (name: string) => {
@@ -170,7 +177,7 @@ export default function hiraishi(pi: ExtensionAPI) {
   };
   // The state the children are sent whole on every change, assembled in one place. issueRoute uses sendState directly:
   // an exception aborts the child start before a token exists, while a failed delivery only warns.
-  const sendState = (ctx: ExtensionContext): void => { routeServer?.setState({ off: isStopped(control), stops: control.stops, pending: capture.unrecorded, instructions: instructions(ctx) }); };
+  const sendState = (ctx: ExtensionContext): void => { routeServer?.setState({ off: isStopped(control), stops: control.stops, pending: capture.unrecorded, instructions: instructions(ctx), hasUI: ctx.hasUI === true }); };
   const notify = (ctx: ExtensionContext, message: string, level: 'warning' | 'error') => {
     ctx.ui.notify(message, level);
     if (!ctx.hasUI) console.error(message);
@@ -207,27 +214,31 @@ export default function hiraishi(pi: ExtensionAPI) {
     routeServer = undefined;
     routeStatus = undefined;
     parentPending = false;
+    parentHasUI = false;
     parentOffStops = -1;
   };
   // The parent side of the route is created when the first child starts, and never in a session that starts none.
   // A route that cannot be created leaves the child without one; the user hears it once per session. A session that
   // has ended creates nothing: a child started from it is not started at all.
   let routeFailureShown = false;
-  const issueRoute = async (name: string, ctx: ExtensionToolContext, onConnected?: () => void): Promise<{ socket: string; token: string } | undefined> => {
+  const issuedTokens = new Set<string>();
+  const issueRoute = async (name: string, ctx: ExtensionToolContext, cwd: string, onConnected?: () => void): Promise<{ socket: string; token: string } | undefined> => {
     if (routeEnded) throw new Error('Hiraishi: this session has ended, so no child is started');
     const server = routeServer ??= new RouteServer({
       onConnect: child => records.grant('route-connect', child),
-      onDisconnect: child => records.grant('route-disconnect', child),
+      onDisconnect: (child, peer) => { records.grant('route-disconnect', child); if (peer) dialogs.removePeer(peer); },
       onOffSent: child => records.grant('route-off-sent', child),
+      onAsk: dialog => dialogs.receive(dialog),
+      onCancel: (peer, id, reason) => dialogs.cancelRemote(peer, id, reason),
       onSendFailed: child => {
         records.grant('route-send-failed', child);
         try { routeWarning(ctx, `Hiraishi: 作業者 ${child} との接続が切れ、状態を送れませんでした。作業者がまだ動いているなら、その作業者が /new か /reload でつなぎ直すまで、off も後からの指示も届きません。止めるには、その作業者の画面で /hiraishi off を打つか、作業者を終了してください。`); } catch {}
       },
-    });
+    }, () => receivedRoute?.token, issuedTokens);
     // Send before issuing: if assembling the state throws, no token exists that the caller could fail to revoke.
     try { sendState(ctx); } catch (error) { warnRouteState(ctx); throw error; }
     let address: { socket: string; token: string } | undefined;
-    try { address = await server.issue(name, onConnected); } catch { address = undefined; }
+    try { address = await server.issue(name, cwd, onConnected); } catch { address = undefined; }
     if (address === undefined) {
       // A server that closed while the issue waited means the session ended, not that no route could be made: the
       // child must not start from a finished session, and this is not the "could not create" notice.
@@ -235,7 +246,7 @@ export default function hiraishi(pi: ExtensionAPI) {
       records.grant('route-absent', name);
       if (!routeFailureShown) {
         routeFailureShown = true;
-        routeWarning(ctx, 'Hiraishi: 子への経路を作れませんでした。子は経路なしで起動します。このセッションの off と後から打たれた指示は子に届きません。');
+        routeWarning(ctx, 'Hiraishi: 子への経路を作れませんでした。子は経路なしで起動します。このセッションの off・後から打たれた指示は子に届かず、子のダイアログもこの画面に届きません。');
       }
       return undefined;
     }
@@ -243,17 +254,22 @@ export default function hiraishi(pi: ExtensionAPI) {
   };
   pi.registerFlag('hiraishi-grants', {
     type: 'string',
-    description: `JSON session permissions granted by the caller, e.g. '{"networkMode":"http-get","maxNetworkMode":"http-get","readOnly":["/docs"],"replace":{"readOnly":["/docs"]},"denyRead":["/project/.env"]}'. Directory grants are additive; replace drops baseline directories explicitly; denyRead only grows; maxNetworkMode lowers the session ceiling. cwd pins the expected workspace; noHostCommands drops host commands for delegated work, and hostCommands lists configured command names to keep (with noHostCommands, only those remain). Requests beyond maxNetworkMode ask the user in interactive sessions and refuse the session otherwise. The configuration's maxReadOnly and maxReadWrite raise the path ceiling without adding grants. A session started by another Hiraishi session's host bridge also carries parent.route, the route back to that session, which its bridge alone writes: the parent's off and the instructions it records later arrive on it. A parent.route a caller writes into {grants} is rebuilt by the bridge and never reaches the child.`,
+    description: `JSON session permissions granted by the caller, e.g. '{"networkMode":"http-get","maxNetworkMode":"http-get","readOnly":["/docs"],"replace":{"readOnly":["/docs"]},"denyRead":["/project/.env"]}'. Directory grants are additive; replace drops baseline directories explicitly; denyRead only grows; maxNetworkMode lowers the session ceiling. cwd pins the expected workspace; noHostCommands drops host commands for delegated work, and hostCommands lists configured command names to keep (with noHostCommands, only those remain). Requests beyond maxNetworkMode ask on a screen that can ask and refuse the session otherwise; a worker's startup choice is refused before the route connects. The configuration's maxReadOnly and maxReadWrite raise the path ceiling without adding grants. A session started by another Hiraishi session's host bridge also carries parent.route, the route back to that session, which its bridge alone writes: the parent's off, later instructions and worker dialogs travel on it. A parent.route a caller writes into {grants} is rebuilt by the bridge and never reaches the child.`,
   });
   const clean = (text: string) => text.replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, ch => `\\u{${ch.codePointAt(0)!.toString(16)}}`);
   let refused = false;
+  // Pi's screen may take the notice of a refused start with it. Pi has left that screen when it reports the shutdown.
+  let exitNotice: string | undefined;
   const resolveGrants = async (ctx: ExtensionContext, baseline: FileConfig): Promise<Config> => {
+    worker = false;
+    receivedRoute = undefined;
     const raw = pi.getFlag('hiraishi-grants');
     if (typeof raw !== 'string' || !raw.trim()) return baseline;
     let grants;
     try { grants = parseGrants(raw); }
     catch (error) { refused = !ctx.hasUI; throw error; }
     received = grants.instructions;
+    worker = grants.parent !== undefined;
     receivedRoute = grants.parent?.route;
     const mergeResolvedGrants = (requested: ReturnType<typeof parseGrants>) => {
       try { return mergeGrants(baseline, requested); }
@@ -265,22 +281,13 @@ export default function hiraishi(pi: ExtensionAPI) {
     }
     const violations = ceilingViolations(grants, ceilingOf(baseline, undefined, configuredNetwork(baseline)));
     if (!violations.length) return mergeResolvedGrants(grants);
-    // A caller that cannot ask the user must not get a session at all.
+    // A caller that cannot ask the user must not get a session at all. A worker's route does not exist yet, so its
+    // startup choice cannot be relayed and is refused even when its own terminal has a screen.
     refused = true;
+    if (worker) throw new Error(`Requested Hiraishi permissions exceed the session ceiling and cannot be shown by the parent before the route connects: ${violations.join('; ')}`);
     if (!ctx.hasUI) throw new Error(`Requested Hiraishi permissions exceed the session ceiling and no interactive UI is available to approve them: ${violations.join('; ')}`);
-    // The raw grants name the route's token, so the copy the dialog shows drops it: the token appears nowhere but the
-    // child's own argv.
-    let shown = raw;
-    try {
-      const parsed = JSON.parse(raw) as Record<string, unknown>;
-      const parent = parsed.parent as Record<string, unknown> | undefined;
-      if (parent && typeof parent === 'object' && !Array.isArray(parent) && 'route' in parent) {
-        const { route: _route, ...rest } = parent;
-        parsed.parent = rest;
-        shown = JSON.stringify(parsed);
-      }
-    } catch { /* the raw text was parsed above; this is only the copy the dialog shows */ }
-    const requested = clean(shown.length > 1000 ? `${shown.slice(0, 1000)}…` : shown);
+
+    const requested = clean(raw.length > 1000 ? `${raw.slice(0, 1000)}…` : raw);
     const listed = violations.slice(0, 10).map(v => `- ${clean(v)}`).join('\n') + (violations.length > 10 ? `\n… ${violations.length - 10} more` : '');
     const asked = Date.now();
     let choice: string | undefined;
@@ -346,9 +353,11 @@ export default function hiraishi(pi: ExtensionAPI) {
     const parent = current(ctx), epoch = parent.epoch, before = control;
     return () => parent === session && parent.status === 'ready' && parent.epoch === epoch && !offSince(before, control);
   }, (ctx, permissions, signal, workspaceCwd) => children.open(current(ctx), ctx, permissions, signal, workspaceCwd),
-  ctx => ceilingNow(current(ctx)), records, () => heldByParent(control));
+  ctx => ceilingNow(current(ctx)), records, () => heldByParent(control), dialogs, () => worker);
   const bridge = installHostBridge(pi, {
-    hiraishiPath: sourcePath,
+    issuedTokens, hiraishiPath: sourcePath,
+    dialogs,
+    worker: () => worker,
     commands: () => hostCommands ?? [],
     baseline: () => hostBaseline ?? loadConfig(configPath),
     route: { issue: issueRoute, revoke: token => routeServer?.revoke(token), retain: token => routeServer?.retain(token) },
@@ -371,7 +380,7 @@ export default function hiraishi(pi: ExtensionAPI) {
     records,
   });
   const request = installRequest(pi, {
-    session: ctx => current(ctx), caller: active => children.callerOf(active), records,
+    session: ctx => current(ctx), caller: active => children.callerOf(active), records, dialogs, worker: () => worker,
     operations: new OperationStore(join(getAgentDir(), 'hiraishi', 'operations.json')),
     // A subagent's call runs with its caller's context, so it is judged by the caller's instructions.
     instructions, fromParent: callerStarted, run: bridge.runOperation, control: () => control,
@@ -406,6 +415,7 @@ export default function hiraishi(pi: ExtensionAPI) {
   const applyOff = (ctx: ExtensionContext, via: 'user' | 'parent') => {
     control = next(control, { type: 'off', by: via });
     bridge.stopRuns();
+    dialogs.withdrawStopped();
     if (via === 'parent') records.grant('route-off-received', 'parent');
     // Sending last keeps a publish failure from preventing any stop processing.
     publish(ctx);
@@ -423,12 +433,12 @@ export default function hiraishi(pi: ExtensionAPI) {
     // Count before the cleanup clears the server. The notice waits for the deferred start hook.
     const workers = routeServer?.children().filter(worker => worker.status === 'connected').length ?? 0;
     if (switching && workers > 0) routeNoticeHolder[ROUTE_WORKERS_NOTICE] = workers;
+    const dialogsClosed = dialogs.close();
     closeRoute();
     const active = session;
     for (const entry of [...pendingModeRecords]) writeModeRecord(entry, true);
     recordSessionEnd(active);
     records.flush();
-    records.detach();
     session = undefined;
     error = 'Hiraishi session has ended';
     hostCommands = [];
@@ -437,7 +447,7 @@ export default function hiraishi(pi: ExtensionAPI) {
     const ending = active?.stop();
     // A child that could not be closed fails this shutdown, the same way a failed teardown does.
     const closing = children.stop().then(result => { if (result.failure) throw result.failure; });
-    retirement = Promise.all([retirement, ending, closing]).then(() => {});
+    retirement = Promise.all([retirement, ending, closing, dialogsClosed]).finally(() => { records.flush(); records.detach(); }).then(() => {});
     // Pi reports the failure of this hook. A second start of this same instance would fail with it.
     void retirement.catch(() => {});
     return retirement;
@@ -450,6 +460,8 @@ export default function hiraishi(pi: ExtensionAPI) {
       delete routeNoticeHolder[ROUTE_WORKERS_NOTICE];
       delete startOffHolder[START_OFF];
     }
+    if (exitNotice !== undefined) console.error(exitNotice);
+    exitNotice = undefined;
     return stop(reason !== undefined && reason !== 'quit');
   });
   const hasGrantsMark = (ctx: ExtensionContext) => sessionLog !== undefined && ctx.sessionManager.getEntries().some(isGrantsMark);
@@ -460,6 +472,7 @@ export default function hiraishi(pi: ExtensionAPI) {
     acceptStartOff = false;
     installFooter(pi, ctx);
     refused = false;
+    dialogs.attach(ctx);
     // A route left over from an earlier session is closed here even if that session had no stop of its own. Stops and
     // choices start fresh because pi re-creates the extension for every session switch.
     closeRoute();
@@ -530,6 +543,7 @@ export default function hiraishi(pi: ExtensionAPI) {
           routeClient = opened.connection;
           routeStatus = 'connected';
           records.grant('route-connect', 'parent');
+          parentHasUI = opened.first.hasUI;
           received = opened.first.instructions;
           parentPending = opened.first.pending;
           parentStateHeard().set(route.token, opened.first);
@@ -576,7 +590,8 @@ export default function hiraishi(pi: ExtensionAPI) {
       if (e instanceof ObsoleteSettingError || e instanceof SessionLogError) refused = true;
       error = String((e as Error).message);
       notify(ctx, `Hiraishi unavailable: ${error}`, 'error');
-      if (refused && !ctx.hasUI) {
+      if (refused && (!ctx.hasUI || worker)) {
+        if (ctx.hasUI) exitNotice = `Hiraishi unavailable: ${error}`;
         // Print and JSON modes ignore this: pi answers the prompt with the tools unavailable.
         ctx.shutdown();
         return;
@@ -825,6 +840,7 @@ export default function hiraishi(pi: ExtensionAPI) {
   // A state from the parent replaces the instructions this session holds, and an off in it is processed like a
   // /hiraishi off typed here. An on lifts only the prohibition: the session stays off until its own user types on.
   const handleParentState = (state: RouteState, ctx: ExtensionContext) => {
+    parentHasUI = state.hasUI;
     received = state.instructions;
     parentPending = state.pending;
     if (receivedRoute) parentStateHeard().set(receivedRoute.token, state);

@@ -229,8 +229,16 @@ export class Records {
   }
 
   /** `dialogKind` tells the two kinds apart: one the user reads a destination or an argument for, one a script. */
-  dialog(dialog: string, decision: string, waitMs: number, dialogKind: 'view' | 'read' = 'view') {
-    this.write('dialog', { dialog, decision: recordText(decision, 80), waitMs: Math.max(0, Math.round(waitMs)), dialogKind });
+  dialog(dialog: string, decision: string, waitMs: number, dialogKind: 'view' | 'read' = 'view', relayed?: {
+    id?: string; worker?: string; queuedMs?: number; shownMs?: number;
+  }) {
+    this.write('dialog', {
+      dialog: recordText(dialog, 64), decision: recordText(decision, 80), waitMs: Math.max(0, Math.round(waitMs)), dialogKind,
+      ...(relayed?.id ? { id: recordText(relayed.id, 64) } : {}),
+      ...(relayed?.worker ? { worker: recordText(relayed.worker, 64) } : {}),
+      ...(relayed?.queuedMs !== undefined ? { queuedMs: Math.max(0, Math.round(relayed.queuedMs)) } : {}),
+      ...(relayed?.shownMs !== undefined ? { shownMs: Math.max(0, Math.round(relayed.shownMs)) } : {}),
+    }, relayed?.worker ? {} : undefined);
   }
 
   session(phase: 'start' | 'end', mode: NetworkMode, ceiling?: NetworkMode) {

@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtempSync, mkdirSync, rmSync, symlinkSync } from 'node:fs';
-import { installSubagent, runSubagent as executeSubagent } from './subagent.ts';
+import { installSubagent, runSubagent as runWithDialogs } from './subagent.ts';
 import { installRequest, REQUEST_TOOL } from './request.ts';
 import { SandboxSession } from './session.ts';
 import { Records } from './records.ts';
@@ -9,10 +9,15 @@ import type { OpenSubagentSandbox } from './subagent-sandbox.ts';
 import { ceilingOf, expand, validateConfig, type NetworkMode, type SessionNetwork } from './policy.ts';
 import type { ExtensionAPI, ExtensionToolContext } from '@earendil-works/pi-coding-agent';
 import { throughPi } from './pipeline-fixture.ts';
+import { DialogService } from './dialogs.ts';
 
 const open: OpenSubagentSandbox = async ctx => ({ executeTool: (...args) => ctx.executeTool(...args), close: async () => {} });
 const network = (mode: NetworkMode, max: NetworkMode): SessionNetwork => ({ mode, max });
 const wide = () => ({ network: network('http-all', 'http-all'), readOnly: ['/'], readWrite: ['/'] });
+const executeSubagent = (input: unknown, ctx: ExtensionToolContext, current: () => boolean, signal: AbortSignal | undefined,
+  sandbox: OpenSubagentSandbox | undefined, ceiling: () => ReturnType<typeof ceilingOf>, records?: Records, parentOff?: () => boolean, dialogs?: DialogService, worker?: () => boolean) => {
+  return runWithDialogs(input, ctx, current, signal, sandbox, ceiling, records, parentOff, dialogs ?? new DialogService({ records }), worker);
+};
 const runSubagent = (input: unknown, ctx: ExtensionToolContext, current: () => boolean, signal?: AbortSignal) => executeSubagent(input, ctx, current, signal, open, wide);
 
 const text = (value: string) => ({ type: 'text', text: value });
@@ -48,7 +53,7 @@ function registered(h: ReturnType<typeof harness>, sandbox: OpenSubagentSandbox 
     registerTool: (tool: any) => { tools.set(tool.name, { ...tool, sourceInfo: { source: 'extension', path: '/repo/hiraishi.ts' } }); },
     getAllTools: () => [...tools.values(), { name: 'read', sourceInfo: { source: 'extension', path: '/repo/hiraishi.ts' } }],
   } as unknown as ExtensionAPI;
-  installSubagent(pi, () => () => true, sandbox, wide);
+  installSubagent(pi, () => () => true, sandbox, wide, undefined, undefined, new DialogService());
   return tools.get('hiraishi_subagent');
 }
 
@@ -235,7 +240,7 @@ test('provider failures, missing models, bad requests and tool-call limits fail 
 test('a replaced subagent adapter is refused before reaching the parent model', async () => {
   const registered = new Map<string, any>([['read', { name: 'read' }]]);
   const pi = { registerTool: (tool: any) => registered.set(tool.name, tool), getAllTools: () => [...registered.values()].map(tool => ({ ...tool, sourceInfo: { source: 'cli', path: 'trusted-hiraishi' } })) } as unknown as ExtensionAPI;
-  const installed = installSubagent(pi, () => () => true, open, wide);
+  const installed = installSubagent(pi, () => () => true, open, wide, undefined, undefined, new DialogService());
   assert(installed.owns(pi.getAllTools().find(tool => tool.name === 'hiraishi_subagent')));
   const original = registered.get('hiraishi_subagent');
   registered.set('hiraishi_subagent', { ...original, parameters: { ...original.parameters } });
@@ -420,7 +425,7 @@ test('a work child continues after hiraishi_request drops optional nulls', async
     registerTool: (tool: any) => { tools.set(tool.name, { ...tool, sourceInfo }); },
     getAllTools: () => [...tools.values(), { name: 'read', sourceInfo }],
   } as unknown as ExtensionAPI;
-  installRequest(pi, { session: () => session });
+  installRequest(pi, { dialogs: new DialogService(), session: () => session });
   const definition = tools.get(REQUEST_TOOL);
   const h = harness([
     response([call(REQUEST_TOOL, { effect: 'get docs.invalid', reason: 'read', minutes: null, extendMinutes: null, addHosts: null, definition: null, args: null })], 'toolUse'),
@@ -617,7 +622,7 @@ test('a blocked subagent records the target only, never the tool output, the arg
     registerTool: (tool: any) => { tools.set(tool.name, { ...tool, sourceInfo: { source: 'extension', path: '/repo/hiraishi.ts' } }); },
     getAllTools: () => [...tools.values(), { name: 'read', sourceInfo: { source: 'extension', path: '/repo/hiraishi.ts' } }],
   } as unknown as ExtensionAPI;
-  installSubagent(pi, () => () => true, open, wide, records);
+  installSubagent(pi, () => () => true, open, wide, records, undefined, new DialogService({ records }));
   const ctx = {
     cwd: '/project',
     model: { id: 'parent-model', provider: 'parent-provider', api: 'fixture' },
@@ -756,7 +761,7 @@ test('the registered tool accepts the same child request shape a host-launched c
   h.ctx.ui = { select: async () => 'Allow requested permissions' } as any;
   let opened = 0;
   const sandbox = async (ctx: ExtensionToolContext) => { opened++; return { executeTool: ctx.executeTool, close: async () => {} }; };
-  installSubagent(pi, () => () => true, sandbox, wide, records);
+  installSubagent(pi, () => () => true, sandbox, wide, records, undefined, new DialogService({ records }));
   const completed = await throughPi(tools.get('hiraishi_subagent'), h.ctx, { task: 'Fetch it.', mode: 'work', permissions: { networkMode: 'http-get', reason: 'Docs' } });
   const outcome = completed.result;
   assert.equal(completed.isError, false, JSON.stringify(outcome));
@@ -765,4 +770,20 @@ test('the registered tool accepts the same child request shape a host-launched c
   assert.equal(entries.filter(entry => entry.kind === 'grant').length, 1);
 
   assert.equal(opened, 1);
+});
+
+test('a worker subagent approval that cannot be asked reports to the session that started it', async () => {
+  const h = harness([]);
+  const dialogs = {
+    canAsk: () => false,
+    ask: async () => { throw new Error('a screenless parent must not be asked'); },
+  } as unknown as DialogService;
+  let opened = 0;
+  const result = await executeSubagent({ task: 'Review.', permissions: { approval: 'user', reason: 'Docs' } }, h.ctx, () => true, undefined,
+    async ctx => { opened++; return { executeTool: ctx.executeTool, close: async () => {} }; }, wide, undefined, undefined, dialogs, () => true);
+  assert.equal(result.details.status, 'blocked');
+  assert.match(result.content[0]!.text, /route or the parent's screen is unavailable/);
+  assert.match(result.content[0]!.text, /Report it to the session that started this one/);
+  assert.equal(opened, 0);
+  assert.equal(h.requests.length, 0);
 });

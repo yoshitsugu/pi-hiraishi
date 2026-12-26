@@ -286,7 +286,7 @@ export type Grants = Partial<Pick<FileConfig, 'networkMode' | 'maxNetworkMode' |
   deniedSendHosts?: string[];
   /** What the top-level user typed, passed down by the bridge. A child records no instructions of its own. */
   instructions?: InstructionSet;
-  /** Definitions the parent refused, by sha256; the child puts them to its own user rather than to its auditor. */
+  /** Definitions the parent refused, by sha256; the child puts them to a user dialog, relayed to the parent for a worker. */
   refusedDefinitions?: string[];
 };
 // What a session started by another session's host bridge learns about the session that started it. It travels inside
@@ -587,7 +587,7 @@ export const networkDenialActions: Record<NetworkDenialCode, string> = {
   'deny-list': 'on network.deny. No mode and no grant opens it.',
   'user-denied': 'refused by the user in this session. Do not ask for it again in this session.',
   'user-denied-send': 'refused for sending by the user in this session; GET and HEAD to it are still admitted. Do not ask to send to it again, and do not repeat the method that was refused.',
-  inherited: "refused by the user in the session that started this one. Ask hiraishi_request for it with a reason where that tool is available: the first request is bounced, and this session's user decides the reasoned one.",
+  inherited: "refused by the user in the session that started this one. Ask hiraishi_request for it with a reason where that tool is available: the first request is bounced, and the user decides the reasoned one.",
   'mode-off': 'external network is off. Nothing passes until the user turns the mode on.',
   port: 'the allow list admits HTTPS on port 443 only. http-get and http-all admit any port; the user raises the mode.',
   method: 'this method is not admitted here (GET and HEAD only, on the allow list and http-get). Ask hiraishi_request for a send grant for this host, which the user decides, where that tool is available; or have the user raise the mode to http-all.',
@@ -717,8 +717,7 @@ export function networkVerdict(query: NetworkQuery): NetworkVerdict {
   if (query.stage === 'request' && !readOnlyRequest && (query.deniedSend ?? []).includes(host))
     return denyVerdict('user-denied-send', `${label}: sending to ${host} was refused by the user in this session.`, query.delegated);
   const now = query.now ?? Date.now();
-  // A destination the parent's user refused is closed here unless this session holds a grant for it: a grant is what
-  // this session's user can decide, and a mode or an allow list must not open it on its own.
+  // A mode or an allow list cannot override an inherited refusal. Only an explicit grant in this session can.
   if ((query.inherited ?? []).includes(host)) {
     const inherited = grantFor(query, host, now);
     return inherited

@@ -15,8 +15,9 @@ Each call runs a child in its own sandbox.
 ## Adding permissions (`permissions`)
 
 - `networkMode`, `readOnly`, `readWrite` and a `reason`. They apply to that call only.
-- The network mode a child may use starts at the mode the parent has now; asking for more (raising `networkMode`) asks the user, whatever `approval` says, and without an interactive UI the call is refused. A mode above the session ceiling (`maxNetworkMode`) is refused without asking, as it is for a host command child. Directories must stay inside the session's [path ceiling](configuration.md#settings) (configured grants plus `maxReadOnly` / `maxReadWrite`).
-- Requests beyond the path ceiling are refused unless `"approval": "user"` is set; then the user is asked to cancel, run with default permissions, or run as requested. Without an interactive UI the call stops.
+- The network mode a child may use starts at the mode the parent has now; asking for more (raising `networkMode`) asks the user, whatever `approval` says. In a host command worker this approval appears on the parent's screen, not in the worker's tab. Without a screen to ask, the call is refused. A mode above the session ceiling (`maxNetworkMode`) is refused without asking, as it is for a host command child. Directories must stay inside the session's [path ceiling](configuration.md#settings) (configured grants plus `maxReadOnly` / `maxReadWrite`).
+- Requests beyond the path ceiling are refused unless `"approval": "user"` is set; then the user is asked to cancel, run with default permissions, or run as requested, again on the parent's screen for a worker. Without a screen to ask the call stops.
+- These dialogs approve starting the subagent. Requests the started child makes through `hiraishi_request` still follow the caller-only rule above and do not open a dialog.
 - The parent is instructed to request only what the user's approved task covers. That is guidance to the model; SRT enforces the permissions that are chosen.
 
 ## Narrowing permissions (`permissions`)
