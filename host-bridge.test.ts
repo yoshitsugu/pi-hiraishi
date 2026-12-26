@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync, mkdtempSync, mkdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { installHostBridge, runBash, RUN_OUTPUT_BYTES, HOST_TOOL, renderApproval, renderApprovalDetail, displayWidth, type ApprovalInput, type HostExec } from './host-bridge.ts';
 import { canonicalPath, INHERITED_DEFINITION_LIMIT, INHERITED_LIST_LIMIT, mergeGrants, parseGrants, validateConfig, type Config, type HostCommand, type NetworkMode } from './policy.ts';
 import { Records } from './records.ts';
@@ -484,7 +484,7 @@ test('a host command that an agent could have replaced is not started, and the r
 
 test('a host command finds no program that an agent could have planted on the PATH', async () => {
   const { root, roots, baseline } = setup();
-  const previous = process.env.PATH;
+  const previous = process.env.PATH, home = process.env.HOME;
   try {
     // The command itself is out of reach; it looks `tool` up, as a configured script would look git up.
     writeFileSync(`${root}/outside/hc`, '#!/bin/sh\ntool\n', { mode: 0o755 });
@@ -499,6 +499,13 @@ test('a host command finds no program that an agent could have planted on the PA
     const found = await h.run({ command: 'hc', operation: 'show' });
     assert.deepEqual([found.details.status, found.content[0]!.text], ['complete', 'the real tool']);
 
+    // A shell further down must not read the user's startup files, which could put the planted directory back.
+    writeFileSync(`${root}/.bashrc`, `PATH=${root}/workspace:$PATH\n`);
+    writeFileSync(`${root}/outside/nested`, "#!/bin/sh\nbash -c 'tool; true'\n", { mode: 0o755 });
+    process.env.HOME = root;
+    const nested = harness([{ name: 'hc', path: `${root}/outside/nested`, operations: [{ name: 'show', argv: [] }] }], roots, { baseline, reach, real: true });
+    assert.equal((await nested.run({ command: 'hc', operation: 'show' })).content[0]!.text, 'the real tool');
+
     // A program that was only there is not found, and the result names the entries that were left out.
     process.env.PATH = `${planted}:/usr/bin:/bin`;
     const absent = await h.run({ command: 'hc', operation: 'show' });
@@ -512,6 +519,7 @@ test('a host command finds no program that an agent could have planted on the PA
     assert.equal(none.details.status, 'blocked');
     assert.match(none.content[0]!.text, /No usable PATH entry is left\. PATH was used without .* a directory no agent can write/);
   } finally {
+    if (home === undefined) delete process.env.HOME; else process.env.HOME = home;
     if (previous === undefined) delete process.env.PATH; else process.env.PATH = previous;
     rmSync(root, { recursive: true, force: true });
   }
@@ -914,7 +922,13 @@ test('a directory that a sandbox swapped for a link after the configuration was 
     assert.match(elsewhere.content[0]!.text, /outside is outside this session's writable workspace and write ceiling/);
     swap('out');
     const child = await h.run({ command: 'hc', operation: 'run', name: 'two', cwd: `${root}/workspace`, task: 'work' });
-    assert.match(child.content[0]!.text, /workspace\/out is no longer the directory the configuration named/);
+    assert.match(child.content[0]!.text, /workspace\/out is no longer the directory this session was started with/);
+    // Also when the template has no {cwd}: the workspace is then the working directory of this session.
+    renameSync(`${root}/workspace`, `${root}/moved`);
+    symlinkSync(`${root}/outside`, `${root}/workspace`);
+    const inside = harness([{ ...commands[0]!, operations: [{ name: 'run', argv: ['run', '{name}', '{hiraishi}', '{grants}', '{task}'] }] }], roots, { baseline: validateConfig({}) });
+    assert.match((await inside.run({ command: 'hc', operation: 'run', name: 'three', task: 'work' })).content[0]!.text, /workspace is no longer the directory this session was started with/);
+    assert.equal(inside.calls.length, 0);
     assert.equal(h.calls.length, 0);
   } finally { rmSync(root, { recursive: true, force: true }); }
 });

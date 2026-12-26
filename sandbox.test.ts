@@ -1849,16 +1849,21 @@ integration('the shell startup files of the user neither run nor reach the sandb
   const previous = process.env.HOME;
   for (const dir of ['home', 'project']) mkdirSync(`${root}/${dir}`);
   writeFileSync(`${root}/home/.bashrc`, `touch ${root}/ran\nexport HIRAISHI_TEST_SECRET=exported PATH=${root}/home/bin:$PATH\n`);
+  symlinkSync('/usr/bin', `${root}/link`);
+  const path = process.env.PATH;
   process.env.HOME = `${root}/home`;
+  process.env.PATH = `${root}/link:/usr/bin`;
   const session = new SandboxSession(`${root}/project`, `${root}/config.json`, validateConfig(socatPath ? { socatPath } : {}));
   try {
     await session.start();
     const seen = await shellIn(session, 'printf "%s|%s" "$HIRAISHI_TEST_SECRET" "$PATH"');
     assert.match(seen.output, /^\|/);
     assert(!seen.output.includes(`${root}/home/bin`), seen.output);
+    assert(seen.output.split(':').includes(`${root}/link`), 'an entry arrives as pi has it, a link included');
     assert.equal(existsSync(`${root}/ran`), false);
   } finally {
     if (previous === undefined) delete process.env.HOME; else process.env.HOME = previous;
+    if (path === undefined) delete process.env.PATH; else process.env.PATH = path;
     await session.stop();
     rmSync(root, { recursive: true, force: true });
   }

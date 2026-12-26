@@ -90,6 +90,11 @@ const fieldOf = (value: unknown, key: string): string => {
   const field = (value as Record<string, unknown> | undefined)?.[key];
   return typeof field === 'string' ? field : '';
 };
+/** A child resolves what it is given, so a directory that a sandbox swapped for a link would give it the link's target. */
+const refuseMoved = (paths: readonly string[]) => {
+  const moved = paths.find(path => canonicalPath(path) !== path);
+  if (moved !== undefined) throw new Refused(`${moved} is no longer the directory this session was started with: it, or a directory above it, was replaced by a link. Nothing was started. The user has to put it back.`);
+};
 const grantPaths = (grants: Grants | undefined): string[] => grants
   ? [...grants.readOnly ?? [], ...grants.readWrite ?? [], ...grants.replace?.readOnly ?? [], ...grants.replace?.readWrite ?? [], ...grants.denyRead ?? []]
   : [];
@@ -319,6 +324,9 @@ const defaultExec: HostExec = (bin, args, options) => new Promise(resolve => {
   const keys = [...new Set([...envKeys, ...(options.env ?? [])])];
   const env: NodeJS.ProcessEnv = Object.fromEntries(keys.filter(key => process.env[key] !== undefined).map(key => [key, process.env[key]!]));
   env.PATH = options.path.join(':');
+  // A bash that the program starts with its stdin on our pipe takes that for a remote shell at shell level 1, and reads
+  // the user's startup files, which can put back what this PATH leaves out.
+  env.SHLVL = '1';
   const child = execFile(bin, args, { timeout: options.timeout * 1000, cwd: options.cwd, env, signal: options.signal, maxBuffer: 4 * 1024 * 1024 },
     (error, stdout, stderr) => resolve({
       output: `${stdout}${stderr}`.trim(),
@@ -439,9 +447,7 @@ export function installHostBridge(pi: ExtensionAPI, options: HostOptions) {
         if (!baseline[name].some(root => within(path, root)))
           throw new Error(`${name} ${path} is not in the configuration baseline, so a host-launched child cannot hold it; ask the user to add it to the configuration.`);
       const passed = [...new Set([...wanted, ...baseline[name].filter(path => scope.ceiling[name].some(root => within(path, root)))])];
-      // The child resolves what it is given, so a directory that a sandbox swapped for a link would give it the link's target.
-      const moved = passed.find(path => canonicalPath(path) !== path);
-      if (moved !== undefined) throw new Refused(`${moved} is no longer the directory the configuration named: it, or a directory above it, was replaced by a link. Nothing was started. The user has to put it back.`);
+      refuseMoved(passed);
       return passed;
     };
     // A child the caller says nothing about works as this session does now, so delegating a task does not take the
@@ -518,6 +524,7 @@ export function installHostBridge(pi: ExtensionAPI, options: HostOptions) {
     // answer can only be about this directory.
     let workspace: string | undefined;
     if (used.has('{grants}')) {
+      if (cwd === undefined) refuseMoved([scope.writable[0]!]);
       const requestedWorkspace = cwd ?? canonicalPath(request.cwd ?? scope.writable[0]!);
       let directory = false;
       try { directory = statSync(requestedWorkspace).isDirectory(); } catch { directory = false; }
@@ -525,9 +532,8 @@ export function installHostBridge(pi: ExtensionAPI, options: HostOptions) {
       workspace = requestedWorkspace;
     }
     const preview = used.has('{grants}') ? childGrants(requested, scope, request, childCeiling, workspace) : undefined;
-    const place = workspace ?? cwd;
-    const cwdOutside = place !== undefined && !scope.writable.some(root => within(place, root)) &&
-      !scope.ceiling.readWrite.some(root => within(place, root));
+    const cwdOutside = cwd !== undefined && !scope.writable.some(root => within(cwd, root)) &&
+      !scope.ceiling.readWrite.some(root => within(cwd, root));
     // The paths the user is about to see. A directory swapped for a symlink while the dialog is open must not become the
     // child's workspace or a grant after the answer.
     const checkedPaths = [...new Set([...(cwd !== undefined ? [cwd] : []), ...(workspace !== undefined ? [workspace] : []), ...grantPaths(requested)])];
@@ -538,12 +544,12 @@ export function installHostBridge(pi: ExtensionAPI, options: HostOptions) {
     if (networkBeyond || cwdOutside) {
       if (!dialogs.canAsk(ctx)) {
         if (options.worker?.()) throw new Refused(cannotAsk(commandName, operation.name));
-        if (networkBeyond && cwdOutside) throw new Refused(`The child would run with network mode ${wantedNetwork} and in ${place}, both outside this session. Ask the user to raise the mode with /hiraishi-network and to add the directory to maxReadWrite in the Hiraishi configuration.`);
+        if (networkBeyond && cwdOutside) throw new Refused(`The child would run with network mode ${wantedNetwork} and in ${cwd}, both outside this session. Ask the user to raise the mode with /hiraishi-network and to add the directory to maxReadWrite in the Hiraishi configuration.`);
         if (networkBeyond) throw new Refused(`The child would run with network mode ${wantedNetwork}, above this session's current mode ${scope.ceiling.network.mode}, and no interactive UI is available to approve it. Ask the user to raise the mode with /hiraishi-network, or request ${scope.ceiling.network.mode} or less.`);
-        throw new Refused(`cwd ${place} is outside this session's writable workspace and write ceiling. A child workspace is writable, so it cannot be a read-only grant. Ask the user to add it to maxReadWrite in the Hiraishi configuration.`);
+        throw new Refused(`cwd ${cwd} is outside this session's writable workspace and write ceiling. A child workspace is writable, so it cannot be a read-only grant. Ask the user to add it to maxReadWrite in the Hiraishi configuration.`);
       }
       const answer = await askApproval(dialogs, ctx, {
-        command: commandName, operation: operation.name, cwd: place ?? scope.writable[0]!,
+        command: commandName, operation: operation.name, cwd: workspace ?? cwd ?? scope.writable[0]!,
         ...(request.task !== undefined ? { task: request.task } : {}),
         ...(request.lines !== undefined ? { lines: request.lines } : {}),
         timeout,
