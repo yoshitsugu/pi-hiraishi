@@ -5,7 +5,7 @@ import type { DenialReason } from './decision.ts';
 import type { Records } from './records.ts';
 import { REQUEST_TOOL } from './request.ts';
 import type { OpenSubagentSandbox, SubagentPermissions } from './subagent-sandbox.ts';
-import { DialogService } from './dialogs.ts';
+import { DialogService, unavailableText } from './dialogs.ts';
 
 export const SUBAGENT_TOOL = 'hiraishi_subagent';
 type Request = {
@@ -142,7 +142,7 @@ export async function runSubagent(input: unknown, ctx: ExtensionToolContext, cur
       if (asks) {
         if (!dialogs.canAsk(ctx)) {
           if (worker?.()) return refusal(JSON.stringify({
-            reason: `The user could not be asked to approve the subagent permissions because the route or the parent's screen is unavailable, so it is refused. No sandbox was started.`,
+            reason: `The user could not be asked to approve the subagent permissions because ${unavailableText()}, so it is refused. No sandbox was started.`,
             violations,
             nextStep: 'Report it to the session that started this one.',
           }), networkBeyond ? 'network' : 'permissions');
@@ -166,11 +166,11 @@ export async function runSubagent(input: unknown, ctx: ExtensionToolContext, cur
           dialog: 'subagent',
           title: `Subagent permissions\n${grants}${shown ? `\n${shown}` : ''}${beyond}\nDefault permissions: network ${defaultMode}, workspace only\nReason: ${reason}`,
           choices: ['Cancel', 'Run with default permissions', 'Allow requested permissions'],
-        }, { signal: combined }), combined);
+        }, { signal: combined, stopped: () => !current() }), combined);
         if (answer.kind === 'unavailable') {
           if (answer.cause) throw answer.cause;
           return refusal(JSON.stringify({
-            reason: answer.reason === 'title-too-large' ? 'The subagent permission title is too large to ask the user.' : 'The user could not be asked to approve the subagent permissions.',
+            reason: worker?.() ? `The user could not be asked to approve the subagent permissions because ${unavailableText(answer.reason)}.` : 'The user could not be asked to approve the subagent permissions.',
             violations, nextStep: 'Ask again when the user can be asked, or report it to the session that started this one.',
           }), networkBeyond ? 'network' : 'permissions');
         }
@@ -178,7 +178,8 @@ export async function runSubagent(input: unknown, ctx: ExtensionToolContext, cur
           reason: 'The subagent permission request reached its deadline.', violations, nextStep: 'Ask again with a new request.',
         }), networkBeyond ? 'network' : 'permissions');
         const choice = answer.kind === 'chosen' ? answer.choice : undefined;
-        if (choice !== 'Allow requested permissions' && choice !== 'Run with default permissions') return result('cancelled', 'Subagent permission request cancelled.');
+        // A question taken back because the session changed is told apart from a user's cancel by the checks below.
+        if (answer.kind !== 'stopped' && choice !== 'Allow requested permissions' && choice !== 'Run with default permissions') return result('cancelled', 'Subagent permission request cancelled.');
         approved = choice === 'Allow requested permissions';
         // The user answered for the session as it was shown; a mode change while the dialog was open makes the answer
         // apply to something else, so nothing starts.

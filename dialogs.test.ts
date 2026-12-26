@@ -130,7 +130,7 @@ test('a worker question appears only on the parent and both records share its id
     h.parentEntries.length = 0;
     h.answers.push('許可');
     const result = await within(h.worker.ask(h.workerCtx, question('通信\u202e: send https://example.invalid/')));
-    assert.deepEqual(result, { kind: 'chosen', choice: '許可', fromParent: true });
+    assert.deepEqual(result, { kind: 'chosen', choice: '許可' });
     assert.equal(h.selects.length, 1);
     assert.equal(h.workerSelects(), 0);
     assert.match(h.selects[0]!.title, /^要求元: 作業者 worker\("\/work\/worker"\)。以下の「このセッション」はこの作業者のことです\n/);
@@ -199,7 +199,7 @@ test('relay redacts issued and received tokens from titles, scripts and parent r
         choices: ['戻る'], back: '戻る', script: `echo ${issued} ${revoked.token} ${received}`,
       },
     }));
-    assert.deepEqual(result, { kind: 'chosen', choice: '実行する', fromParent: true });
+    assert.deepEqual(result, { kind: 'chosen', choice: '実行する' });
     assert.equal(h.selects.length, 2);
     assert.equal(h.views.length, 1);
     const visible = [...h.selects.map(select => select.title), ...h.views.flat(), JSON.stringify(h.parentEntries), JSON.stringify(h.workerEntries)].join('\n');
@@ -272,8 +272,8 @@ test('a parent question and two worker questions share one FIFO and cannot swap 
     assert.equal(shown.length, 1, 'both workers wait behind the parent question');
     release();
     assert.equal((await within(own)).kind, 'chosen');
-    assert.deepEqual(await within(one), { kind: 'chosen', choice: '宛先ごと拒否', fromParent: true });
-    assert.deepEqual(await within(two), { kind: 'chosen', choice: '許可', fromParent: true });
+    assert.deepEqual(await within(one), { kind: 'chosen', choice: '宛先ごと拒否' });
+    assert.deepEqual(await within(two), { kind: 'chosen', choice: '許可' });
     assert.equal(shown.length, 3);
     assert(shown[0]!.includes('parent.invalid'));
     assert(shown[1]!.includes('one.invalid'));
@@ -367,7 +367,7 @@ test('a deadline or cancellation removes a queued question without showing it', 
       assert.equal(h.worker.canAsk(h.workerCtx), true, 'the route survives the queued cancellation');
       assert.equal(h.server.children().find(child => child.name === 'worker')?.status, 'connected');
       const next = await within(h.worker.ask(h.workerCtx, question('next.invalid')));
-      assert.deepEqual(next, { kind: 'chosen', choice: '許可', fromParent: true });
+      assert.deepEqual(next, { kind: 'chosen', choice: '許可' });
       assert.equal(h.selects.length, 2);
     } finally { await h.close(); }
   }
@@ -419,7 +419,15 @@ test('input must pause for a second after a dialog opens', async t => {
         assert.deepEqual(listener!(key), { consume: true });
       }
       assert.equal(listener!('\x1b[6;10;8t'), undefined);
+      t.mock.timers.tick(1100);
+      assert.deepEqual(listener!('\x1b'), { consume: true }, 'an Esc that pi held for 100 ms belongs to the pause');
       t.mock.timers.tick(1000);
+      t.mock.timers.tick(150);
+      assert.deepEqual(listener!('\r'), { consume: true }, 'a key read just after overdue timers belongs to the pause');
+      await new Promise(resolve => setImmediate(resolve));
+      t.mock.timers.tick(1000);
+      t.mock.timers.tick(150);
+      await new Promise(resolve => setImmediate(resolve));
       assert.equal(listener, undefined);
       return undefined;
     },
@@ -459,10 +467,85 @@ test('closing a worker dialog past the deadline cannot count as a refusal', asyn
     worker: () => true, canRelay: () => true,
     relay: () => ({ ask: () => ({
       id: 'late', sent: true, cancel() {},
-      result: Promise.resolve({ kind: 'closed' as const, fromParent: true }),
+      result: Promise.resolve({ kind: 'closed' as const }),
     }) }),
   });
   const pending = service.ask({ hasUI: false } as ExtensionContext, question(), { deadline: Date.now() + 100 });
   t.mock.timers.tick(101);
   assert.equal((await pending).kind, 'deadline');
+});
+
+test('an off takes back the worker questions it made pointless, and only those', async () => {
+  const h = await harness();
+  try {
+    let off = false;
+    const first = h.worker.ask(h.workerCtx, question('first.invalid'), { stopped: () => off });
+    const queued = h.worker.ask(h.workerCtx, question('queued.invalid'), { stopped: () => off });
+    const kept = h.worker.ask(h.workerCtx, question('kept.invalid'));
+    await waitFor(() => h.selects.length === 1, 'the first question');
+    off = true;
+    h.answers.push('許可');
+    h.worker.withdrawStopped();
+    assert.deepEqual(await within(Promise.all([first, queued])), [{ kind: 'stopped' }, { kind: 'stopped' }]);
+    assert.deepEqual(await within(kept), { kind: 'chosen', choice: '許可' });
+    assert.deepEqual(h.selects.map(select => /(\w+)\.invalid/.exec(select.title)![1]), ['first', 'kept'], 'the queued question is never shown');
+    assert.deepEqual(await h.worker.ask(h.workerCtx, question('later.invalid'), { stopped: () => off }), { kind: 'stopped' });
+    assert.equal(h.selects.length, 2);
+  } finally { await h.close(); }
+});
+
+test('the select of a withdrawn question is aborted, so the dialog leaves the screen', async () => {
+  const h = await harness();
+  let left = false;
+  (h.parentCtx.ui as any).select = (title: string, choices: string[], options: { signal: AbortSignal }) => {
+    h.selects.push({ title, choices });
+    return new Promise(resolve => options.signal.addEventListener('abort', () => { left = true; resolve(undefined); }, { once: true }));
+  };
+  try {
+    const controller = new AbortController();
+    const pending = h.worker.ask(h.workerCtx, question(), { signal: controller.signal });
+    await waitFor(() => h.selects.length === 1, 'the question');
+    controller.abort();
+    assert.equal((await within(pending)).kind, 'cancelled');
+    await waitFor(() => left, 'the select to be aborted');
+  } finally { await h.close(); }
+});
+
+test('a question that an off reached in the queue is recorded once although it was never shown', async t => {
+  t.mock.timers.enable({ apis: ['Date'] });
+  const entries: Record<string, unknown>[] = [];
+  const records = new Records();
+  records.attach((_type, data) => entries.push(data));
+  const service = new DialogService({ records });
+  let off = false;
+  let answer = (_choice: string) => {};
+  const shown: string[] = [];
+  const ctx = { hasUI: true, ui: { select: (title: string) => { shown.push(title); return new Promise<string>(resolve => { answer = resolve; }); } } } as unknown as ExtensionContext;
+  const first = service.ask(ctx, question('first'));
+  const second = service.ask(ctx, question('second'), { stopped: () => off });
+  t.mock.timers.tick(400);
+  off = true;
+  answer('許可');
+  assert.equal((await first).kind, 'chosen');
+  assert.deepEqual(await second, { kind: 'stopped' });
+  assert.deepEqual(shown, ['first']);
+  assert.deepEqual(entries.map(({ decision, queuedMs, shownMs, waitMs }) => [decision, queuedMs, shownMs, waitMs]), [['許可', 0, 400, 400], ['none', 400, 0, 400]]);
+});
+
+test('time on the screen adds up over the details of an approval, and each view of a run has its own', async t => {
+  t.mock.timers.enable({ apis: ['Date'] });
+  for (const dialog of ['host-child', 'operation-run'] as const) {
+    const entries: Record<string, unknown>[] = [];
+    const records = new Records();
+    records.attach((_type, data) => entries.push(data));
+    const answers = ['詳細', '戻る', '拒否'];
+    const times = [100, 20, 3];
+    const ctx = { hasUI: true, ui: { select: async () => { t.mock.timers.tick(times.shift()!); return answers.shift(); } } } as unknown as ExtensionContext;
+    const result = await new DialogService({ records }).ask(ctx, {
+      dialog, title: 'approval', choices: ['拒否', '詳細'], continuation: { trigger: '詳細', dialog, title: 'details', choices: ['戻る'], back: '戻る' },
+    });
+    assert.deepEqual(result, { kind: 'chosen', choice: '拒否' });
+    assert.deepEqual(entries.map(({ decision, shownMs }) => [decision, shownMs]),
+      dialog === 'host-child' ? [['拒否', 123]] : [['詳細', 100], ['戻る', 20], ['拒否', 3]]);
+  }
 });

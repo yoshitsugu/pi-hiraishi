@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { existsSync, mkdtempSync, mkdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
-import { installHostBridge, runBash, RUN_OUTPUT_BYTES, HOST_TOOL, renderApproval, renderApprovalDetail, approvalChoices, displayWidth, type ApprovalInput, type HostExec } from './host-bridge.ts';
+import { installHostBridge, runBash, RUN_OUTPUT_BYTES, HOST_TOOL, renderApproval, renderApprovalDetail, displayWidth, type ApprovalInput, type HostExec } from './host-bridge.ts';
 import { canonicalPath, INHERITED_DEFINITION_LIMIT, INHERITED_LIST_LIMIT, mergeGrants, parseGrants, validateConfig, type Config, type HostCommand, type NetworkMode } from './policy.ts';
 import { Records } from './records.ts';
 import type { ExtensionAPI, ExtensionToolContext } from '@earendil-works/pi-coding-agent';
@@ -707,11 +707,6 @@ test('an operation without {grants} says so and shows no diff or danger level', 
   assert(!detail.some(line => line.includes('危険度')));
 });
 
-test('all approvals start on 拒否', () => {
-  assert.deepEqual(approvalChoices(approvalInput({ granted: { networkMode: 'off', maxNetworkMode: 'off', denyRead: ['/work/.env'] } })), ['拒否', '実行', '詳細']);
-  assert.deepEqual(approvalChoices(approvalInput({ granted: { networkMode: 'http-get', maxNetworkMode: 'http-get', denyRead: [], hostCommands: ['itest'] }, sessionCommands: [] })), ['拒否', '実行', '詳細']);
-});
-
 test('the details screen returns to the dialog and only 実行 starts the command', async () => {
   const { root, roots, baseline } = setup();
   const answers = ['詳細', '戻る', '実行'];
@@ -736,6 +731,28 @@ test('the details screen returns to the dialog and only 実行 starts the comman
     assert(detail.includes(`${root}/outside`));
     assert.match(detail, /grants:\n\{/);
     assert.equal(h.calls.length, 1);
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test('an off while the details screen is open neither returns to the dialog nor starts the command', async () => {
+  const { root, roots, baseline } = setup();
+  let stops = 0;
+  const prompts: string[][] = [];
+  try {
+    const h = harness(commands, roots, {
+      baseline, stops: () => stops,
+      ceiling: { networkMode: 'http-get', readOnly: [`${root}/docs`], readWrite: [`${root}/cache`] },
+      ctx: uiContext(async (_title, options) => {
+        prompts.push(options);
+        if (prompts.length === 1) return '詳細';
+        stops = 1;
+        return '戻る';
+      }),
+    });
+    const outcome = await h.run({ command: 'hc', operation: 'run', name: 'fix', cwd: `${root}/outside`, task: 't', grants: JSON.stringify({ readOnly: [`${root}/docs`] }) });
+    assert.equal(outcome.content[0]!.text, 'An off was issued while the request was waiting; ask again.');
+    assert.equal(prompts.length, 2, 'the approval is not shown again');
+    assert.equal(h.calls.length, 0);
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
 

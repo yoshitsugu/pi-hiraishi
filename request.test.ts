@@ -2876,7 +2876,8 @@ test('a run that fails, times out or cannot start says so, and the output is the
 });
 
 test('a worker title overflow and a route failure refuse without remembering a user refusal', async () => {
-  for (const reason of ['title-too-large', 'route'] as const) {
+  const expected = { 'title-too-large': /title is too large/, route: /route or the parent's screen is unavailable/, limit: /too many questions/, invalid: /form the parent accepts/ };
+  for (const reason of ['title-too-large', 'route', 'limit', 'invalid'] as const) {
     const dialogs = {
       canAsk: () => true,
       ask: async () => ({ kind: 'unavailable', reason }),
@@ -2886,7 +2887,7 @@ test('a worker title overflow and a route failure refuse without remembering a u
       const outcome = await h.run({ effect: 'send overflow.invalid', reason: 'post' });
       assert.equal((outcome.details as any).status, 'denied');
       assert.equal((outcome.details as any).reason, 'user-required');
-      assert.match(outcome.content[0]!.text, reason === 'title-too-large' ? /title.*too large/ : /route or the parent's screen is unavailable/);
+      assert.match(outcome.content[0]!.text, expected[reason]);
       assert.match(outcome.content[0]!.text, /Report it to the session that started this one/);
       assert.deepEqual(h.session.deniedHosts(), []);
       assert.deepEqual(h.session.deniedSendHosts(), []);
@@ -2922,7 +2923,7 @@ test('a worker with no route or no parent screen refuses without remembering, an
 });
 
 test('worker extension, quota and auditor-failure questions use the dialog relay', async () => {
-  const extension = dialogRelay({ kind: 'chosen', choice: '延長する', fromParent: true });
+  const extension = dialogRelay({ kind: 'chosen', choice: '延長する' });
   const extending = harness({ worker: true, dialogs: extension.dialogs });
   try {
     extending.outputs.push(reply('allow'));
@@ -2934,7 +2935,7 @@ test('worker extension, quota and auditor-failure questions use the dialog relay
     assert.equal(extending.selects.length, 0);
   } finally { extending.close(); }
 
-  const quota = dialogRelay({ kind: 'chosen', choice: '枠を追加する', fromParent: true });
+  const quota = dialogRelay({ kind: 'chosen', choice: '枠を追加する' });
   const quotaHarness = harness({ worker: true, dialogs: quota.dialogs });
   try {
     await admit(quotaHarness, 20);
@@ -2945,7 +2946,7 @@ test('worker extension, quota and auditor-failure questions use the dialog relay
     assert.equal(quotaHarness.selects.length, 0);
   } finally { quotaHarness.close(); }
 
-  const failure = dialogRelay({ kind: 'chosen', choice: '監査役で再試行する', fromParent: true });
+  const failure = dialogRelay({ kind: 'chosen', choice: '監査役で再試行する' });
   const failing = harness({ worker: true, dialogs: failure.dialogs });
   try {
     failing.outputs.push(new Error('offline'), new Error('offline'));
@@ -2967,15 +2968,46 @@ test('a local request surfaces a dialog exception', async () => {
 
 test('a worker remembers an uncertain run without treating it as a refusal', async () => {
   let available = false;
-  const relay = dialogRelay({ kind: 'chosen', choice: '拒否', fromParent: true });
+  const relay = dialogRelay({ kind: 'chosen', choice: '拒否' });
   relay.dialogs.canAsk = () => available;
   const h = await runHarness({ worker: true, dialogs: relay.dialogs });
   try {
-    h.outputs.push(judged('escalate', '', ['uncertain']));
+    h.outputs.push(judged('escalate', 'push して', ['uncertain']));
     for (let i = 0; i < 2; i++) assert.equal((await h.run(push())).details.reason, 'user-required');
     available = true;
     assert.equal((await h.run(push())).details.reason, 'run-denied');
     assert.equal(h.requests.length, 1);
     assert.equal(relay.questions.length, 1);
+    assert.match(relay.questions[0]!.title, /監査役が引いた指示: push して\n監査役の迷った点:\n- uncertain/, 'the dialog holds what the auditor said the first time');
+  } finally { h.close(); }
+});
+
+test('every question an off makes pointless can be taken back, and a definition cannot', async () => {
+  const seen: [string, boolean | undefined][] = [];
+  let off = false;
+  const dialogs = {
+    canAsk: () => true,
+    ask: async (_ctx: ExtensionToolContext, question: DialogQuestion, options: { stopped?: () => boolean }) => {
+      assert.notEqual(options.stopped?.(), true, `${question.dialog} was asked before the off`);
+      off = true;
+      seen.push([question.dialog, options.stopped?.()]);
+      return { kind: options.stopped ? 'stopped' : 'closed' };
+    },
+  } as unknown as DialogService;
+  const h = await runHarness({ worker: true, dialogs, stops: () => off ? 1 : 0 });
+  const asking = async (input: any) => { off = false; const outcome = await h.run(input); return (outcome.details as any).reason; };
+  try {
+    h.outputs.push(reply('allow'));
+    assert.equal(status(await h.run({ effect: 'get known.invalid', reason: 'read' })), 'granted');
+    assert.equal(await asking({ effect: 'send off.invalid', reason: 'post' }), 'mode-off');
+    h.outputs.push(reply('escalate'), reply('escalate'), judged('escalate', ''), reply('escalate'));
+    assert.equal(await asking({ effect: 'get off.invalid', reason: 'read' }), 'mode-off');
+    assert.equal(await asking({ effect: 'get known.invalid', reason: 'more', extendMinutes: 5 }), 'mode-off');
+    assert.equal(await asking(push()), 'mode-off');
+    assert.equal(await asking({ effect: 'define say-hello', reason: 'greet', definition: hello }), 'dismissed');
+    h.outputs.push(new Error('offline'), new Error('offline'));
+    assert.equal(await asking({ effect: 'get failing.invalid', reason: 'read' }), 'mode-off');
+    assert.deepEqual(seen, [['network-send', true], ['network-get', true], ['network-extend', true], ['operation-run', true], ['operation-define', undefined], ['auditor-failure', true]]);
+    assert.deepEqual([h.session.deniedHosts(), h.session.deniedSendHosts()], [[], []]);
   } finally { h.close(); }
 });

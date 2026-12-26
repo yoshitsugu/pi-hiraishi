@@ -258,6 +258,8 @@ export default function hiraishi(pi: ExtensionAPI) {
   });
   const clean = (text: string) => text.replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, ch => `\\u{${ch.codePointAt(0)!.toString(16)}}`);
   let refused = false;
+  // Pi's screen may take the notice of a refused start with it. Pi has left that screen when it reports the shutdown.
+  let exitNotice: string | undefined;
   const resolveGrants = async (ctx: ExtensionContext, baseline: FileConfig): Promise<Config> => {
     worker = false;
     receivedRoute = undefined;
@@ -413,6 +415,7 @@ export default function hiraishi(pi: ExtensionAPI) {
   const applyOff = (ctx: ExtensionContext, via: 'user' | 'parent') => {
     control = next(control, { type: 'off', by: via });
     bridge.stopRuns();
+    dialogs.withdrawStopped();
     if (via === 'parent') records.grant('route-off-received', 'parent');
     // Sending last keeps a publish failure from preventing any stop processing.
     publish(ctx);
@@ -457,6 +460,8 @@ export default function hiraishi(pi: ExtensionAPI) {
       delete routeNoticeHolder[ROUTE_WORKERS_NOTICE];
       delete startOffHolder[START_OFF];
     }
+    if (exitNotice !== undefined) console.error(exitNotice);
+    exitNotice = undefined;
     return stop(reason !== undefined && reason !== 'quit');
   });
   const hasGrantsMark = (ctx: ExtensionContext) => sessionLog !== undefined && ctx.sessionManager.getEntries().some(isGrantsMark);
@@ -586,6 +591,7 @@ export default function hiraishi(pi: ExtensionAPI) {
       error = String((e as Error).message);
       notify(ctx, `Hiraishi unavailable: ${error}`, 'error');
       if (refused && (!ctx.hasUI || worker)) {
+        if (ctx.hasUI) exitNotice = `Hiraishi unavailable: ${error}`;
         // Print and JSON modes ignore this: pi answers the prompt with the tools unavailable.
         ctx.shutdown();
         return;

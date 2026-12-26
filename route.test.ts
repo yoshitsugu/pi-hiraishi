@@ -703,6 +703,7 @@ test('broken and over-limit dialog asks disconnect only that worker', async () =
     askLine(randomUUID(), { title: '\u0001'.repeat(60 * 1024) }),
     askLine(randomUUID(), { choices: Array.from({ length: DIALOG_CHOICE_LIMIT + 1 }, (_, index) => `choice ${index}`) }),
     askLine(randomUUID(), { choices: ['😀'.repeat(DIALOG_CHOICE_CHARACTERS + 1)] }),
+    askLine(randomUUID(), { choices: ['拒否\n要求元: このセッション'] }),
     askLine(randomUUID(), scriptQuestion('echo one\u0001')),
     askLine(randomUUID(), scriptQuestion('x'.repeat(SCRIPT_BYTES + 1))),
     JSON.stringify({ type: 'cancel', id: randomUUID(), reason: 'cancelled' }),
@@ -831,8 +832,8 @@ test('the parent returns unavailable for an answer outside the shown choices and
     assert(opened);
     connection = opened.connection;
     const ask = () => opened.connection.ask({ dialog: 'network-get', title: 'question', choices: ['許可'] }, {});
-    assert.deepEqual(await settlesWithin(ask().result), { kind: 'unavailable', reason: 'ui', fromParent: true });
-    assert.deepEqual(await settlesWithin(ask().result), { kind: 'chosen', choice: '許可', fromParent: true });
+    assert.deepEqual(await settlesWithin(ask().result), { kind: 'unavailable', reason: 'ui' });
+    assert.deepEqual(await settlesWithin(ask().result), { kind: 'chosen', choice: '許可' });
     assert.equal(calls, 2);
   } finally { connection?.close(); server.close(); }
 });
@@ -879,4 +880,45 @@ test('a new parent route still redacts tokens issued before a tree switch', asyn
     first.close();
     assert.equal(next.redact(token), '[redacted]');
   } finally { first.close(); next.close(); }
+});
+
+test('a shown, record and answer that cross a cancel leave the worker connected and its next question unaffected', async () => {
+  const directory = mkdtempSync(join(tmpdir(), 'hiraishi-route-test-'));
+  const path = join(directory, 'late.sock');
+  const line = (message: unknown) => `${JSON.stringify(message)}\n`;
+  const shown = (id: string) => line({ type: 'shown', id, view: 0, dialog: 'network-get', dialogKind: 'view', queuedMs: 0, shownBeforeMs: 0 });
+  const fake = createServer(socket => {
+    let buffered = '';
+    let asked = 0;
+    socket.on('data', chunk => {
+      buffered += chunk.toString('utf8');
+      for (let end = buffered.indexOf('\n'); end >= 0; end = buffered.indexOf('\n')) {
+        const message = JSON.parse(buffered.slice(0, end));
+        buffered = buffered.slice(end + 1);
+        if (message.type === 'hello') socket.write(line({ type: 'state', ...state(false) }));
+        else if (message.type === 'ask' && ++asked === 2) socket.write(shown(message.id) + line({ type: 'answer', id: message.id, result: 'chosen', choice: '許可' }));
+        else if (message.type === 'cancel') socket.write(shown(message.id) +
+          line({ type: 'record', id: message.id, view: 0, dialog: 'network-get', dialogKind: 'view', decision: '許可', waitMs: 1, queuedMs: 0, shownMs: 1, final: true }) +
+          line({ type: 'answer', id: message.id, result: 'chosen', choice: '許可' }));
+      }
+    });
+  });
+  fake.unref();
+  fake.listen(path);
+  await once(fake, 'listening');
+  let connection: { close(): void } | undefined;
+  let disconnected = false;
+  const events: string[] = [];
+  try {
+    const opened = await connectRoute({ socket: path, token: 't' }, { onState: () => {}, onDisconnect: () => { disconnected = true; } });
+    assert(opened);
+    connection = opened.connection;
+    const ask = () => opened.connection.ask({ dialog: 'network-get', title: 'question', choices: ['許可'] }, { onShown: () => events.push('shown'), onRecord: () => events.push('record') });
+    const first = ask();
+    first.cancel('deadline');
+    assert.deepEqual(await settlesWithin(first.result), { kind: 'deadline' });
+    assert.deepEqual(await settlesWithin(ask().result), { kind: 'chosen', choice: '許可' });
+    assert.deepEqual(events, ['shown'], 'only the second question reports its view');
+    assert.equal(disconnected, false);
+  } finally { connection?.close(); fake.close(); rmSync(directory, { recursive: true, force: true }); }
 });

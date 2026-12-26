@@ -9,6 +9,7 @@ export const DIALOG_CHOICE_LIMIT = 6;
 export const DIALOG_CHOICE_CHARACTERS = 200;
 export const DIALOG_PENDING_LIMIT = 4;
 export const DIALOG_DEADLINE_MS = 300_000;
+const KEY_GRACE_MS = 150;
 
 export const DIALOG_NAMES = [
   'network-get', 'network-send', 'network-extend', 'network-quota', 'operation-define', 'operation-run',
@@ -17,9 +18,17 @@ export const DIALOG_NAMES = [
 export type DialogName = typeof DIALOG_NAMES[number];
 export type DialogKind = 'view' | 'read';
 export type DialogResult =
-  | { kind: 'chosen'; choice: string; fromParent?: boolean }
-  | { kind: 'closed' | 'deadline' | 'cancelled'; fromParent?: boolean }
-  | { kind: 'unavailable'; reason?: 'title-too-large' | 'route' | 'ui' | 'invalid' | 'limit'; fromParent?: boolean; cause?: unknown };
+  | { kind: 'chosen'; choice: string }
+  /** `stopped`: an off made the question pointless before it was answered. */
+  | { kind: 'closed' | 'deadline' | 'cancelled' | 'stopped' }
+  | { kind: 'unavailable'; reason?: 'title-too-large' | 'route' | 'ui' | 'invalid' | 'limit'; cause?: unknown };
+
+/** Why a worker's question never reached a user, for the text its agent reads. */
+export const unavailableText = (reason?: Extract<DialogResult, { kind: 'unavailable' }>['reason']): string =>
+  reason === 'title-too-large' ? 'its dialog title is too large to send to the parent'
+  : reason === 'limit' ? 'too many questions from this session are already waiting on the parent'
+  : reason === 'invalid' ? 'the question could not be put in a form the parent accepts'
+  : "the route or the parent's screen is unavailable";
 
 export interface DialogContinuation {
   trigger: string;
@@ -80,7 +89,7 @@ const keysOnly = (value: Record<string, unknown>, keys: readonly string[]) => Ob
 const names = new Set<string>(DIALOG_NAMES);
 const characters = (value: string) => [...value].length;
 const validChoices = (value: unknown): value is string[] => Array.isArray(value) && value.length >= 1 && value.length <= DIALOG_CHOICE_LIMIT &&
-  value.every(choice => typeof choice === 'string' && choice.length > 0 && characters(choice) <= DIALOG_CHOICE_CHARACTERS);
+  value.every(choice => typeof choice === 'string' && choice.length > 0 && characters(choice) <= DIALOG_CHOICE_CHARACTERS && !/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u.test(choice));
 
 export type DialogQuestionError = 'title-too-large' | 'script' | 'choices' | 'shape';
 export function dialogQuestionError(value: unknown): DialogQuestionError | undefined {
@@ -138,6 +147,7 @@ interface Entry {
   initialQueuedMs?: number;
   shownTotal: number;
   nextView: number;
+  recorded: boolean;
   timer?: ReturnType<typeof setTimeout>;
   abort?: () => void;
   resolve(result: DialogResult): void;
@@ -174,19 +184,26 @@ async function showView(ctx: ExtensionContext, title: string, choices: readonly 
   });
   let remove: (() => void) | undefined;
   let timer: ReturnType<typeof setTimeout> | undefined;
+  let settling: ReturnType<typeof setImmediate> | undefined;
   const release = () => {
     clearTimeout(timer);
+    clearImmediate(settling);
     remove?.();
     remove = undefined;
   };
+  // Keys typed while the event loop was stalled, or a lone Esc that pi holds for up to 100 ms to see whether it starts a
+  // sequence, arrive after the second is over. They still belong to the pause, so it ends a little later: the wait lets
+  // Esc arrive, and the immediate runs after a stalled loop has read its input.
+  const settle = () => { timer = setTimeout(() => { settling = setImmediate(release); }, KEY_GRACE_MS); };
   if (ctx.mode !== 'rpc' && typeof ctx.ui.onTerminalInput === 'function') {
     remove = ctx.ui.onTerminalInput(data => {
       if (/^\x1b(?:\[\d+;\d+;\d+t|\][^\x07]*(?:\x07|\x1b\\))$/.test(data)) return;
       clearTimeout(timer);
-      timer = setTimeout(release, 1000);
+      clearImmediate(settling);
+      timer = setTimeout(settle, 1000);
       return { consume: true };
     });
-    timer = setTimeout(release, 1000);
+    timer = setTimeout(settle, 1000);
     title += '\n(開いて 1 秒、入力が途切れるまで、キーは効きません)';
   }
   const opened = openView(ctx, title, choices, script, back, signal, dialog).then(choice =>
@@ -216,7 +233,7 @@ class DialogQueue {
     const done = new Promise<DialogResult>(done => { resolve = done; });
     const entry: Entry = {
       ctx, question, stopped: options.stopped, signal: options.signal, deadline: options.deadline, remote: options.remote, id: options.id, worker: options.worker,
-      state: 'queued', controller: new AbortController(), queuedAt: Date.now(), shownTotal: 0, nextView: 0, resolve, done,
+      state: 'queued', controller: new AbortController(), queuedAt: Date.now(), shownTotal: 0, nextView: 0, recorded: false, resolve, done,
     };
     if (options.signal) {
       entry.abort = () => this.cancel(entry, { kind: 'cancelled' });
@@ -282,8 +299,13 @@ class DialogQueue {
 
   private async run(entry: Entry): Promise<void> {
     for (;;) {
-      if (entry.deadline !== undefined && Date.now() >= entry.deadline) { this.finish(entry, expired(entry)); return; }
-      if (entry.stopped?.()) { this.finish(entry, { kind: 'cancelled' }); return; }
+      const ended = entry.deadline !== undefined && Date.now() >= entry.deadline ? expired(entry)
+        : entry.stopped?.() ? { kind: 'stopped' } as const : undefined;
+      if (ended) {
+        this.recordWithoutView(entry, ended);
+        this.finish(entry, ended);
+        return;
+      }
       const view = entry.nextView++;
       const { dialog, dialogKind, choices, title, continuation } = dialogView(entry.question, view)!;
       entry.initialQueuedMs ??= Date.now() - entry.queuedAt;
@@ -308,7 +330,9 @@ class DialogQueue {
   }
 
   private recordWithoutView(entry: Entry, result: DialogResult): void {
-    const queuedMs = Math.max(0, Date.now() - entry.queuedAt);
+    // Every view that was shown already has its own record.
+    if (entry.recorded) return;
+    const queuedMs = entry.initialQueuedMs ?? Math.max(0, Date.now() - entry.queuedAt);
     this.emit(entry, {
       view: entry.nextView, dialog: entry.question.dialog, dialogKind: 'view', decision: decisionOf(result),
       queuedMs, shownMs: entry.shownTotal, waitMs: queuedMs + entry.shownTotal, final: true,
@@ -316,6 +340,7 @@ class DialogQueue {
   }
 
   private emit(entry: Entry, record: DialogRecord): void {
+    entry.recorded = true;
     this.records?.dialog(record.dialog, record.decision, record.waitMs, record.dialogKind, {
       ...(entry.id ? { id: entry.id } : {}), ...(entry.worker ? { worker: entry.worker } : {}),
       queuedMs: record.queuedMs, shownMs: record.shownMs,
@@ -349,7 +374,7 @@ export class DialogService {
   private readonly records: Records | undefined;
   private context: ExtensionContext | undefined;
   private closed = false;
-  private readonly cancellations = new Set<() => void>();
+  private readonly relayed = new Set<{ stopped?: () => boolean; settle(result: DialogResult): void }>();
   private readonly relayWaits = new Set<Promise<void>>();
 
   constructor(options: DialogServiceOptions = {}) {
@@ -401,11 +426,16 @@ export class DialogService {
   }
 
   removePeer(peer: { name: string; cwd: string }): void { this.queue.removePeer(peer); }
+
+  /** Take back the questions an off made pointless, so they do not wait on the parent's screen for an answer nobody uses. */
+  withdrawStopped(): void {
+    for (const row of [...this.relayed]) if (row.stopped?.()) row.settle({ kind: 'stopped' });
+  }
+
   close(): Promise<void> {
     this.closed = true;
     this.context = undefined;
-    for (const cancel of [...this.cancellations]) cancel();
-    this.cancellations.clear();
+    for (const row of [...this.relayed]) row.settle({ kind: 'unavailable', reason: 'route' });
     return Promise.all([this.queue.close(), ...this.relayWaits]).then(() => {});
   }
 
@@ -413,6 +443,7 @@ export class DialogService {
     if (options.signal?.aborted) return { kind: 'cancelled' };
     const deadline = options.deadline ?? Date.now() + DIALOG_DEADLINE_MS;
     if (deadline <= Date.now()) return { kind: 'deadline' };
+    if (options.stopped?.()) return { kind: 'stopped' };
     const relay = this.relay();
     if (!relay || !this.canRelay()) return { kind: 'unavailable', reason: 'route' };
     const started = Date.now();
@@ -432,14 +463,14 @@ export class DialogService {
     catch { return { kind: 'unavailable', reason: 'route' }; }
     if (!pending.sent) return pending.result;
     const cancel = () => pending.cancel('cancelled');
-    const close = () => pending.cancel('cancelled', { kind: 'unavailable', reason: 'route' });
-    this.cancellations.add(close);
+    const row = { stopped: options.stopped, settle: (result: DialogResult) => pending.cancel('cancelled', result) };
+    this.relayed.add(row);
     if (options.signal) options.signal.addEventListener('abort', cancel, { once: true });
     const timer = setTimeout(() => pending.cancel('deadline'), Math.max(0, deadline - Date.now()));
     try {
       const answer = await pending.result;
       const result = (answer.kind === 'chosen' || answer.kind === 'closed') && Date.now() >= deadline ? { kind: 'deadline' } as const : answer;
-      if (!finalRecord && (result.kind === 'deadline' || result.kind === 'cancelled' || result.kind === 'unavailable')) {
+      if (!finalRecord && result.kind !== 'chosen' && result.kind !== 'closed') {
         if (current && current.dialogKind === 'view') {
           const shownMs = Math.max(0, Date.now() - current.started) + (eachView(question.dialog) ? 0 : current.shownBeforeMs);
           this.writeRelayRecord(pending.id, {
@@ -457,7 +488,7 @@ export class DialogService {
       return result;
     } finally {
       clearTimeout(timer);
-      this.cancellations.delete(close);
+      this.relayed.delete(row);
       if (options.signal) options.signal.removeEventListener('abort', cancel);
     }
   }

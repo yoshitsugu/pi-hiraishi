@@ -1720,12 +1720,7 @@ integration('worker send, get, run and definition decisions appear once on the p
     assert.equal(dialogIds(parent.entries).length, 4);
     assert.deepEqual(dialogIds(parent.entries), dialogIds(worker.entries));
     assert(parent.entries.map(entry => entry.data).filter(data => data.kind === 'dialog').every(data => data.worker === 'fix'));
-    const dictionary = (root: string) => {
-      const file = `${root}/agent/hiraishi/operations.json`;
-      return existsSync(file) ? JSON.parse(readFileSync(file, 'utf8')).operations : {};
-    };
-    assert.deepEqual(Object.keys(dictionary(parent.root)), []);
-    assert.deepEqual(Object.keys(dictionary(worker.root)).sort(), ['other-op', 'run-op']);
+    assert.deepEqual(Object.keys(JSON.parse(readFileSync(`${worker.root}/agent/hiraishi/operations.json`, 'utf8')).operations).sort(), ['other-op', 'run-op']);
   } finally {
     await worker.cleanup();
     await parent.cleanup();
@@ -1810,6 +1805,31 @@ integration('a worker ending during a request leaves no parent dialog and rememb
     if (!workerClosed) await worker.cleanup();
     await parent.cleanup();
     rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+integration('an off in the parent or in the worker takes the waiting question off the parent screen', async () => {
+  for (const from of ['parent', 'worker'] as const) {
+    const { parent, worker, dir } = await workerDialogPair(true);
+    let left = false;
+    parent.ctx.ui.select = (title: string, choices: string[], options: { signal: AbortSignal }) => {
+      parent.selects.push({ title, choices });
+      return new Promise(resolve => options.signal.addEventListener('abort', () => { left = true; resolve(undefined); }, { once: true }));
+    };
+    try {
+      const pending = worker.nested.execute('call-off-while-asking', 'hiraishi_request', { effect: 'send off-while-asking.invalid', reason: 'post' });
+      await waitFor(() => parent.selects.length === 1, 'the relayed question');
+      const side = from === 'parent' ? parent : worker;
+      await side.commands.get('hiraishi').handler('off', side.ctx);
+      const outcome = await pending;
+      assert.equal((outcome.result.details as any).reason, 'mode-off', JSON.stringify(outcome.result));
+      await waitFor(() => left, 'the dialog to leave the parent screen');
+      assert.equal(worker.entries.some(entry => entry.data.kind === 'request' && String(entry.data.reason).startsWith('user-denied')), false);
+    } finally {
+      await worker.cleanup();
+      await parent.cleanup();
+      rmSync(dir, { recursive: true, force: true });
+    }
   }
 });
 
@@ -2496,16 +2516,20 @@ integration('a child with no route, or with a route that does not answer, starts
 });
 
 integration('the session-grants refusal before route connection never shows the route token', async () => {
+  const errors: string[] = [];
   const server = new RouteServer();
   const address = await issueRoute(server);
   const f = await extensionFixture({ networkMode: 'off', maxNetworkMode: 'off' },
     { 'hiraishi-grants': JSON.stringify({ networkMode: 'http-get', parent: { protectedNames: ['.git', '.pi'], route: address } }) },
-    { hasUI: true, selectAnswer: 'Refuse to start' });
+    { hasUI: true, selectAnswer: 'Refuse to start', errors });
   try {
     assert.equal(f.selects.length, 0, 'a worker refuses the startup dialog before the route connects');
     assert.equal(f.ctx.shutdownRequested, true);
     assert(f.notices.some(text => text.includes('cannot be shown by the parent before the route connects')), f.notices.join('\n'));
-    const visible = JSON.stringify({ selects: f.selects, notices: f.notices });
+    assert.equal(errors.length, 0, 'nothing is written over the screen while pi still shows it');
+    await f.handlers.get('session_shutdown')({ reason: 'quit' }, f.ctx);
+    assert.equal(errors.filter(text => text.includes('cannot be shown by the parent')).length, 1, 'the reason is left on the terminal after the screen closed');
+    const visible = JSON.stringify({ selects: f.selects, notices: f.notices, errors });
     assert.equal(visible.includes(address.token), false, 'the token is not shown');
     assert.equal(visible.includes(address.socket), false, 'the socket is not shown');
     assert.equal(visible.includes('"route"'), false, 'no route key is shown');

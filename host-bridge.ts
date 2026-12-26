@@ -8,7 +8,7 @@ import { canonicalPath, ceilingViolations, exceedsNetworkCeiling, inheritedRefus
 import type { Records } from './records.ts';
 import { INSTRUCTIONS_BUDGET, newest, type InstructionSet } from './instructions.ts';
 import { initialControl, isStopped, offSince, type Control } from './control.ts';
-import { DialogService, type DialogResult } from './dialogs.ts';
+import { DialogService, unavailableText, type DialogResult } from './dialogs.ts';
 import { redactRouteTokens } from './route.ts';
 // Linux caps one argv element at MAX_ARG_STRLEN (128 KiB); {grants} stays a little under it.
 const GRANTS_ARGUMENT_BYTES = 120 * 1024;
@@ -219,10 +219,13 @@ function approvalDanger(diff: ApprovalDiff) {
   return { level: reasons.length === 0 ? '低' : reasons.length <= 2 ? '中' : '高', reasons };
 }
 
+const cannotAsk = (command: string, operation: string, reason?: Parameters<typeof unavailableText>[0]) =>
+  `The user could not be asked to approve ${command} ${operation} because ${unavailableText(reason)}, so it is refused. Nothing was started. Report it to the session that started this one.`;
+const offWhileWaiting = 'An off was issued while the request was waiting; ask again.';
+
 const approvalReason = (reasons: string[]) => reasons.length ? reasons.join('、') : 'セッションを超える追加なし';
 
-export const approvalChoices = (input: ApprovalInput): string[] =>
-  ['拒否', '実行', '詳細'];
+const APPROVAL_CHOICES = ['拒否', '実行', '詳細'] as const;
 
 const approvalFooter = (input: ApprovalInput, danger?: { level: string; reasons: string[] }) => {
   const lines = [`期限: ${input.timeout}秒`];
@@ -289,13 +292,13 @@ export function renderApprovalDetail(input: ApprovalInput): string[] {
   return lines;
 }
 
-const askApproval = (dialogs: DialogService, ctx: ExtensionToolContext, input: ApprovalInput, signal?: AbortSignal): Promise<DialogResult> =>
+const askApproval = (dialogs: DialogService, ctx: ExtensionToolContext, input: ApprovalInput, signal: AbortSignal | undefined, stopped: () => boolean): Promise<DialogResult> =>
   dialogs.ask(ctx, {
-    dialog: 'host-child', title: renderApproval(input).join('\n'), choices: approvalChoices(input),
+    dialog: 'host-child', title: renderApproval(input).join('\n'), choices: APPROVAL_CHOICES,
     continuation: {
       trigger: '詳細', dialog: 'host-child', title: renderApprovalDetail(input).join('\n'), choices: ['戻る', '拒否'], back: '戻る',
     },
-  }, { signal });
+  }, { signal, stopped });
 
 function request(value: unknown): Request {
   if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('Invalid host request');
@@ -531,7 +534,7 @@ export function installHostBridge(pi: ExtensionAPI, options: HostOptions) {
       throw new Refused(`The session is stopped with /hiraishi off, so a child asking for network mode ${wantedNetwork} is refused without a dialog. Ask the user to turn the session on with /hiraishi on, then ask again.`);
     if (networkBeyond || cwdOutside) {
       if (!dialogs.canAsk(ctx)) {
-        if (options.worker?.()) throw new Refused(`The user could not be asked to approve ${commandName} ${operation.name} because the route or the parent's screen is unavailable, so it is refused. Nothing was started. Report it to the session that started this one.`);
+        if (options.worker?.()) throw new Refused(cannotAsk(commandName, operation.name));
         if (networkBeyond && cwdOutside) throw new Refused(`The child would run with network mode ${wantedNetwork} and in ${cwd}, both outside this session. Ask the user to raise the mode with /hiraishi-network and to add the directory to maxReadWrite in the Hiraishi configuration.`);
         if (networkBeyond) throw new Refused(`The child would run with network mode ${wantedNetwork}, above this session's current mode ${scope.ceiling.network.mode}, and no interactive UI is available to approve it. Ask the user to raise the mode with /hiraishi-network, or request ${scope.ceiling.network.mode} or less.`);
         throw new Refused(`cwd ${cwd} is outside this session's writable workspace and write ceiling. A child workspace is writable, so it cannot be a read-only grant. Ask the user to add it to maxReadWrite in the Hiraishi configuration.`);
@@ -543,16 +546,15 @@ export function installHostBridge(pi: ExtensionAPI, options: HostOptions) {
         timeout,
         ...(preview ? { granted: shownGrants(preview) } : {}),
         scope, home: canonicalPath(homedir()), sessionCommands: delegableCommands(options.commands()),
-      }, signal);
+      }, signal, () => offSince(before, controlNow()));
       if (answer.kind !== 'chosen' || answer.choice !== '実行') {
         if (answer.kind === 'closed' || answer.kind === 'cancelled' || signal?.aborted) throw new Cancelled();
         if (answer.kind === 'unavailable') {
           if (answer.cause) throw answer.cause;
-          if (options.worker?.()) throw new Refused(answer.reason === 'title-too-large'
-            ? `The approval title for ${commandName} ${operation.name} is too large to send to the parent, so the user could not be asked. Nothing was started. Report it to the session that started this one.`
-            : `The user could not be asked to approve ${commandName} ${operation.name} because the route or the parent's screen is unavailable, so it is refused. Nothing was started. Report it to the session that started this one.`);
+          if (options.worker?.()) throw new Refused(cannotAsk(commandName, operation.name, answer.reason));
           throw new Refused(`The user could not be asked to approve ${commandName} ${operation.name}. Nothing was started.`);
         }
+        if (answer.kind === 'stopped') throw new Refused(offWhileWaiting);
         if (answer.kind === 'deadline') throw new Refused(`The approval for ${commandName} ${operation.name} reached its deadline. Nothing was started.`);
         throw new Refused(`User refused ${networkBeyond ? `network mode ${wantedNetwork}` : `cwd ${cwd}`} for ${commandName} ${operation.name}.`);
       }
@@ -568,8 +570,7 @@ export function installHostBridge(pi: ExtensionAPI, options: HostOptions) {
         if (issued) issuedTokens.add(issued.token);
       }
       if (signal?.aborted) throw new Cancelled();
-      if (offSince(before, controlNow()))
-        throw new Refused('An off was issued while the request was waiting; ask again.');
+      if (offSince(before, controlNow())) throw new Refused(offWhileWaiting);
       // The request was made for the session as it was: a mode change while it waited, dialog or issue included,
       // means it now asks for something other than what was shown, so it goes back instead of starting the child.
       const now = options.scope(ctx);

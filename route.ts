@@ -511,13 +511,13 @@ export function connectRoute(address: RouteAddress, events: RouteClientEvents): 
             if (!expected || typeof value.choice !== 'string' || !expected.choices.includes(value.choice)) return false;
             if (late) return true;
             pending.delete(value.id);
-            row.resolve({ kind: 'chosen', choice: value.choice, fromParent: true });
+            row.resolve({ kind: 'chosen', choice: value.choice });
             return true;
           }
           if (value.choice !== undefined) return false;
           if (late) return true;
           pending.delete(value.id);
-          row.resolve(value.result === 'closed' ? { kind: 'closed', fromParent: true } : { kind: 'unavailable', reason: 'ui', fromParent: true });
+          row.resolve(value.result === 'closed' ? { kind: 'closed' } : { kind: 'unavailable', reason: 'ui' });
           return true;
         }
         return false;
