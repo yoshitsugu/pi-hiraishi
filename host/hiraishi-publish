@@ -3,7 +3,8 @@ set -euo pipefail
 
 # Messages have a descriptor of their own, because a signal can arrive while stderr is redirected.
 exec 8>&2
-warn() { printf 'hiraishi-publish: %s\n' "$*" >&8; }
+# In a subshell, because writing to a reader that has gone away ends the process that writes.
+warn() ( printf 'hiraishi-publish: %s\n' "$*" >&8 )
 die() { warn "$@" || true; exit 1; }
 
 # Reopening /dev/stderr fails when stderr is a pipe, so duplicate the descriptor once.
