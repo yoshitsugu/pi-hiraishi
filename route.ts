@@ -14,7 +14,7 @@ import { parseHeldDecision, parseHeldRequest, type HeldDecision, type HeldReques
 /** One line is at most 256 KiB on both sides; a line that grows past it ends the connection. */
 export const ROUTE_LINE_BYTES = DIALOG_LINE_BYTES;
 /** Both sides name the version in their first line, so sessions that would misread a later line never connect. */
-export const ROUTE_VERSION = 2;
+export const ROUTE_VERSION = 3;
 /** The server drops a connection that does not say hello within this long. */
 export const HELLO_TIMEOUT_MS = 5_000;
 /** The client treats a route whose first state does not arrive within this long as absent. */

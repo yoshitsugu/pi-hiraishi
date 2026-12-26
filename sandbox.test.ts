@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { chmodSync, mkdtempSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSync, symlinkSync, rmSync, existsSync } from 'node:fs';
+import { chmodSync, mkdtempSync, mkdirSync, readFileSync, readdirSync, realpathSync, renameSync, statSync, writeFileSync, symlinkSync, rmSync, existsSync } from 'node:fs';
 import { once } from 'node:events';
 import { join } from 'node:path';
 import { createServer } from 'node:net';
@@ -935,6 +935,165 @@ const nestedFetch = async (nested: { execute: (...args: any[]) => Promise<any> }
   return { output, curlExit: Number((output.match(/\ncurl_exit (\d+)\n/)??[])[1]), status: Number((output.match(/\nstatus (\d{3})\n/)??[])[1]) };
 };
 
+/** One command in the sandbox of a session, with everything it printed. */
+const shell = async (session: SandboxSession, command: string) => {
+  let output = '';
+  const { exitCode } = await createOperations(session).bash.exec(command, session.cwd, { onData: data => { output += data; }, timeout: 15 });
+  return { exitCode, output };
+};
+const soon = (ms = 60_000) => Date.now() + ms;
+integration('a read grant opens a directory from the next command on, for reading only and without a new runner', async () => {
+  const f = await fixture();
+  try {
+    const epoch = f.session.epoch, secret = `${f.root}/outside/secret`;
+    symlinkSync(`${f.root}/extra-write`, `${f.root}/outside/link`);
+    writeFileSync(`${f.root}/extra-write/far`, 'far away');
+    // The shell waits in the sandbox across the grant: it keeps the view it started with.
+    const early = shell(f.session, `sleep 1; cat ${secret}`);
+    await new Promise(resolve => setTimeout(resolve, 300));
+    f.session.grantRead(`${f.root}/outside`, soon());
+    assert.match((await shell(f.session, `cat ${secret}`)).output, /^outside fixture/);
+    assert.notEqual((await early).exitCode, 0, 'a command that was running gains nothing');
+    const op = createOperations(f.session);
+    assert.equal((await op.read.readFile(secret)).toString(), 'outside fixture');
+    await assert.rejects(op.write.writeFile(secret, 'changed'));
+    await assert.rejects(op.write.writeFile(`${f.root}/outside/new`, 'new'));
+    for (const command of [`echo x > ${secret}`, `rm ${secret}`, `touch ${f.root}/outside/new`, `chmod 777 ${f.root}/outside`, `cat ${f.root}/outside/link/far`, `cat ${f.root}/extra-write/far`, `cat ${f.root}/read-only/sample`])
+      assert.notEqual((await shell(f.session, command)).exitCode, 0, command);
+    assert.equal(readFileSync(secret, 'utf8'), 'outside fixture');
+    assert(!readdirSync(`${f.root}/outside`).includes('new'));
+    assert.equal(f.session.epoch, epoch);
+  } finally { await f.cleanup(); }
+});
+integration('a command that starts after a read grant ends reads nothing, and is told once that it ended', async () => {
+  const f = await fixture();
+  try {
+    const read = `cat ${f.root}/outside/secret`;
+    f.session.grantRead(`${f.root}/outside`, soon(1500));
+    const running = shell(f.session, `sleep 2.5; ${read}`);
+    assert.match((await shell(f.session, read)).output, /outside fixture/);
+    assert.match((await running).output, /outside fixture/, 'a command that started in time keeps it');
+    const late = await shell(f.session, read);
+    assert.notEqual(late.exitCode, 0);
+    assert.match(late.output, /^\[Hiraishi: ".*\/outside": the read grant for it has expired\. Ask hiraishi_request for it again/);
+    assert.doesNotMatch((await shell(f.session, read)).output, /Hiraishi/);
+    f.session.grantRead(`${f.root}/outside`, soon(300));
+    await new Promise(resolve => setTimeout(resolve, 400));
+    const op = createOperations(f.session);
+    await op.write.writeFile(`${f.root}/project/ok`, 'x');
+    await assert.rejects(op.read.readFile(`${f.root}/outside/secret`), /ENOENT[\s\S]*the read grant for it has expired/, 'a call that worked does not use the note up');
+    await assert.rejects(op.read.readFile(`${f.root}/outside/secret`), (error: Error) => !/expired/.test(error.message));
+  } finally { await f.cleanup(); }
+});
+integration('what a granted path leads to is checked for every command, so a swapped link opens nothing', async () => {
+  const f = await fixture();
+  try {
+    mkdirSync(`${f.root}/private/docs`, { recursive: true });
+    writeFileSync(`${f.root}/private/secret`, 'PRIVATE'); writeFileSync(`${f.root}/private/docs/secret`, 'PRIVATE');
+    for (const [granted, swap] of [
+      [`${f.root}/a`, () => { renameSync(`${f.root}/a`, `${f.root}/a-old`); symlinkSync(`${f.root}/private`, `${f.root}/a`); }],
+      [`${f.root}/b/docs`, () => { renameSync(`${f.root}/b`, `${f.root}/b-old`); symlinkSync(`${f.root}/private`, `${f.root}/b`); }],
+    ] as const) {
+      mkdirSync(granted, { recursive: true });
+      writeFileSync(`${granted}/file`, 'granted');
+      f.session.grantRead(granted, soon());
+      assert.match((await shell(f.session, `cat ${granted}/file`)).output, /^granted/);
+      swap();
+      const { exitCode, output } = await shell(f.session, `cat ${granted}/secret ${f.root}/private/secret`);
+      assert.notEqual(exitCode, 0);
+      assert.doesNotMatch(output, /PRIVATE/);
+      assert.match(output, /the read grant for it was dropped: no longer the directory that was asked for/);
+    }
+  } finally { await f.cleanup(); }
+});
+integration('a path swapped while a command is starting stops that command', async () => {
+  const f = await fixture();
+  try {
+    mkdirSync(`${f.root}/docs`);
+    f.session.grantRead(`${f.root}/docs`, soon());
+    // The host checks the path before this call returns, and the runner prepares the sandbox after it.
+    const started = createOperations(f.session).bash.exec(`cat ${f.root}/docs/secret`, f.session.cwd, { onData: () => {}, timeout: 15 });
+    renameSync(`${f.root}/docs`, `${f.root}/old`);
+    symlinkSync(`${f.root}/outside`, `${f.root}/docs`);
+    await assert.rejects(started, /docs changed while the command was starting, so nothing ran/);
+  } finally { await f.cleanup(); }
+});
+integration('denyRead, credentials and the write protection win over a read grant', async () => {
+  const root = realpathSync(mkdtempSync('/tmp/hiraishi-read-deny-'));
+  const home = `${root}/home`, previousHome = process.env.HOME;
+  for (const name of ['tree/project/.git/hooks', 'tree/hidden', 'tree/lib', 'home/.ssh', 'home/notes', 'home/.npm/_logs']) mkdirSync(`${root}/${name}`, { recursive: true });
+  for (const name of ['tree/hidden/secret', 'tree/lib/.env', 'home/.ssh/id']) writeFileSync(`${root}/${name}`, 'SECRET');
+  writeFileSync(`${root}/tree/lib/file`, 'library'); writeFileSync(`${root}/tree/project/.git/config`, 'original config');
+  symlinkSync(`${root}/tree/hidden`, `${root}/tree/lib/link`);
+  symlinkSync(home, `${root}/tree/home-link`);
+  process.env.HOME = home;
+  const session = new SandboxSession(`${root}/tree/project`, `${root}/config.json`, validateConfig({ ...(socatPath ? { socatPath } : {}), denyRead: [`${root}/tree/hidden`, `${root}/tree/lib/.env`] }));
+  try {
+    await session.start();
+    // Around the working directory, which stays writable while its protected names do not.
+    session.grantRead(`${root}/tree`, soon());
+    // Rows no request could have made: the rules hold for the command whatever the table says.
+    for (const path of [`${root}/tree/hidden`, `${home}/.ssh`, home, `${home}/.npm/_logs`, '/']) session.grantRead(path, soon());
+    const result = await shell(session, [`cat ${root}/tree/lib/file`, 'echo y > made', `cat ${root}/tree/hidden/secret ${root}/tree/lib/.env ${root}/tree/lib/link/secret ${home}/.ssh/id ${root}/tree/home-link/.ssh/id`,
+      `echo x > ${root}/tree/lib/new`, 'echo x > .git/config', `echo x > ${home}/.npm/_logs/new`].join('; '));
+    assert.match(result.output, /library/);
+    assert.doesNotMatch(result.output, /SECRET/);
+    assert.equal(readFileSync(`${root}/tree/project/made`, 'utf8'), 'y\n');
+    assert(!existsSync(`${root}/tree/lib/new`) && !existsSync(`${home}/.npm/_logs/new`));
+    assert.equal(readFileSync(`${root}/tree/project/.git/config`, 'utf8'), 'original config');
+    assert.deepEqual(session.activeReads().map(grant => grant.path), [`${root}/tree`]);
+  } finally { process.env.HOME = previousHome; await session.stop(); rmSync(root, { recursive: true, force: true }); }
+});
+integration('the log directories SRT makes writable stay read-only under a read grant on what is around them', async () => {
+  const root = realpathSync(mkdtempSync('/tmp/hiraishi-read-logs-'));
+  const home = `${root}/home`, previousHome = process.env.HOME;
+  // The working directory next to one of them makes a grant on their parent open entry by entry.
+  for (const name of ['.claude/projects/app', '.claude/debug', '.claude/skills', '.npm/_logs']) mkdirSync(`${home}/${name}`, { recursive: true });
+  for (const name of ['.claude/debug/log', '.claude/skills/one', '.npm/_logs/log']) writeFileSync(`${home}/${name}`, 'original');
+  process.env.HOME = home;
+  const session = new SandboxSession(`${home}/.claude/projects/app`, `${root}/config.json`, validateConfig(socatPath ? { socatPath } : {}));
+  try {
+    await session.start();
+    for (const name of ['.claude', '.npm']) {
+      assert.deepEqual(session.readVerdict(`${home}/${name}`), { allow: false, code: 'read-not-granted' });
+      session.grantRead(`${home}/${name}`, soon());
+    }
+    assert.match((await shell(session, `cat ${home}/.claude/skills/one`)).output, /^original/);
+    assert.notEqual((await shell(session, `cat ${home}/.claude/debug/log`)).exitCode, 0);
+    for (const name of ['.claude/debug', '.npm/_logs']) {
+      await shell(session, `echo x > ${home}/${name}/new; echo x > ${home}/${name}/log`);
+      assert.deepEqual([readdirSync(`${home}/${name}`), readFileSync(`${home}/${name}/log`, 'utf8')], [['log'], 'original'], name);
+    }
+  } finally { process.env.HOME = previousHome; await session.stop(); rmSync(root, { recursive: true, force: true }); }
+});
+integration('a stop closes the read grants without losing them, and a mode change keeps them', async () => {
+  const f = await fixture();
+  try {
+    const read = `cat ${f.root}/outside/secret`;
+    let stopped = false;
+    f.session.stopped = () => stopped;
+    f.session.grantRead(`${f.root}/outside`, soon());
+    await f.session.changeMode('off');
+    assert.match((await shell(f.session, read)).output, /outside fixture/, 'the network mode alone does not matter');
+    stopped = true;
+    const closed = await shell(f.session, read);
+    assert.notEqual(closed.exitCode, 0);
+    assert.match(closed.output, /^\[Hiraishi: the user stopped everything with \/hiraishi off, so the read grants open nothing until \/hiraishi on\.\]/);
+    await assert.rejects(createOperations(f.session).read.readFile(`${f.root}/outside/secret`), /ENOENT[\s\S]*the user stopped everything/);
+    stopped = false;
+    assert.match((await shell(f.session, read)).output, /outside fixture/);
+  } finally { await f.cleanup(); }
+});
+integration('a subagent does not receive the read grants of its caller', async () => {
+  const f = await fixture();
+  const children = new SubagentSandboxes();
+  try {
+    f.session.grantRead(`${f.root}/outside`, soon());
+    const ctx = { cwd: f.session.cwd, executeTool: async () => shell(children.current(f.session), `cat ${f.root}/outside/secret`) } as unknown as ExtensionToolContext;
+    const child = await children.open(f.session, ctx, { networkMode: 'off', readOnly: [], readWrite: [] }, new AbortController().signal);
+    try { assert.notEqual((await child.executeTool('bash', {}) as unknown as { exitCode: number }).exitCode, 0); } finally { await child.close(); }
+  } finally { await f.cleanup(); }
+});
 integration('a grant admits until its expiry and no longer', async () => {
   const f = await extensionFixture({ network: { allow: [] } });
   try {
@@ -1807,7 +1966,7 @@ integration('a worker request nobody answered in time is allowed later on the pa
   try {
     await ask('late.invalid');
     const first = /保留にしました。([2-9a-z]{4}):/.exec(parent.notices.at(-1)!)![1]!;
-    assert.match(parent.notices.at(-1)!, /保留にしました。[2-9a-z]{4}: send https:\/\/late\.invalid\/\(60分、すべてのメソッド。リモートを変えうる、セッションの上限を超える、作業者 fix\(".*"\)\)/);
+    assert.match(parent.notices.at(-1)!, /保留にしました。[2-9a-z]{4}: send https:\/\/late\.invalid\/\(60分、すべてのメソッド。リモートを変えうる、このセッションの上限 allowlist を超える、作業者 fix\(".*"\)\)/);
     await command(parent, '');
     assert.match(parent.notices.at(-1)!, /保留: 1 件.*\n- [2-9a-z]{4}: send https:\/\/late\.invalid\/.*理由: publish the notes/);
 
@@ -1852,6 +2011,66 @@ integration('a worker request nobody answered in time is allowed later on the pa
   }
 });
 
+integration("a worker reads a directory by the answer on the parent's screen, given in time or later, and the parent's own reach stays as it was", async () => {
+  const { parent, worker, dir } = await workerDialogPair(true);
+  worker.ctx.mode = 'tui';
+  const docs = `${realpathSync(dir)}/docs`;
+  for (const name of ['now', 'later']) { mkdirSync(`${docs}/${name}`, { recursive: true }); writeFileSync(`${docs}/${name}/file`, `text of ${name}`); }
+  const command = (f: typeof parent, text: string) => f.commands.get('hiraishi').handler(text, f.ctx);
+  const ask = async (name: string) => (await worker.nested.execute(`call-${name}`, 'hiraishi_request', { effect: `read ${docs}/${name}`, reason: 'read the notes' })).result.details as any;
+  // What each session's sandbox prints for the file; a file it cannot read is an error of the tool.
+  const reads = async (f: typeof parent, name: string) => JSON.stringify((await f.nested.execute(`call-read-${name}`, 'read', { path: `${docs}/${name}/file` })).result).includes(`text of ${name}`);
+  let restore = () => {};
+  try {
+    assert.equal(await reads(worker, 'now'), false);
+    parent.ctx.ui.select = async (title: string, choices: string[]) => { parent.selects.push({ title, choices }); return '許可'; };
+    assert.equal((await ask('now')).status, 'granted');
+    assert.match(parent.selects[0]!.title, /^要求元: 作業者 fix\(.*\n読み取り: read ".*\/docs\/now"\(60分、/);
+    assert.equal(worker.selects.length, 0);
+    assert.deepEqual([await reads(worker, 'now'), await reads(parent, 'now')], [true, false]);
+
+    restore = answerTooLate(parent);
+    const outcome = await ask('later');
+    restore();
+    assert.equal(outcome.reason, 'deadline');
+    await waitFor(() => parent.statuses.at(-1)!.includes('held:1'), 'the parent to list it');
+    const code = /保留にしました。([2-9a-z]{4}): read ".*\/docs\/later"/.exec(parent.notices.at(-1)!)![1]!;
+    assert.equal(await reads(worker, 'later'), false);
+    await command(parent, `allow ${code}`);
+    await waitFor(() => /を許可しました/.test(parent.notices.at(-1)!), 'the grant');
+    assert.deepEqual([await reads(worker, 'later'), await reads(parent, 'later')], [true, false]);
+    assert.match(worker.messages[0]!.content, /docs\/later" and everything below it can be read until/);
+    await command(worker, '');
+    assert.match(worker.notices.at(-1)!, /- read ".*\/docs\/later"（残り 60分）\n- read ".*\/docs\/now"/);
+
+    // The parent's off reaches the worker, and closes what the worker was given until both are on again.
+    await command(parent, 'off');
+    await waitFor(() => worker.statuses.at(-1)!.includes('network:off'), 'the off');
+    assert.equal(await reads(worker, 'now'), false);
+    await command(parent, 'on');
+    await waitFor(() => worker.notices.some(text => text.includes('親のセッションは on になりました')), 'the parent on');
+    await command(worker, 'on');
+    assert.equal(await reads(worker, 'now'), true);
+    // A move is a new sandbox session without the grants made on the way.
+    await worker.handlers.get('session_tree')({}, worker.ctx);
+    assert.equal(await reads(worker, 'now'), false);
+  } finally {
+    restore();
+    await worker.cleanup();
+    await parent.cleanup();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+integration('a directory that holds the session log is never opened', async () => {
+  const f = await extensionFixture({ networkMode: 'allowlist' }, {}, { hasUI: true, selectAnswer: '許可' });
+  try {
+    for (const path of [`${f.root}/logs`, f.root]) {
+      const outcome = await f.nested.execute('call-log', 'hiraishi_request', { effect: `read ${path}`, reason: 'look' });
+      assert.equal((outcome.result.details as any).reason, 'read-protected', path);
+    }
+    assert.equal(f.selects.length, 0);
+  } finally { await f.cleanup(); }
+});
 integration("a move with /tree keeps this session's held request and drops the ones of its workers", async () => {
   const { parent, worker, dir } = await workerDialogPair(true);
   parent.ctx.mode = worker.ctx.mode = 'tui';

@@ -4,7 +4,7 @@ import { homedir, tmpdir } from 'node:os';
 import { dirname, isAbsolute, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { once } from 'node:events';
-import { grantKey, linkHomeGrants, networkRank, networkRefusalReport, normalizeHost, sandboxPaths, srtPackageRoot, within, type Config, type NetworkGrant, type NetworkMode, type SessionNetwork } from './policy.ts';
+import { grantKey, linkHomeGrants, networkRank, networkRefusalReport, normalizeHost, openReads, readDenialActions, readVerdict, sandboxPaths, srtPackageRoot, within, type Config, type NetworkGrant, type NetworkMode, type ReadGrant, type ReadQuery, type ReadVerdict, type SessionNetwork } from './policy.ts';
 import type { Admitter } from './decision.ts';
 import type { DenialCount, DenyMessage, FileRequest, GrantMessage, NetworkDenial, NetworkUse, Request, Response, RunnerInit } from './protocol.ts';
 
@@ -82,6 +82,15 @@ export class SandboxSession {
   private denied = new Set<string>();
   // Destinations the user refused to send to, keeping reads open. The runner closes everything but GET and HEAD.
   private deniedSend = new Set<string>();
+  // Directories opened for reading while the session runs. Every command is given what is in force when it starts, so no
+  // runner holds a copy. A row stays after it ends until the agent has been told.
+  private reads = new Map<string, ReadGrant>();
+  private deniedReads = new Set<string>();
+  private writable: readonly string[] = [];
+  /** Host files the sandbox may never read, besides what the policy hides itself: the session log. */
+  privateFiles: readonly string[] = [];
+  /** Whether the user stopped the session: its read grants then open nothing, and count again after an on. */
+  stopped: () => boolean = () => false;
   private processes = new Map<number, number>();
   private directory?: string;
   private generation = 0;
@@ -213,6 +222,42 @@ export class SandboxSession {
     this.deniedSend.add(host);
     if (this.state === 'ready' && this.runner?.connected) this.runner.send({ type: 'deny', host, scope: 'send' } satisfies DenyMessage, () => {});
   }
+  private readQuery(now: number): Omit<ReadQuery, 'path'> {
+    return {
+      config: this.config, cwd: this.cwd, configPath: this.configPath, agentDir: this.agentDir,
+      privatePaths: [...(this.directory ? [this.directory] : []), ...this.privateFiles],
+      writable: this.writable, grants: [...this.reads.values()], denied: [...this.deniedReads], now,
+    };
+  }
+  /** What the rules say of reading a directory now, with this session's grants and refusals. */
+  readVerdict(path: string, now = Date.now()): ReadVerdict { return readVerdict({ ...this.readQuery(now), path }); }
+  /** Open a directory for reading, from the next command on. The caller has asked the rules and, where they need it, the user. */
+  grantRead(path: string, expiresAt: number): void {
+    if (!isAbsolute(path) || !Number.isFinite(expiresAt) || expiresAt <= Date.now()) throw new Error('Invalid read grant');
+    this.reads.set(path, { path, expiresAt });
+  }
+  /** Remember a directory the user refused, for the rest of the session. */
+  denyRead(path: string): void { this.deniedReads.add(path); }
+  /** The read grants still in force. */
+  activeReads(now = Date.now()): ReadGrant[] { return [...this.reads.values()].filter(grant => grant.expiresAt > now); }
+  /**
+   * What the next command may read besides the session's own roots, and what to tell the agent about grants that ended.
+   * `told` drops those once the agent has read it.
+   */
+  private startReads(): { reads: string[]; ended: string; told: () => void } {
+    const now = Date.now();
+    if (this.stopped()) return { reads: [], ended: this.activeReads(now).length ? '[Hiraishi: the user stopped everything with /hiraishi off, so the read grants open nothing until /hiraishi on.]' : '', told: () => {} };
+    const { binds, closed } = openReads(this.readQuery(now));
+    const lines = [
+      ...[...this.reads.values()].filter(grant => grant.expiresAt <= now).map(({ path }) => ({ path, why: 'the read grant for it has expired. Ask hiraishi_request for it again if it is still needed.' })),
+      ...closed.map(({ path, code }) => ({ path, why: `the read grant for it was dropped: ${readDenialActions[code]}` })),
+    ];
+    const rows = lines.map(({ path }) => this.reads.get(path));
+    return {
+      reads: binds, ended: lines.map(({ path, why }) => `[Hiraishi: ${JSON.stringify(path)}: ${why}]`).join('\n'),
+      told: () => { for (const row of rows) if (row && this.reads.get(row.path) === row) this.reads.delete(row.path); },
+    };
+  }
   /** The destinations the user refused in this session. */
   deniedHosts(): string[] { return [...this.denied]; }
   /** The destinations the user refused to send to in this session. */
@@ -263,6 +308,7 @@ export class SandboxSession {
       cwd: init.cwd, config: init.config, temp: init.temp, home: init.home, agentDir: init.agentDir,
       srtRoot: init.srtRoot, runtimeRoot: init.runtimeRoot, configPath: init.configPath,
     });
+    this.writable = paths.binds.write;
     linkHomeGrants([...this.config.readOnly, ...this.config.readWrite], home);
     const child = fork(join(runtimeRoot, 'runner.ts'), [], { cwd: this.cwd, env, execArgv: [], detached: true, stdio: ['ignore', 'pipe', 'pipe', 'ipc'] });
     this.runner = child;
@@ -352,12 +398,20 @@ export class SandboxSession {
     if (options.signal?.aborted) return Promise.reject(new Error('Tool execution cancelled'));
     if (request.op === 'bash' && request.timeout !== undefined && (!Number.isFinite(request.timeout) || request.timeout <= 0 || request.timeout > 3600)) return Promise.reject(new Error('Invalid timeout'));
     const id = ++this.nextId; const child = this.runner!;
+    const { reads, ended, told } = this.startReads();
+    // A command prints the note before its own output; a file tool can only show it in the error of a call that fails.
+    if (ended && request.op === 'bash' && options.onData) { options.onData(Buffer.from(`${ended}\n`)); told(); }
     return new Promise<ResultMessage>((resolve, reject) => {
       const cancel = () => { if (child.connected) child.send({ id: ++this.nextId, op: 'cancel', target: id }, () => {}); };
       const cleanup = () => options.signal?.removeEventListener('abort', cancel);
       options.signal?.addEventListener('abort', cancel, { once: true });
-      this.pending.set(id, { resolve, reject, onData: options.onData, onDenials: options.onDenials, onUses: options.onUses, unattributed: new Map(), cleanup });
-      child.send({ ...request, id }, error => { if (error) { this.pending.delete(id); cleanup(); reject(error); } });
+      const fail = (error: Error) => {
+        if (!ended || request.op === 'bash') { reject(error); return; }
+        told();
+        reject(new Error(`${error.message}\n${ended}`));
+      };
+      this.pending.set(id, { resolve, reject: fail, onData: options.onData, onDenials: options.onDenials, onUses: options.onUses, unattributed: new Map(), cleanup });
+      child.send({ ...request, ...(reads.length ? { reads } : {}), id }, error => { if (error) { this.pending.delete(id); cleanup(); reject(error); } });
     });
   }
 }

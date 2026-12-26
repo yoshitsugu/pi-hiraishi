@@ -160,11 +160,11 @@ export class Records {
   }
 
   /**
-   * One request for a network effect and the decision it reached. `stage` is how far the request got and `decider` is
+   * One request for a network or a read grant and the decision it reached. `stage` is how far the request got and `decider` is
    * who settled it: a request refused by the session policy after an auditor failure is stage `auditor`, decider
    * `rules`. The reason is a short classification, never the agent's own text or the auditor's findings.
    */
-  request(effect: 'get' | 'send' | 'invalid', target: string, decision: RecordedDecision & { expiresAt?: number }, who?: Attribution | {}) {
+  request(effect: 'get' | 'send' | 'read' | 'invalid', target: string, decision: RecordedDecision & { expiresAt?: number }, who?: Attribution | {}) {
     this.write('request', {
       effect: recordText(effect, 32), target: recordText(target), stage: decision.stage, decider: decision.decider, result: decision.result,
       ...(decision.reason ? { reason: recordText(decision.reason, 64) } : {}),
@@ -246,7 +246,7 @@ export class Records {
    * without an answer. The sessions of a worker and its parent write the same id. The grant or the refusal an answer made
    * has its own `request` entry in the session that asked.
    */
-  held(effect: 'get' | 'send', target: string, step: { id: string; outcome: string; worker?: string }) {
+  held(effect: 'get' | 'send' | 'read', target: string, step: { id: string; outcome: string; worker?: string }) {
     this.write('held', {
       effect, target: recordText(target), outcome: recordText(step.outcome, 32), id: recordText(step.id, 64),
       ...(step.worker ? { worker: recordText(step.worker, 64) } : {}),

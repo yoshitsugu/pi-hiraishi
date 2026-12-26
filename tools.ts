@@ -46,13 +46,14 @@ export function createOperations(session: SandboxSession, signal?: AbortSignal, 
     // connection is refused. A failed call needs it most, and pi's shell tool throws the streamed output away then, so
     // the line travels in the error message instead.
     const soon = () => {
-      const ending = session.activeGrants().filter(grant => grant.expiresAt - Date.now() < GRANT_WARNING_MS);
-      if (!ending.length) return '';
       // The effect is named: a host can hold a get grant and a send grant with different expiries.
-      const named = (grant: { host: string; effect: string }) => `${grant.host} (${grant.effect})`;
+      const ending = [...session.activeGrants().map(grant => ({ name: `${grant.host} (${grant.effect})`, expiresAt: grant.expiresAt })),
+        ...(session.stopped() ? [] : session.activeReads()).map(grant => ({ name: `${JSON.stringify(grant.path)} (read)`, expiresAt: grant.expiresAt }))]
+        .filter(grant => grant.expiresAt - Date.now() < GRANT_WARNING_MS);
+      if (!ending.length) return '';
       return ending.length === 1
-        ? `[Hiraishi: the grant for ${named(ending[0]!)} ends in ${minutesText(ending[0]!.expiresAt)}.]`
-        : `[Hiraishi: grants end soon: ${ending.map(grant => `${named(grant)} in ${minutesText(grant.expiresAt)}`).join(', ')}.]`;
+        ? `[Hiraishi: the grant for ${ending[0]!.name} ends in ${minutesText(ending[0]!.expiresAt)}.]`
+        : `[Hiraishi: grants end soon: ${ending.map(grant => `${grant.name} in ${minutesText(grant.expiresAt)}`).join(', ')}.]`;
     };
     try {
     const result = await session.request({ op: 'bash', command, timeout: options.timeout }, { signal: options.signal ?? signal, onData: options.onData, ...(onDenials ? { onDenials } : {}), ...(onUses ? { onUses } : {}) });

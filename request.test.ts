@@ -1,6 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtempSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { homedir } from 'node:os';
 import { dirname } from 'node:path';
 import type { ExtensionToolContext } from '@earendil-works/pi-coding-agent';
 import { throughPi } from './pipeline-fixture.ts';
@@ -127,6 +128,12 @@ test('a request is read into one command before anything is judged', () => {
   assert.deepEqual(read({ effect: ' define  push ', definition: { script: 'x' } }), { kind: 'define', name: 'push', definition: { script: 'x' }, marked: false });
   assert.deepEqual(read({ effect: 'run push', args: { BRANCH: 'main' }, minutes: 1, definition: {} }), { kind: 'run', name: 'push', args: { BRANCH: 'main' }, marked: true, withDefinition: true });
   // A field that belongs to another effect is invalid input; run is read before args and define before definition.
+  // Everything after "read" is the path, so a name with spaces needs no quoting.
+  assert.deepEqual(read({ effect: ' read  ~/my docs/api ', minutes: 5 }), { kind: 'read', asked: '~/my docs/api', minutes: 5, marked: false });
+  assert.deepEqual(read({ effect: 'read /srv', addHosts: 1 }), { kind: 'read', asked: '/srv', marked: true });
+  for (const effect of ['read', 'read ', 'reading /srv', 'READ /srv']) assert.equal(read({ effect }).kind, 'invalid', effect);
+  assert.equal((read({ effect: 'read /srv', args: {} }) as { reason?: string }).reason, 'invalid-args');
+  assert.equal((read({ effect: 'read /srv', definition: {} }) as { reason?: string }).reason, 'invalid-definition');
   assert.equal(read({ effect: 'run' }).kind, 'invalid');
   assert.equal(read({ effect: 'run a b' }).kind, 'invalid');
   assert.equal((read({ effect: 'run a b', args: {} }) as { reason?: string }).reason, 'invalid-effect');
@@ -242,7 +249,7 @@ test('an escalate goes to the user, who may allow it', async () => {
     assert.equal(h.selects.length, 1);
     assert.equal(h.selects[0]!.choices[0], '拒否', 'the first Enter refuses');
     assert.equal(h.selects[0]!.options?.blockedKind, 'permission');
-    assert.match(h.selects[0]!.title, /通信: GET https:\/\/relay\.invalid\//);
+    assert.match(h.selects[0]!.title, /通信: get https:\/\/relay\.invalid\/\(60分\)/);
     assert.match(h.selects[0]!.title, /理由: fetch/);
     const dialog = h.entries.find(entry => entry.data.kind === 'dialog');
     assert.deepEqual({ dialog: dialog!.data.dialog, dialogKind: dialog!.data.dialogKind, decision: dialog!.data.decision }, { dialog: 'network-get', dialogKind: 'view', decision: '許可' });
@@ -432,14 +439,14 @@ test('a send dialog says when the grant goes beyond the session ceiling', async 
   try {
     capped.answers.push('送信だけ拒否');
     await capped.run({ effect: 'send upload.invalid', reason: 'post' });
-    assert.match(capped.selects[0]!.title, /上限: このセッションの上限（http-get）を超える/);
+    assert.match(capped.selects[0]!.title, /このセッションの上限 http-get を超える/);
     assert.match(capped.selects[0]!.title, /すべてのメソッド。リモートを変えうる/);
   } finally { capped.close(); }
   const open = harness();
   try {
     open.answers.push('送信だけ拒否');
     await open.run({ effect: 'send upload.invalid', reason: 'post' });
-    assert.doesNotMatch(open.selects[0]!.title, /上限:/, 'a session that may reach http-all has no ceiling to name');
+    assert.doesNotMatch(open.selects[0]!.title, /上限/, 'a session that may reach http-all has no ceiling to name');
   } finally { open.close(); }
 });
 
@@ -3271,7 +3278,7 @@ test('a session that ends with its reply holds nothing, and neither does one tha
     const more = await h.run({ effect: 'send more.invalid', reason: 'post' });
     assert.equal((more.details as any).reason, 'deadline');
     assert(!(more.content[0] as any).text.includes('held'));
-    assert.match(h.held.lines()[1]!, /セッションの上限を超える/);
+    assert.match(h.held.lines()[1]!, /セッションの上限 allowlist を超える/);
   } finally { h.close(); }
 });
 
@@ -3323,4 +3330,253 @@ test('only a get or a send that nobody answered in time is held', async () => {
     assert.equal(((await subagent.run({ effect: 'get away.invalid', reason: 'fetch' })).details as any).status, 'granted');
     assert.equal(subagent.held.count, 1);
   } finally { subagent.close(); }
+});
+
+// A directory tree outside the harness project. The session's own HOME and pi state are the host's.
+function readHarness(options: Parameters<typeof harness>[0] & { config?: Record<string, unknown> } = {}) {
+  const root = realpathSync(mkdtempSync('/tmp/hiraishi-read-'));
+  for (const name of ['docs/api', 'ceiling/lib', 'writable/lib', 'hidden/in']) mkdirSync(`${root}/${name}`, { recursive: true });
+  writeFileSync(`${root}/docs/file`, 'x');
+  symlinkSync(`${root}/docs`, `${root}/link`);
+  const h = harness(options);
+  Object.assign(h.session.config, { maxReadOnly: [`${root}/ceiling`], maxReadWrite: [`${root}/writable`], denyRead: [`${root}/hidden`] });
+  const status = (outcome: any) => [outcome.details.status, outcome.details.reason ?? outcome.details.stage];
+  const records = () => h.entries.filter(entry => entry.data.kind === 'request').map(entry => entry.data);
+  return { ...h, root, status, reads: () => h.session.activeReads().map(grant => grant.path), requested: records, close: () => { h.close(); rmSync(root, { recursive: true, force: true }); } };
+}
+
+test('a directory inside the path ceiling opens for a limited time without asking anyone', async () => {
+  const h = readHarness();
+  try {
+    for (const [path, minutes] of [[`${h.root}/ceiling/lib`, 5], [`${h.root}/writable`, undefined]] as const) {
+      const outcome = await h.run({ effect: `read ${path}`, reason: 'look', ...(minutes ? { minutes } : {}) });
+      assert.deepEqual(h.status(outcome), ['granted', 'rules'], outcome.content[0].text);
+      const { expiresAt } = h.session.activeReads().find(grant => grant.path === path)!;
+      assert(Math.abs(expiresAt - Date.now() - (minutes ?? 60) * 60_000) < 5000);
+      assert(outcome.content[0].text.includes(JSON.stringify(path)));
+      assert.deepEqual([h.requested().at(-1)!.effect, h.requested().at(-1)!.target, h.requested().at(-1)!.decider, h.requested().at(-1)!.reason], ['read', path, 'rules', 'path-ceiling']);
+    }
+    // What is below an open directory, and what the session reads anyway, needs no grant.
+    for (const path of [`${h.root}/writable/lib`, h.session.cwd, '/usr/share']) {
+      assert.match((await h.run({ effect: `read ${path}`, reason: 'look' })).content[0].text, /can already read/, path);
+      assert.equal(h.reads().length, 2);
+    }
+    assert.equal(h.selects.length + h.requests.length, 0, 'neither the user nor the auditor was asked');
+  } finally { h.close(); }
+});
+
+test('a directory outside the ceiling is the user decision, shown by its real path', async () => {
+  const h = readHarness();
+  try {
+    h.answers.push('許可');
+    const outcome = await h.run({ effect: `read ${h.root}/link/api`, reason: 'the API notes', minutes: 30 });
+    assert.deepEqual(h.status(outcome), ['granted', 'user']);
+    assert.deepEqual(h.reads(), [`${h.root}/docs/api`]);
+    assert.equal(h.selects[0]!.title.split('\n')[0], `読み取り: read "${h.root}/docs/api"(30分、中のファイルとフォルダをすべて読める。書き込みはできない)`);
+    assert.match(h.selects[0]!.title, /理由: the API notes/);
+    assert.deepEqual(h.selects[0]!.choices, ['拒否', '許可']);
+    assert.equal(h.requests.length, 0, 'the auditor is not asked');
+
+    h.answers.push('拒否');
+    assert.deepEqual(h.status(await h.run({ effect: `read ${h.root}/docs`, reason: 'more' })), ['denied', 'user-denied-read']);
+    const shown = h.selects.length;
+    mkdirSync(`${h.root}/docs/other`);
+    for (const path of [`${h.root}/docs`, `${h.root}/link`, `${h.root}/docs/other`, h.root]) assert.deepEqual(h.status(await h.run({ effect: `read ${path}`, reason: 'again' })), ['denied', 'user-denied-read'], path);
+    assert.equal(h.selects.length, shown, 'a refusal covers the directory, what is below it and what is around it, under any name');
+    assert.deepEqual(h.requested().at(-1), { ...h.requested().at(-1), effect: 'read', target: h.root, decider: 'user', result: 'deny', reason: 'user-denied-read' });
+    assert.match((await h.run({ effect: `read ${h.root}/docs/api`, reason: 'again' })).content[0].text, /can already read/, 'what the user opened before stays open');
+    assert.deepEqual(h.installed.screen(h.session).split('\n').filter(line => line.startsWith('- read')), [`- read "${h.root}/docs/api"（残り 30分）`]);
+  } finally { h.close(); }
+});
+
+test('what no one may open is refused without a dialog, and the refusal says only the name that was asked', async () => {
+  const h = readHarness({ mode: 'http-all' });
+  try {
+    const log = `${h.root}/docs/api/session.jsonl`;
+    h.session.privateFiles = [log];
+    symlinkSync(`${h.root}/hidden/in`, `${h.root}/shortcut`);
+    const cases: [string, string][] = [
+      ['relative/docs', 'read-path'], ['../docs', 'read-path'], ['~', 'read-path'], ['~root/x', 'read-path'], ['/srv/*', 'read-path'], ['/srv/a\u0000b', 'read-path'],
+      [`${h.root}/missing`, 'read-not-directory'], [`${h.root}/docs/file`, 'read-not-directory'],
+      ['~/', 'read-protected'], [dirname(homedir()), 'read-protected'], ['/', 'read-protected'], ['/proc', 'read-protected'], ['/proc/self/root', 'read-protected'], ['/sys/kernel', 'read-protected'], ['/dev', 'read-protected'],
+      [`${h.root}/hidden`, 'read-protected'], [`${h.root}/hidden/in`, 'read-protected'], [`${h.root}/shortcut`, 'read-protected'],
+      [`${h.root}/docs/api`, 'read-protected'], [`${h.root}/docs`, 'read-protected'],
+    ];
+    for (const [path, reason] of cases) {
+      const outcome = await h.run({ effect: `read ${path}`, reason: 'look' });
+      assert.deepEqual(h.status(outcome), ['denied', reason], path);
+      assert(outcome.content[0].text.includes(JSON.stringify(path)), path);
+    }
+    assert(!(await h.run({ effect: `read ${h.root}/shortcut`, reason: 'look' })).content[0].text.includes('hidden/in'), 'where a link leads is not told');
+    for (const marker of [{ extendMinutes: 5 }, { addHosts: 1 }]) assert.deepEqual(h.status(await h.run({ effect: `read ${h.root}/ceiling`, reason: 'look', ...marker })), ['denied', 'invalid-marker']);
+    assert.equal(h.selects.length, 0);
+    assert.deepEqual(h.reads(), []);
+  } finally { h.close(); }
+});
+
+test('a directory that is swapped, hidden or removed while the user decides is not opened', async () => {
+  const swaps: Record<string, [(root: string) => void, string]> = {
+    link: [root => { renameSync(`${root}/docs`, `${root}/old`); symlinkSync(`${root}/hidden`, `${root}/docs`); }, 'read-changed'],
+    parent: [root => { renameSync(`${root}/docs`, `${root}/old`); mkdirSync(`${root}/hidden/api`); symlinkSync(`${root}/hidden`, `${root}/docs`); }, 'read-changed'],
+    gone: [root => renameSync(`${root}/docs`, `${root}/old`), 'read-not-directory'],
+  };
+  for (const [name, [swap, reason]] of Object.entries(swaps)) {
+    const h = readHarness();
+    try {
+      const select = h.ctx.ui.select;
+      (h.ctx.ui as any).select = async (...args: Parameters<typeof select>) => { swap(h.root); return select(...args); };
+      h.answers.push('許可');
+      assert.deepEqual(h.status(await h.run({ effect: `read ${h.root}/docs${name === 'parent' ? '/api' : ''}`, reason: 'look' })), ['denied', reason], name);
+      assert.deepEqual(h.reads(), []);
+    } finally { h.close(); }
+  }
+});
+
+test('a read that is cancelled, or allowed on a session that is no longer ready, opens nothing and refuses nothing', async () => {
+  const h = readHarness();
+  const select = h.ctx.ui.select;
+  const during = (step: () => void) => { (h.ctx.ui as any).select = async (...args: Parameters<typeof select>) => { step(); return select(...args); }; };
+  const state = (value: string) => { (h.session as unknown as { state: string }).state = value; };
+  const ask = (signal?: AbortSignal) => h.run({ effect: `read ${h.root}/docs`, reason: 'look' }, signal);
+  try {
+    const controller = new AbortController();
+    during(() => controller.abort());
+    h.answers.push('許可');
+    await assert.rejects(ask(controller.signal), /Hiraishi request cancelled/);
+    during(() => state('switching'));
+    h.answers.push('許可');
+    await assert.rejects(ask(), /the sandbox was changing or had ended/);
+    state('ready');
+    assert.deepEqual(h.reads(), []);
+    during(() => {});
+    h.answers.push('許可');
+    assert.deepEqual(h.status(await ask()), ['granted', 'user'], 'neither was remembered as a refusal');
+  } finally { h.close(); }
+});
+
+test('an answer never shortens what was opened meanwhile', async () => {
+  const h = readHarness({ deadlineMs: 40, hold: true });
+  try {
+    const later = Date.now() + 100 * 60_000;
+    assert.deepEqual(h.status(await h.run({ effect: `read ${h.root}/docs`, reason: 'look', minutes: 5 })), ['denied', 'deadline']);
+    h.session.grantRead(`${h.root}/docs`, later);
+    h.held.answer('k1', true);
+    assert.equal(h.session.activeReads()[0]!.expiresAt, later);
+    assert.match(h.messages[0]!.message.content, /can already read/);
+  } finally { h.close(); }
+  const open = readHarness();
+  try {
+    const later = Date.now() + 100 * 60_000, select = open.ctx.ui.select;
+    (open.ctx.ui as any).select = async (...args: Parameters<typeof select>) => { open.session.grantRead(`${open.root}/docs`, later); return select(...args); };
+    open.answers.push('許可');
+    assert.match((await open.run({ effect: `read ${open.root}/docs`, reason: 'look', minutes: 5 })).content[0].text, /can already read/);
+    assert.equal(open.session.activeReads()[0]!.expiresAt, later);
+  } finally { open.close(); }
+});
+
+test('a directory around the ceiling is not inside it', async () => {
+  const h = readHarness({ hasUI: false });
+  try {
+    h.session.config.maxReadOnly.splice(0, 1, `${h.root}/docs/api`);
+    assert.deepEqual(h.status(await h.run({ effect: `read ${h.root}/docs`, reason: 'look' })), ['denied', 'user-required']);
+  } finally { h.close(); }
+});
+
+test('a ceiling entry that was swapped for a link does not carry the ceiling along', async () => {
+  const h = readHarness({ hasUI: false });
+  try {
+    renameSync(`${h.root}/ceiling`, `${h.root}/old`);
+    symlinkSync(`${h.root}/docs`, `${h.root}/ceiling`);
+    for (const path of [`${h.root}/ceiling`, `${h.root}/docs`]) assert.deepEqual(h.status(await h.run({ effect: `read ${path}`, reason: 'look' })), ['denied', 'user-required'], path);
+  } finally { h.close(); }
+});
+
+test('a read is refused while the user has everything stopped, and an off during the dialog opens nothing', async () => {
+  let halted = true, stops = 0;
+  const h = readHarness({ halted: () => halted, stops: () => stops });
+  try {
+    assert.deepEqual(h.status(await h.run({ effect: `read ${h.root}/ceiling`, reason: 'look' })), ['denied', 'mode-off']);
+    halted = false;
+    const select = h.ctx.ui.select;
+    (h.ctx.ui as any).select = async (...args: Parameters<typeof select>) => { stops++; return select(...args); };
+    h.answers.push('許可');
+    assert.deepEqual(h.status(await h.run({ effect: `read ${h.root}/docs`, reason: 'look' })), ['denied', 'mode-off']);
+    assert.deepEqual(h.reads(), []);
+  } finally { h.close(); }
+  // A session whose network is configured off is not stopped: reading uses no network.
+  const quiet = readHarness({ mode: 'off' });
+  try { assert.deepEqual(quiet.status(await quiet.run({ effect: `read ${quiet.root}/ceiling`, reason: 'look' })), ['granted', 'rules']); } finally { quiet.close(); }
+});
+
+test('a subagent opens nothing, not even inside its caller ceiling, and is told to return the request', async () => {
+  const h = readHarness({ caller: {} });
+  try {
+    for (const path of ['ceiling', 'docs']) {
+      const outcome = await h.run({ effect: `read ${h.root}/${path}`, reason: 'look' });
+      assert.deepEqual(h.status(outcome), ['denied', 'caller-only']);
+      assert.match(outcome.content[0].text, /Return it to the caller/);
+    }
+    assert.equal(h.selects.length, 0);
+    assert.deepEqual([...h.reads(), ...h.caller!.activeReads()], []);
+  } finally { h.close(); }
+});
+
+test('without anyone to ask, a read outside the ceiling is refused and not remembered as a refusal', async () => {
+  const { dialogs, questions } = dialogRelay({ kind: 'unavailable', reason: 'route' }, { kind: 'chosen', choice: '許可' });
+  const h = readHarness({ worker: true, delegated: true, hasUI: false, dialogs });
+  try {
+    const refused = await h.run({ effect: `read ${h.root}/docs`, reason: 'look' });
+    assert.deepEqual(h.status(refused), ['denied', 'user-required']);
+    assert.match(refused.content[0].text, /not remembered as a user refusal/);
+    assert.deepEqual(h.status(await h.run({ effect: `read ${h.root}/docs`, reason: 'look' })), ['granted', 'user'], 'the parent screen decides for a worker');
+    assert.deepEqual(questions.map(question => question.dialog), ['read-directory', 'read-directory']);
+  } finally { h.close(); }
+});
+
+test('a read that ran out of time is held, and an allow runs every rule again', async () => {
+  const h = readHarness({ deadlineMs: 40, hold: true });
+  const ask = async (path: string) => {
+    const outcome = await h.run({ effect: `read ${h.root}/${path}`, reason: 'look', minutes: 5 });
+    assert.deepEqual(h.status(outcome), ['denied', 'deadline']);
+    assert.match(outcome.content[0].text, /The request is held/);
+  };
+  try {
+    await ask('docs');
+    assert.match(h.heldNotices[0]!, /k1: read ".*\/docs"\(5分、中のファイル/);
+    assert.equal(h.selects[0]!.title.split('\n')[0]!.replace('読み取り: ', ''), h.held.lines()[1]!.slice('- k1: '.length).split('、0分前')[0], 'the dialog and the list say the same');
+    h.held.answer('k1', true);
+    assert.deepEqual(h.reads(), [`${h.root}/docs`]);
+    assert(Math.abs(h.session.activeReads()[0]!.expiresAt - Date.now() - 5 * 60_000) < 5000, 'the time counts from the answer');
+    assert.match(h.messages[0]!.message.content, /The user has now allowed.*\/docs" and everything below it can be read until/);
+    assert.deepEqual(h.messages[0]!.options, { triggerTurn: true });
+
+    // Swapped since the question: the directory the user read about is not the one that would open.
+    mkdirSync(`${h.root}/second`);
+    await ask('second');
+    rmSync(`${h.root}/second`, { recursive: true });
+    symlinkSync(`${h.root}/hidden`, `${h.root}/second`);
+    h.held.answer('k2', true);
+    assert.match(h.heldNotices.at(-1)!, /許可できません.*read-changed/);
+    // Hidden since the question.
+    mkdirSync(`${h.root}/third`);
+    await ask('third');
+    h.session.config.denyRead.push(`${h.root}/third`);
+    h.held.answer('k3', true);
+    assert.match(h.heldNotices.at(-1)!, /許可できません.*read-protected/);
+    assert.deepEqual(h.reads(), [`${h.root}/docs`]);
+    assert.equal(h.messages.length, 1);
+
+    // A refusal closes the other requests it covers, and so does a wider grant.
+    mkdirSync(`${h.root}/fourth/in`, { recursive: true });
+    await ask('fourth/in');
+    await ask('fourth');
+    h.held.answer('k5', false);
+    assert.equal(h.held.count, 0);
+    assert.deepEqual(h.status(await h.run({ effect: `read ${h.root}/fourth/in`, reason: 'look' })), ['denied', 'user-denied-read']);
+    mkdirSync(`${h.root}/fifth/in`, { recursive: true });
+    await ask('fifth/in');
+    await ask('fifth');
+    h.held.answer('k7', true);
+    assert.equal(h.held.count, 0);
+  } finally { h.close(); }
 });

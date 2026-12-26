@@ -410,6 +410,13 @@ export default function hiraishi(pi: ExtensionAPI) {
       ...(callerStarted() ? { parent: { status: routeStatus ?? 'none', off: heldByParent(control) } } : {}),
     }),
   });
+  const openSession = (cwd: string, config: Config, delegated: boolean): SandboxSession => {
+    const opened = new SandboxSession(cwd, configPath, config, getAgentDir(), delegated, config.maxNetworkMode);
+    opened.onDenial = denial => noteRefusal(records, request, opened, denial);
+    opened.stopped = () => isStopped(control);
+    if (sessionLog !== undefined) opened.privateFiles = [sessionLog];
+    return opened;
+  };
   pi.on('tool_call', (event, ctx) => {
     // The call never reaches a tool body, so its attribution comes from this event alone.
     const command = event.toolName === 'bash' ? commandOf(event.input) : undefined;
@@ -595,8 +602,7 @@ export default function hiraishi(pi: ExtensionAPI) {
           if (remembered?.pending) routeWarning(ctx, parentPendingWarning);
         }
       }
-      const active = new SandboxSession(canonicalPath(ctx.cwd), configPath, config, getAgentDir(), delegated, config.maxNetworkMode);
-      active.onDenial = denial => noteRefusal(records, request, active, denial);
+      const active = openSession(canonicalPath(ctx.cwd), config, delegated);
       session = active;
       await active.start(effectiveMode(control));
       if (token !== lifecycle) return;
@@ -708,8 +714,7 @@ export default function hiraishi(pi: ExtensionAPI) {
         if (ended.status === 'rejected') throw ended.reason;
         if (replace) {
           routeFailureShown = false;
-          const moved = new SandboxSession(active.cwd, configPath, active.config, getAgentDir(), active.delegated, active.ceilingMode);
-          moved.onDenial = denial => noteRefusal(records, request, moved, denial);
+          const moved = openSession(active.cwd, active.config, active.delegated);
           session = moved;
           await moved.start(effectiveMode(control));
           if (token !== lifecycle) return;
@@ -930,7 +935,7 @@ export default function hiraishi(pi: ExtensionAPI) {
     await issueModeCommand(arg as 'off' | Choice, 'user', ctx);
   };
   pi.registerCommand('hiraishi', {
-    description: 'Show this session network mode, its grants, the auditor quota and the dictionary of host operations; stop or restore all network access with /hiraishi off and /hiraishi on; decide a request that ran out of time with /hiraishi allow <code> and /hiraishi deny <code>; remove a host operation from the dictionary with /hiraishi revoke <name>. Mode names are accepted too. Human command only.',
+    description: 'Show this session network mode, its grants (destinations and directories), the auditor quota and the dictionary of host operations; stop or restore all network access with /hiraishi off and /hiraishi on; decide a request that ran out of time with /hiraishi allow <code> and /hiraishi deny <code>; remove a host operation from the dictionary with /hiraishi revoke <name>. Mode names are accepted too. Human command only.',
     handler: networkCommand,
   });
   pi.registerCommand('hiraishi-network', {

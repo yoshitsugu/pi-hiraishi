@@ -1,7 +1,7 @@
 import { spawn, type ChildProcess } from 'node:child_process';
 import { SandboxManager } from '@anthropic-ai/sandbox-runtime';
 import type { SandboxRuntimeConfig } from '@anthropic-ai/sandbox-runtime';
-import { networkVerdict, runtimePolicy, storeGrant, type NetworkGrant } from './policy.ts';
+import { isRealPath, networkVerdict, runtimePolicy, storeGrant, type NetworkGrant } from './policy.ts';
 import type { DenialCount, DenyMessage, GrantMessage, NetworkDenial, NetworkUse, Request, Response, RunnerInit } from './protocol.ts';
 
 const quote = (value: string) => "'" + value.replaceAll("'", "'\\''") + "'";
@@ -108,9 +108,14 @@ async function execute(request: Exclude<Request, { op: 'cancel' | 'shutdown' }>)
   // The uses this command made, read after it ends: a grant used here is reported with the command it belongs to.
   let uses: NetworkUse[] = [];
   try {
-    const plan = await SandboxManager.wrapWithSandboxArgv(environment + `/bin/bash --noprofile --norc -c ${quote(command)}`, '/bin/bash', { filesystem: policy.filesystem, credentials: policy.credentials }, controller.signal, state.cwd);
+    const reads = request.reads ?? [];
+    const filesystem = { ...policy.filesystem, allowRead: [...(policy.filesystem.allowRead ?? []), ...reads.map(path => ({ path, literal: true as const }))] };
+    const plan = await SandboxManager.wrapWithSandboxArgv(environment + `/bin/bash --noprofile --norc -c ${quote(command)}`, '/bin/bash', { filesystem, credentials: policy.credentials }, controller.signal, state.cwd);
     wrapped = true;
     if (closing || cancelled) throw new Error('Tool execution cancelled');
+    // Preparing the sandbox takes a while, and bubblewrap follows a link that took a directory's place meanwhile.
+    const moved = reads.find(path => !isRealPath(path));
+    if (moved !== undefined) throw new Error(`${moved} changed while the command was starting, so nothing ran. Try again`);
     child = spawn(plan.argv[0]!, plan.argv.slice(1), { cwd: state.cwd, env: plan.env, detached: true, stdio: ['pipe', 'pipe', 'pipe'] });
     if (child.pid) send({ type: 'spawned', id: request.id, pid: child.pid });
     const output: Buffer[] = []; let bytes = 0;
@@ -123,7 +128,7 @@ async function execute(request: Exclude<Request, { op: 'cancel' | 'shutdown' }>)
     child.stdout!.on('data', onData); child.stderr!.on('data', onData);
     child.stdin!.on('error', error => { if ((error as NodeJS.ErrnoException).code !== 'EPIPE') kill(); });
     const code = await new Promise<number>((resolve, reject) => { child!.once('error', reject); child!.once('close', (code, signal) => resolve(code ?? (signal ? 137 : 1)));
-      child!.stdin!.end(request.op === 'bash' ? undefined : JSON.stringify({ ...request, content: request.op === 'write' ? request.content : undefined })); });
+      child!.stdin!.end(request.op === 'bash' ? undefined : JSON.stringify({ op: request.op, path: request.path, content: request.op === 'write' ? request.content : undefined })); });
     if (cancelled) throw new Error('Tool execution cancelled or timed out');
     const text = Buffer.concat(output).toString();
     if (request.op !== 'bash' && code !== 0) throw new Error(text.slice(0, 2000) || 'Sandbox file operation failed');

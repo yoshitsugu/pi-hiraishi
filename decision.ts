@@ -1,4 +1,4 @@
-import type { NetworkDenialCode, NetworkVerdict } from './policy.ts';
+import type { NetworkDenialCode, NetworkVerdict, ReadDenialCode, ReadVerdict } from './policy.ts';
 
 // The words hiraishi_request decides in. The tool result, the session log and the subagent that reads a result all use
 // these, so a misspelt reason is a type error rather than a value nobody matches.
@@ -19,11 +19,11 @@ export const recordedResult = (status: RequestStatus): Exclude<RecordedResult, '
 export type Admitter = Exclude<Decider, 'rules'>;
 
 /** Why a request was granted: who admitted it, what already admitted it, or a definition already in place. */
-export type AdmissionReason = Admitter | Extract<NetworkVerdict, { allow: true }>['by'] | 'already-defined';
+export type AdmissionReason = Admitter | Extract<NetworkVerdict | ReadVerdict, { allow: true }>['by'] | 'already-defined';
 /** A request that could not be read. It is refused before anything is judged. */
 export type InvalidReason = 'invalid-effect' | 'invalid-args' | 'invalid-definition' | 'invalid-marker';
-/** Why a request was refused. A network refusal passes the rules' own classification through. */
-export type DenialReason = NetworkDenialCode | InvalidReason
+/** Why a request was refused. A network or a read refusal passes the rules' own classification through. */
+export type DenialReason = NetworkDenialCode | ReadDenialCode | InvalidReason
   | 'caller-only' | 'user-required' | 'deadline' | 'dismissed' | 'auditor-denied' | 'auditor-failure' | 'refused-before' | 'repeated-refused'
   | 'quota-full' | 'quota-not-needed' | 'quota-no-claim' | 'quota-denied'
   | 'extend-no-grant' | 'extend-too-long' | 'extend-no-claim' | 'extend-denied'

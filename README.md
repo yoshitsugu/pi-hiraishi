@@ -6,9 +6,9 @@ Filesystem and HTTP isolation for pi, powered by [Anthropic Sandbox Runtime](htt
 
 ## How it works
 
-- **Tools run in a sandbox.** pi's file and shell tools run inside SRT. The session working directory is readable and writable; other paths need a grant, in the configuration or with `--hiraishi-grants` when pi starts.
+- **Tools run in a sandbox.** pi's file and shell tools run inside SRT. The session working directory is readable and writable; other paths need a grant, in the configuration, with `--hiraishi-grants` when pi starts, or, for reading a directory, on request while the session runs.
 - **The network follows a mode.** The default mode, `allowlist`, admits only GET and HEAD over HTTPS (port 443) to the hosts in `network.allow` (empty by default). You switch the mode with `/hiraishi`.
-- **The agent asks for more when it needs it.** When a destination or a method is refused, the agent can ask `hiraishi_request` for a time-limited grant: `get` (GET and HEAD) or `send` (every method). The auditor, one model call, decides a `get` or passes it to you; only you decide a `send`.
+- **The agent asks for more when it needs it.** When a destination or a method is refused, the agent can ask `hiraishi_request` for a time-limited grant: `get` (GET and HEAD) or `send` (every method). The auditor, one model call, decides a `get` or passes it to you; only you decide a `send`. A `read` grant opens a directory outside the working directory: your path ceiling admits it, or you do.
 - **Delegation stays within the session.** A subagent or a host command child starts with the network mode the session has now, and asking for more asks you. Paths are checked against the path ceiling (your grants plus `maxReadOnly` and `maxReadWrite`), and a subagent, a host command child and pi started with `--hiraishi-grants` are also checked against the network ceiling (`maxNetworkMode`). Going beyond a ceiling needs your approval or is refused.
 - **Worker confirmations appear on the parent.** A host command child's approval dialogs are relayed over the route and shown one at a time on the parent's screen, never in the worker's tab, including for a `--print` worker. If the route or the parent's screen is unavailable, the request is refused without remembering a user refusal. See [Worker dialogs](docs/host-commands.md#worker-dialogs).
 - **Host commands reach host programs.** A host command runs a program on the host that the sandbox cannot reach, as you declared it; the agent supplies only the values for its placeholders.
@@ -75,7 +75,7 @@ Hiraishi adds three tools for the agent:
 
 | Tool | Purpose |
 | --- | --- |
-| `hiraishi_request` | Asks for a `get` or `send` grant to a host ([Network](docs/network.md)), or proposes and runs a host operation ([Dictionary of host operations](docs/host-operations.md)). |
+| `hiraishi_request` | Asks for a `get` or `send` grant to a host ([Network](docs/network.md)) or a `read` grant for a directory ([Configuration](docs/configuration.md#opening-a-directory-while-a-session-runs)), or proposes and runs a host operation ([Dictionary of host operations](docs/host-operations.md)). |
 | `hiraishi_subagent` | Runs a child in its own sandbox ([Subagents](docs/subagents.md)). |
 | `hiraishi_host` | Calls an operation of a host program declared in `hostCommands` ([Host commands](docs/host-commands.md)). |
 
@@ -90,7 +90,7 @@ Hiraishi adds three tools for the agent:
 
 | Document | Covers |
 | --- | --- |
-| [Configuration](docs/configuration.md) | The settings table, path ceilings, path rules and protected names. |
+| [Configuration](docs/configuration.md) | The settings table, path ceilings, path rules, `read` grants and protected names. |
 | [Network](docs/network.md) | Network modes, `/hiraishi`, the allow and deny lists, `get` and `send` grants, and the auditor. |
 | [Subagents](docs/subagents.md) | `hiraishi_subagent`: `review` and `work` modes, inherited grants, adding and narrowing permissions. |
 | [Host commands](docs/host-commands.md) | `hostCommands` and `hiraishi_host`: placeholders, starting children, `env` and `delegable`. |

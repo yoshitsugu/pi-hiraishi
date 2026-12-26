@@ -99,7 +99,7 @@ test('the server refuses bad connections and revoking a start preserves a child 
     const first = raw(address.socket);
     first.socket.write(`${JSON.stringify({ type: 'hello', v: ROUTE_VERSION, token: address.token })}\n`);
     await once(first.socket, 'data');
-    assert.match(first.text(), /^\{"type":"state","v":2,"off":false,/);
+    assert.match(first.text(), /^\{"type":"state","v":3,"off":false,/);
     const second = raw(address.socket);
     second.socket.write(`${JSON.stringify({ type: 'hello', v: ROUTE_VERSION, token: address.token })}\n`);
     await second.closed;
@@ -305,7 +305,7 @@ test('the client treats a broken state line as a disconnect, and a silent server
   const path = join(directory, 'fake.sock');
   // A server that answers the hello with a broken line: the client disconnects.
   const broken = createServer(socket => {
-    socket.once('data', () => { socket.write('{"type":"state","v":2,"off":"yes"}\n'); });
+    socket.once('data', () => { socket.write('{"type":"state","v":3,"off":"yes"}\n'); });
   });
   broken.unref();
   broken.listen(path);
@@ -328,7 +328,7 @@ test('the client treats a broken state line as a disconnect, and a silent server
     silent.close();
     // A state whose instructions do not parse is broken too.
     const badInstructions = createServer(socket => {
-      socket.once('data', () => { socket.write('{"type":"state","v":2,"off":false,"hasUI":true,"stops":0,"pending":false,"instructions":{"items":"no"}}\n'); });
+      socket.once('data', () => { socket.write('{"type":"state","v":3,"off":false,"hasUI":true,"stops":0,"pending":false,"instructions":{"items":"no"}}\n'); });
     });
     badInstructions.unref();
     const badPath = join(directory, 'bad.sock');
@@ -341,8 +341,8 @@ test('the client treats a broken state line as a disconnect, and a silent server
     const secondPath = join(directory, 'second.sock');
     const secondBroken = createServer(socket => {
       socket.once('data', () => {
-        socket.write('{"type":"state","v":2,"off":false,"hasUI":true,"stops":0,"pending":false,"instructions":{"items":[],"omitted":0}}\n');
-        setTimeout(() => socket.write('{"type":"state","v":2,"off":"yes"}\n'), 20);
+        socket.write('{"type":"state","v":3,"off":false,"hasUI":true,"stops":0,"pending":false,"instructions":{"items":[],"omitted":0}}\n');
+        setTimeout(() => socket.write('{"type":"state","v":3,"off":"yes"}\n'), 20);
       });
     });
     secondBroken.unref();
