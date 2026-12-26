@@ -969,11 +969,13 @@ export function readVerdict(query: ReadQuery): ReadVerdict {
   const inForce = query.grants.filter(grant => grant.expiresAt > query.now);
   const covering = inForce.filter(grant => within(path, grant.path));
   if (covering.length) return { allow: true, by: 'readable', expiresAt: Math.max(...covering.map(grant => grant.expiresAt)) };
-  if (query.denied.some(root => overlaps(path, root))) return refuse('user-denied-read');
-  if (!readBinds([...inForce.map(grant => grant.path), path], query.writable)) return refuse('read-too-wide');
   // The ceiling is compared as it was resolved when the session started: resolved again, a root swapped for a link would
-  // carry the ceiling to wherever the link leads.
-  return [...config.maxReadOnly, ...config.maxReadWrite].some(root => within(path, root)) ? { allow: true, by: 'path-ceiling' } : refuse('read-not-granted');
+  // carry the ceiling to wherever the link leads. The user is never asked inside it, so a refusal is about something
+  // wider and does not take back what the configuration admits.
+  const ceiling = [...config.maxReadOnly, ...config.maxReadWrite].some(root => within(path, root));
+  if (!ceiling && query.denied.some(root => overlaps(path, root))) return refuse('user-denied-read');
+  if (!readBinds([...inForce.map(grant => grant.path), path], query.writable)) return refuse('read-too-wide');
+  return ceiling ? { allow: true, by: 'path-ceiling' } : refuse('read-not-granted');
 }
 /** The most binds the read grants of one command may take. SRT hands bubblewrap about 3,000 mounts at most. */
 export const READ_BIND_LIMIT = 1000;

@@ -1036,6 +1036,10 @@ test('the grants of one command open real directories only, and a wide one never
     // Together over the limit: the later one is dropped, the earlier one stays.
     const both = openReads({ ...nested, cwd: `${root}/small`, writable: [...nested.writable, `${root}/wide/project`], grants: [grant('tree/project'), grant('wide')] });
     assert.deepEqual([both.binds.length, both.closed], [READ_BIND_LIMIT / 2 + 100, [{ path: `${root}/wide`, code: 'read-too-wide' }]]);
+    // A refusal of something wider leaves the ceiling as the configuration set it.
+    const refused = { ...query, config: { ...query.config, maxReadOnly: [`${root}/tree/lib`] }, denied: [`${root}/tree`], grants: [] };
+    assert.deepEqual(readVerdict({ ...refused, path: `${root}/tree/lib` }), { allow: true, by: 'path-ceiling' });
+    assert.deepEqual(readVerdict({ ...refused, path: `${root}/tree/other` }), { allow: false, code: 'user-denied-read' });
     // Credentials kept elsewhere behind a link are credentials there too.
     const previousHome = process.env.HOME;
     process.env.HOME = `${root}/home`;
