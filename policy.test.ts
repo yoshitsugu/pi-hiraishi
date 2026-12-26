@@ -1,9 +1,8 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { homedir } from 'node:os';
-import { getDefaultWritePaths } from '@anthropic-ai/sandbox-runtime';
 import { chmodSync, existsSync, mkdtempSync, mkdirSync, readdirSync, readlinkSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
-import { runtimePolicy as buildRuntimePolicy, normalizeHost, networkVerdict, networkRefusalReport, networkDenialActions, NETWORK_DENIAL_GUIDANCE, SUBAGENT_NETWORK_DENIAL_GUIDANCE, INHERITED_LIST_LIMIT, validateConfig, parseJsonc, parseGrants, ceilingViolations, ceilingOf, configuredNetwork, exceedsNetworkCeiling, mergeGrants, networkRank, expand, restrictGrants, validateWorkspace, sandboxPaths, linkHomeGrants, startedByCaller, storeGrant, grantKey, isLoadedFrom, openReads, READ_BIND_LIMIT, readVerdict, runtimeWritableDirectories, SandboxPathError, ObsoleteSettingError, type HostCommand } from './policy.ts';
+import { runtimePolicy as buildRuntimePolicy, normalizeHost, networkVerdict, networkRefusalReport, networkDenialActions, NETWORK_DENIAL_GUIDANCE, SUBAGENT_NETWORK_DENIAL_GUIDANCE, INHERITED_LIST_LIMIT, validateConfig, parseJsonc, parseGrants, ceilingViolations, ceilingOf, configuredNetwork, exceedsNetworkCeiling, mergeGrants, networkRank, expand, restrictGrants, validateWorkspace, sandboxPaths, linkHomeGrants, startedByCaller, storeGrant, grantKey, isLoadedFrom, openReads, readBinds, READ_BIND_LIMIT, readVerdict, SandboxPathError, ObsoleteSettingError, type HostCommand } from './policy.ts';
 
 // The runner always hands runtimePolicy the sets the session built; a policy test builds them the same way, from the same
 // input, so what is asserted about the SRT policy is what a session would launch.
@@ -102,17 +101,45 @@ test('SRT policy combines method filtering with TLS and opaque tunnel refusal', 
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
 
-test('readOnly ancestors are expanded around every writable root', () => {
+test('readOnly grants are listed around and inside the writable roots, without links', () => {
   const root = mkdtempSync('/tmp/hiraishi-read-grants-');
   try {
     for (const dir of ['grant/project/nested', 'grant/project/other', 'grant/cache/sub', 'grant/cache/other', 'grant/read-only', 'outside', 'session/temp', 'session/home']) mkdirSync(`${root}/${dir}`, { recursive: true });
     const grant = `${root}/grant`;
     const config = validateConfig({ readOnly: [grant, `${grant}/read-only`, `${root}/outside`], readWrite: [`${grant}/cache/sub`] });
-    const policy = runtimePolicy({ cwd: `${grant}/project/nested`, temp: `${root}/session/temp`, home: `${root}/session/home`, configPath: `${root}/config`, runtimeRoot: '/opt/hiraishi', srtRoot: '/usr/lib/srt', mode: 'off', config });
-    const reads = policy.filesystem.allowRead!.map(entry => typeof entry === 'string' ? entry : entry.path);
-    for (const path of [`${grant}/project/other`, `${grant}/cache/other`, `${grant}/read-only`, `${root}/outside`, `${grant}/project/nested`, `${grant}/cache/sub`]) assert(reads.includes(path), path);
-    for (const path of [grant, `${grant}/project`, `${grant}/cache`]) assert(!reads.includes(path), path);
-    assert.equal(reads.filter(path => path === `${grant}/read-only`).length, 1);
+    symlinkSync(`${root}/outside`, `${grant}/link`);
+    symlinkSync(`${root}/outside`, `${grant}/project/link`);
+    const { binds, readOnly } = sandboxPaths({ cwd: `${grant}/project/nested`, temp: `${root}/session/temp`, home: `${root}/session/home`, configPath: `${root}/config`, runtimeRoot: '/opt/hiraishi', srtRoot: '/usr/lib/srt', config });
+    assert.deepEqual(binds.read.filter(path => path.startsWith(`${root}/`)), binds.write, 'the session itself opens only what it can write');
+    assert.deepEqual(readOnly, [`${grant}/cache/other`, `${grant}/project/other`, `${grant}/read-only`, `${root}/outside`]);
+    mkdirSync(`${grant}/project/nested/deep`);
+    // Everything in a writable root is readable, and what is there now may be a link later.
+    assert.deepEqual(readBinds([`${grant}/project/nested`, `${grant}/project/nested/deep`], binds.write), []);
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test('a directory around a writable root that cannot be listed refuses the session, and a request for it', { skip: process.getuid?.() === 0 }, () => {
+  const root = realpathSync(mkdtempSync('/tmp/hiraishi-unlisted-'));
+  for (const dir of ['tree/project', 'tree/lib', 'session/temp', 'session/home']) mkdirSync(`${root}/${dir}`, { recursive: true });
+  chmodSync(`${root}/tree`, 0o311);
+  try {
+    const cwd = `${root}/tree/project`, configPath = `${root}/config`;
+    assert.throws(() => sandboxPaths({ cwd, temp: `${root}/session/temp`, home: `${root}/session/home`, configPath, runtimeRoot: '/opt/hiraishi', srtRoot: '/usr/lib/srt', config: validateConfig({ readOnly: [`${root}/tree`] }) }), /Cannot inspect readOnly grant/);
+    assert.deepEqual(readVerdict({ path: `${root}/tree`, config: validateConfig({}), cwd, configPath, privatePaths: [], writable: [cwd], opened: [], grants: [], denied: [], now: Date.now() }), { allow: false, code: 'read-too-wide' });
+    const later = { config: validateConfig({ readOnly: [`${root}/tree`] }), cwd, configPath, privatePaths: [], writable: [cwd], opened: [`${root}/tree/lib`], grants: [], denied: [], now: Date.now() };
+    assert.deepEqual(readVerdict({ ...later, path: `${root}/tree` }), { allow: false, code: 'read-too-wide' }, 'it may hold something that is not open');
+    assert.deepEqual(readVerdict({ ...later, path: `${root}/tree/lib` }), { allow: true, by: 'readable' });
+  } finally { chmodSync(`${root}/tree`, 0o700); rmSync(root, { recursive: true, force: true }); }
+});
+
+test('a writable root inside another one is not bound by itself, and keeps its protected names', () => {
+  const root = mkdtempSync('/tmp/hiraishi-nested-writes-');
+  try {
+    for (const dir of ['work/x/project', 'work/cache', 'other', 'session/temp', 'session/home']) mkdirSync(`${root}/${dir}`, { recursive: true });
+    const { binds } = sandboxPaths({ cwd: `${root}/work/x/project`, temp: `${root}/session/temp`, home: `${root}/session/home`, configPath: `${root}/config`, runtimeRoot: '/opt/hiraishi', srtRoot: '/usr/lib/srt',
+      config: validateConfig({ readWrite: [`${root}/work`, `${root}/work/cache`, `${root}/other`, `${root}/other`] }) });
+    assert.deepEqual(binds.write, [`${root}/work`, `${root}/other`, `${root}/session/temp`, `${root}/session/home`]);
+    for (const name of ['work', 'work/cache', 'work/x/project', 'other']) assert(binds.denyWrite.includes(`${root}/${name}/.git`), name);
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
 
@@ -1015,7 +1042,7 @@ test('the grants of one command open real directories only, and a wide one never
   for (let index = 0; index < READ_BIND_LIMIT; index++) writeFileSync(`${root}/wide/${index}`, '');
   try {
     const now = Date.now();
-    const query = { config: validateConfig({}), cwd: `${root}/tree/project`, configPath: `${root}/config`, privatePaths: [], writable: [`${root}/tree/project`, `${root}/wide/project`], denied: [], now };
+    const query = { config: validateConfig({}), cwd: `${root}/tree/project`, configPath: `${root}/config`, privatePaths: [], writable: [`${root}/tree/project`, `${root}/wide/project`], opened: [], denied: [], now };
     const grant = (name: string, expiresAt = now + 1000) => ({ path: `${root}/${name}`, expiresAt });
     // Around a writable directory every entry is bound by itself: the writable one keeps its own bind, and a link would
     // carry what it leads to into the sandbox.
@@ -1040,6 +1067,19 @@ test('the grants of one command open real directories only, and a wide one never
     const refused = { ...query, config: { ...query.config, maxReadOnly: [`${root}/tree/lib`] }, denied: [`${root}/tree`], grants: [] };
     assert.deepEqual(readVerdict({ ...refused, path: `${root}/tree/lib` }), { allow: true, by: 'path-ceiling' });
     assert.deepEqual(readVerdict({ ...refused, path: `${root}/tree/other` }), { allow: false, code: 'user-denied-read' });
+    // Around a writable root, what `readOnly` opened at the start is readable; what appeared since opens with a grant.
+    const configured = { ...query, config: validateConfig({ readOnly: [`${root}/tree`] }), denied: [`${root}/tree`], grants: [], opened: [`${root}/tree/lib`] };
+    assert.deepEqual(readVerdict({ ...configured, path: `${root}/tree/lib` }), { allow: true, by: 'readable' });
+    for (const path of ['tree/other', 'tree']) assert.deepEqual(readVerdict({ ...configured, path: `${root}/${path}` }), { allow: true, by: 'path-ceiling' }, path);
+    assert.deepEqual(readVerdict({ ...configured, opened: [`${root}/tree/lib`, `${root}/tree/other`], path: `${root}/tree` }), { allow: true, by: 'readable' });
+    mkdirSync(`${root}/tree/lib/sub`);
+    assert.deepEqual(readVerdict({ ...configured, path: `${root}/tree/lib/sub` }), { allow: true, by: 'readable' }, 'below an entry that is open');
+    // With too many entries for a grant, the answer says so only while something in it is closed.
+    const wide = { ...configured, config: validateConfig({ readOnly: [`${root}/wide`] }), path: `${root}/wide` };
+    writeFileSync(`${root}/wide/one-more`, '');
+    assert.deepEqual(readVerdict(wide), { allow: false, code: 'read-too-wide' });
+    assert.deepEqual(readVerdict({ ...wide, opened: readBinds([`${root}/wide`], query.writable) }), { allow: true, by: 'readable' });
+    rmSync(`${root}/wide/one-more`);
     // Credentials kept elsewhere behind a link are credentials there too.
     const previousHome = process.env.HOME;
     process.env.HOME = `${root}/home`;
@@ -1051,8 +1091,4 @@ test('the grants of one command open real directories only, and a wide one never
     } finally { process.env.HOME = previousHome; }
     assert.deepEqual(readVerdict({ ...query, path: `${root}/tree/lib`, grants: [grant('tree', now + 5), grant('tree/lib', now + 9)] }), { allow: true, by: 'readable', expiresAt: now + 9 });
   } finally { rmSync(root, { recursive: true, force: true }); }
-});
-
-test('a read grant refuses every directory in HOME that SRT would make writable', () => {
-  assert.deepEqual(getDefaultWritePaths().filter(path => path.startsWith(`${homedir()}/`)).sort(), runtimeWritableDirectories.map(name => `${homedir()}/${name}`).sort());
 });

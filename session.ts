@@ -4,7 +4,7 @@ import { homedir, tmpdir } from 'node:os';
 import { dirname, isAbsolute, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { once } from 'node:events';
-import { grantKey, linkHomeGrants, networkRank, networkRefusalReport, normalizeHost, openReads, readDenialActions, readVerdict, sandboxPaths, srtPackageRoot, within, type Config, type NetworkGrant, type NetworkMode, type ReadGrant, type ReadQuery, type ReadVerdict, type SessionNetwork } from './policy.ts';
+import { grantKey, isRealPath, linkHomeGrants, networkRank, networkRefusalReport, normalizeHost, openReads, readDenialActions, readVerdict, sandboxPaths, srtPackageRoot, within, type Config, type NetworkGrant, type NetworkMode, type ReadGrant, type ReadQuery, type ReadVerdict, type SessionNetwork } from './policy.ts';
 import type { Admitter } from './decision.ts';
 import type { DenialCount, DenyMessage, FileRequest, GrantMessage, NetworkDenial, NetworkUse, Request, Response, RunnerInit } from './protocol.ts';
 
@@ -87,6 +87,8 @@ export class SandboxSession {
   private reads = new Map<string, ReadGrant>();
   private deniedReads = new Set<string>();
   private writable: readonly string[] = [];
+  /** What the configuration's `readOnly` opens, as listed when the runner started. */
+  private readOnly: readonly string[] = [];
   /** Host files the sandbox may never read, besides what the policy hides itself: the session log. */
   privateFiles: readonly string[] = [];
   /** Whether the user stopped the session: its read grants then open nothing, and count again after an on. */
@@ -226,7 +228,7 @@ export class SandboxSession {
     return {
       config: this.config, cwd: this.cwd, configPath: this.configPath, agentDir: this.agentDir,
       privatePaths: [...(this.directory ? [this.directory] : []), ...this.privateFiles],
-      writable: this.writable, grants: [...this.reads.values()], denied: [...this.deniedReads], now,
+      writable: this.writable, opened: this.readOnly.filter(isRealPath), grants: [...this.reads.values()], denied: [...this.deniedReads], now,
     };
   }
   /** What the rules say of reading a directory now, with this session's grants and refusals. */
@@ -241,20 +243,21 @@ export class SandboxSession {
   /** The read grants still in force. */
   activeReads(now = Date.now()): ReadGrant[] { return [...this.reads.values()].filter(grant => grant.expiresAt > now); }
   /**
-   * What the next command may read besides the session's own roots, and what to tell the agent about grants that ended.
+   * What the next command may read besides the writable roots, and what to tell the agent about grants that ended.
    * `told` drops those once the agent has read it.
    */
-  private startReads(): { reads: string[]; ended: string; told: () => void } {
+  private startReads(): { reads: readonly string[]; ended: string; told: () => void } {
     const now = Date.now();
-    if (this.stopped()) return { reads: [], ended: this.activeReads(now).length ? '[Hiraishi: the user stopped everything with /hiraishi off, so the read grants open nothing until /hiraishi on.]' : '', told: () => {} };
-    const { binds, closed } = openReads(this.readQuery(now));
+    const query = this.readQuery(now), configured = query.opened;
+    if (this.stopped()) return { reads: configured, ended: this.activeReads(now).length ? '[Hiraishi: the user stopped everything with /hiraishi off, so the read grants open nothing until /hiraishi on.]' : '', told: () => {} };
+    const { binds, closed } = openReads(query);
     const lines = [
       ...[...this.reads.values()].filter(grant => grant.expiresAt <= now).map(({ path }) => ({ path, why: 'the read grant for it has expired. Ask hiraishi_request for it again if it is still needed.' })),
       ...closed.map(({ path, code }) => ({ path, why: `the read grant for it was dropped: ${readDenialActions[code]}` })),
     ];
     const rows = lines.map(({ path }) => this.reads.get(path));
     return {
-      reads: binds, ended: lines.map(({ path, why }) => `[Hiraishi: ${JSON.stringify(path)}: ${why}]`).join('\n'),
+      reads: [...configured, ...binds], ended: lines.map(({ path, why }) => `[Hiraishi: ${JSON.stringify(path)}: ${why}]`).join('\n'),
       told: () => { for (const row of rows) if (row && this.reads.get(row.path) === row) this.reads.delete(row.path); },
     };
   }
@@ -289,7 +292,7 @@ export class SandboxSession {
   private async launch(mode: NetworkMode) {
     const resolved = realpathSync(this.cwd);
     if (resolved !== this.cwd) throw new Error(`Working directory does not resolve to itself: ${this.cwd} (resolves to ${resolved})`);
-    this.directory = mkdtempSync(join(tmpdir(), 'hiraishi-'));
+    this.directory = realpathSync(mkdtempSync(join(tmpdir(), 'hiraishi-')));
     const temp = join(this.directory, 'work'); const home = join(this.directory, 'home'); const runtime = join(this.directory, 'runtime');
     for (const p of [temp, home, runtime]) mkdirSync(p, { mode: 0o700 });
     const env: NodeJS.ProcessEnv = {
@@ -309,6 +312,7 @@ export class SandboxSession {
       srtRoot: init.srtRoot, runtimeRoot: init.runtimeRoot, configPath: init.configPath,
     });
     this.writable = paths.binds.write;
+    this.readOnly = paths.readOnly;
     linkHomeGrants([...this.config.readOnly, ...this.config.readWrite], home);
     const child = fork(join(runtimeRoot, 'runner.ts'), [], { cwd: this.cwd, env, execArgv: [], detached: true, stdio: ['ignore', 'pipe', 'pipe', 'ipc'] });
     this.runner = child;

@@ -1,7 +1,10 @@
 import { spawn, type ChildProcess } from 'node:child_process';
-import { SandboxManager } from '@anthropic-ai/sandbox-runtime';
+import { lstatSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { resolve } from 'node:path';
+import { getDefaultWritePaths, SandboxManager } from '@anthropic-ai/sandbox-runtime';
 import type { SandboxRuntimeConfig } from '@anthropic-ai/sandbox-runtime';
-import { isRealPath, networkVerdict, runtimePolicy, storeGrant, type NetworkGrant } from './policy.ts';
+import { canonicalPath, isRealPath, networkVerdict, overlaps, runtimePolicy, storeGrant, within, type NetworkGrant } from './policy.ts';
 import type { DenialCount, DenyMessage, GrantMessage, NetworkDenial, NetworkUse, Request, Response, RunnerInit } from './protocol.ts';
 
 const quote = (value: string) => "'" + value.replaceAll("'", "'\\''") + "'";
@@ -28,6 +31,15 @@ process.stdin.on('end', async () => {
     process.stdout.write(JSON.stringify({data}));
   } catch(e) {process.stderr.write(String(e.message));process.exitCode=1;}
 });`;
+/** Whether anything is at this path, a link that leads nowhere included. What cannot be looked at counts as there. */
+const isThere = (path: string): boolean => { try { return lstatSync(path, { throwIfNoEntry: false }) !== undefined; } catch { return true; } };
+/**
+ * The directories in HOME that SRT makes writable where a read grant opens them (~/.npm/_logs, ~/.claude/debug), without
+ * those the session may write. Asked for each command, because where a link there leads can change.
+ */
+const ownWrites = (writable: readonly string[]): string[] => getDefaultWritePaths().filter(path => within(path, resolve(homedir())) &&
+  !writable.some(root => { try { return overlaps(path, root) || overlaps(canonicalPath(path), root); } catch { return false; } }));
+const literal = (path: string) => ({ path, literal: true as const });
 const active = new Map<number, () => void>();
 let init: RunnerInit | undefined;
 let policy: SandboxRuntimeConfig;
@@ -109,13 +121,17 @@ async function execute(request: Exclude<Request, { op: 'cancel' | 'shutdown' }>)
   let uses: NetworkUse[] = [];
   try {
     const reads = request.reads ?? [];
-    const filesystem = { ...policy.filesystem, allowRead: [...(policy.filesystem.allowRead ?? []), ...reads.map(path => ({ path, literal: true as const }))] };
+    const filesystem = { ...policy.filesystem, allowRead: [...(policy.filesystem.allowRead ?? []), ...reads.map(literal)],
+      denyWrite: [...policy.filesystem.denyWrite, ...ownWrites(state.paths.binds.write).map(literal)] };
+    const opened = [state.cwd, ...state.paths.binds.write, ...reads];
+    const there = new Set(opened.filter(isThere));
     const plan = await SandboxManager.wrapWithSandboxArgv(environment + `/bin/bash --noprofile --norc -c ${quote(command)}`, '/bin/bash', { filesystem, credentials: policy.credentials }, controller.signal, state.cwd);
     wrapped = true;
     if (closing || cancelled) throw new Error('Tool execution cancelled');
-    // Preparing the sandbox takes a while, and bubblewrap follows a link that took a directory's place meanwhile.
-    const moved = reads.find(path => !isRealPath(path));
-    if (moved !== undefined) throw new Error(`${moved} changed while the command was starting, so nothing ran. Try again`);
+    // SRT and bubblewrap follow a link that took the place of a directory, or of one above it. A path that was gone before
+    // SRT looked opens nothing; one that went since may be about to become a link.
+    const moved = opened.find(path => !isRealPath(path) && (there.has(path) || isThere(path)));
+    if (moved !== undefined) throw new Error(`${moved} is no longer the path this session opened: it, or a directory above it, was removed, moved or replaced by a link. Nothing ran. Try again; if this stays, the path has to be put back`);
     child = spawn(plan.argv[0]!, plan.argv.slice(1), { cwd: state.cwd, env: plan.env, detached: true, stdio: ['pipe', 'pipe', 'pipe'] });
     if (child.pid) send({ type: 'spawned', id: request.id, pid: child.pid });
     const output: Buffer[] = []; let bytes = 0;
