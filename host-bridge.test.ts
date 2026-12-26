@@ -43,10 +43,9 @@ function harness(configured: HostCommand[], roots: string[], options: { baseline
   let failed = false;
   let abortedAfterStart = false;
   const exec: HostExec = options.exec ?? (async (bin, args, execOptions) => {
-    if (execOptions.signal?.aborted) return { output: '', failed: false, aborted: true };
     calls.push({ bin, args, timeout: execOptions.timeout, path: execOptions.path, env: execOptions.env });
-    if (abortedAfterStart) return { output: 'partial', failed: false, aborted: true };
-    return { output: failed ? 'boom' : 'ok', failed };
+    if (abortedAfterStart) return { output: 'partial', exitCode: null, signal: 'SIGTERM', timedOut: false, aborted: true };
+    return { output: failed ? 'boom' : 'ok', exitCode: failed ? 3 : 0, timedOut: false, aborted: false };
   });
   let loading = true;
   const pi = {
@@ -379,7 +378,7 @@ test('a child that connects while its retry waits for approval is not started tw
     retain: () => {},
   };
   const ctx = uiContext(async () => { connect(); return '実行'; });
-  const h = harness(commands, roots, { baseline, route, ctx, exec: async (_bin, args) => { starts.push(args); return { output: '', failed: true }; } });
+  const h = harness(commands, roots, { baseline, route, ctx, exec: async (_bin, args) => { starts.push(args); return { output: '', exitCode: 1, timedOut: false, aborted: false }; } });
   const starts: string[][] = [];
   try {
     assert.equal((await h.run({ command: 'hc', operation: 'run', name: 'a', cwd: `${root}/workspace`, task: 't' })).details.status, 'failed');
@@ -407,7 +406,7 @@ test('a late connection does not overwrite names registered by another start', a
     const h = harness(commands, roots, { baseline, route, exec: async (_bin, args) => {
       spawned.push(args);
       const name = args[0] === 'read' ? args.at(-1)! : args[args.indexOf('--name') + 1]!;
-      return { output: args[0] === 'read' ? `read-${name}` : name, failed: args[0] === 'run' && name === 'a' };
+      return { output: args[0] === 'read' ? `read-${name}` : name, exitCode: args[0] === 'run' && name === 'a' ? 1 : 0, timedOut: false, aborted: false };
     } });
     const start = (name: string) => h.run({ command: 'hc', operation: 'run', name, cwd: `${root}/workspace`, task: 't' });
     let b: ReturnType<typeof start> | undefined;
@@ -444,12 +443,13 @@ test('cancellation and failing commands are reported without starting work', asy
     controller.abort();
     const cancelled = await h.run({ command: 'hc', operation: 'list' }, controller.signal);
     assert.equal(cancelled.details.status, 'cancelled');
+    assert.equal(cancelled.content[0]!.text, 'Host command cancelled before it started.');
     assert.equal(h.calls.length, 0);
 
     h.setFailed(true);
     const failed = await h.run({ command: 'hc', operation: 'list' });
     assert.equal(failed.details.status, 'failed');
-    assert.equal(failed.content[0]!.text, 'boom');
+    assert.equal(failed.content[0]!.text, 'hc list ended with exit code 3.\n\nOutput:\nboom');
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
 
@@ -479,6 +479,57 @@ test('a host command that an agent could have replaced is not started, and the r
       assert(refused.text.includes(`its path ${root}/${path} goes through ${root}/${through}, which`), refused.text);
     }
     for (const path of ['outside/hc', 'outside/safe']) assert.equal((await start(`${root}/${path}`)).status, 'complete', path);
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test('the result of a host command says how it ended and keeps what it printed', async () => {
+  const { root, roots, baseline } = setup();
+  const entries: { kind?: string; detail?: Record<string, unknown> }[] = [];
+  const records = new Records();
+  records.attach((_type, data) => { entries.push(data as typeof entries[number]); });
+  try {
+    const run = async (script: string | undefined, options: { signal?: AbortSignal; timeoutSeconds?: number } = {}) => {
+      const path = `${root}/outside/hc`;
+      if (script === undefined) rmSync(path, { force: true }); else writeFileSync(path, `#!/bin/sh\n${script}\n`, { mode: 0o755 });
+      const h = harness([{ name: 'hc', path, operations: [{ name: 'go', argv: ['x'] }] }], roots, { baseline, real: true, records });
+      const outcome = await h.run({ command: 'hc', operation: 'go', ...(options.timeoutSeconds ? { timeoutSeconds: options.timeoutSeconds } : {}) }, options.signal);
+      return [outcome.details.status, outcome.content[0]!.text, entries.at(-1)!.detail] as const;
+    };
+    assert.deepEqual(await run('echo fine'), ['complete', 'fine', { usesName: false, status: 'complete', exitCode: 0 }]);
+    assert.deepEqual(await run('echo said >&2; exit 3'), ['failed', 'hc go ended with exit code 3.\n\nOutput:\nsaid', { usesName: false, status: 'failed', exitCode: 3 }]);
+    assert.deepEqual(await run('exit 3'), ['failed', 'hc go ended with exit code 3. No output.', { usesName: false, status: 'failed', exitCode: 3 }]);
+    assert.deepEqual(await run('kill -9 $$'), ['failed', 'hc go was ended by the signal SIGKILL. No output.', { usesName: false, status: 'failed', signal: 'SIGKILL' }]);
+    // A program that handles the signal ends with a status of its own; it was the time limit all the same.
+    const late = await run("trap 'exit 0' TERM; echo begun; while :; do sleep 0.05; done", { timeoutSeconds: 1 });
+    assert.equal(late[0], 'failed');
+    assert.equal(late[1], 'hc go was stopped after its limit of 1 seconds. It, or something it started, may still be running, and what it did may have taken effect, so check before asking for it again.\n\nOutput:\nbegun');
+    assert.equal(late[2]!.status, 'timeout');
+
+    const missing = await run(undefined);
+    assert.equal(missing[0], 'failed');
+    assert.match(missing[1], /^hc go could not be started \(spawn .*ENOENT\)\. No output\.$/);
+    assert.equal(missing[2]!.status, 'error');
+
+    const controller = new AbortController();
+    const pending = run(`echo pushing; touch ${root}/begun; exec sleep 30`, { signal: controller.signal });
+    while (!existsSync(`${root}/begun`)) await new Promise(resolve => setTimeout(resolve, 10));
+    await new Promise(resolve => setTimeout(resolve, 50));
+    controller.abort();
+    assert.deepEqual((await pending).slice(0, 2), ['cancelled', 'hc go was stopped before it finished. It, or something it started, may still be running, and what it did may have taken effect, so check before asking for it again.\n\nOutput:\npushing']);
+
+    const loud = await run('exec yes');
+    assert.equal(loud[2]!.status, 'failed');
+    assert.match(loud[1], /^hc go was stopped because it printed more than 4 MiB\. It, or something .* again\.\n\nOutput:\ny\n/);
+
+    // The program is done and has left something running that holds its output open: cancelling ends the wait only.
+    const waiting = new AbortController();
+    const left = run(`echo started; sleep 5 & touch ${root}/left; exit 0`, { signal: waiting.signal, timeoutSeconds: 60 });
+    while (!existsSync(`${root}/left`)) await new Promise(resolve => setTimeout(resolve, 10));
+    await new Promise(resolve => setTimeout(resolve, 100));
+    const cancelledAt = Date.now();
+    waiting.abort();
+    assert.deepEqual((await left).slice(0, 2), ['complete', 'started']);
+    assert(Date.now() - cancelledAt < 2000, 'the cancellation ends the wait');
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
 
@@ -512,6 +563,12 @@ test('a host command finds no program that an agent could have planted on the PA
     assert.equal(absent.details.status, 'failed');
     assert.match(absent.content[0]!.text, /tool.*not found/);
     assert(absent.content[0]!.text.includes(`PATH was used without "${root}/workspace", "${root}/cache", "${root}/other", "."`), absent.content[0]!.text);
+
+    // A program that was stopped from here says nothing about what it did not find.
+    for (const stopped of [{ exitCode: null, timedOut: true }, { exitCode: null, timedOut: false, overflow: true as const }]) {
+      const cut = harness([{ name: 'hc', path: `${root}/outside/hc`, operations: [{ name: 'show', argv: [] }] }], roots, { baseline, reach, exec: async () => ({ output: '', aborted: false, ...stopped }) });
+      assert.doesNotMatch((await cut.run({ command: 'hc', operation: 'show' })).content[0]!.text, /PATH was used/);
+    }
 
     // With nothing left, a shell would look in its working directory, so the command does not start.
     process.env.PATH = planted;
@@ -1793,7 +1850,7 @@ test('the bridge issues a route token for a child it starts, keeps it out of the
     assert.equal(JSON.stringify(rebuilt).includes('/tmp/caller.sock'), false);
     // The token never appears in a tool result, even when the child's output echoes its own argv.
     const leaking = harness(commands, roots, { baseline, route, exec: async (bin, args) => {
-      return { output: `argv was ${args.join(' ')}`, failed: false };
+      return { output: `argv was ${args.join(' ')}`, exitCode: 0, timedOut: false, aborted: false };
     } });
     const leaked = await leaking.run({ command: 'hc', operation: 'run', name: 'fix', cwd: `${root}/workspace`, task: 't' });
     assert.equal(leaked.content[0]!.text.includes(token), false);
@@ -1812,7 +1869,7 @@ test('the bridge issues a route token for a child it starts, keeps it out of the
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
 
-test('an injected execution exception revokes its token instead of retaining it', async () => {
+test('a program that could not be started gives its token back, one that ran into its time limit keeps it', async () => {
   const { root, roots, baseline } = setup();
   const token = 't'.repeat(64);
   const revoked: string[] = [];
@@ -1825,10 +1882,18 @@ test('an injected execution exception revokes its token instead of retaining it'
   try {
     const h = harness(commands, roots, { baseline, route, exec: async () => { throw new Error('spawn EACCES'); } });
     const outcome = await h.run({ command: 'hc', operation: 'run', name: 'fix', cwd: `${root}/workspace`, task: 't' });
-    assert.equal(outcome.details.status, 'blocked', JSON.stringify(outcome));
-    assert.match(outcome.content[0]!.text, /spawn EACCES/);
+    assert.equal(outcome.details.status, 'failed', JSON.stringify(outcome));
+    assert.equal(outcome.content[0]!.text, 'hc run could not be started (spawn EACCES). No output.');
     assert.deepEqual(revoked, [token]);
     assert.deepEqual(retained, []);
+
+    // One that reached its time limit may have started a child, whatever status it ended with. A token in its output
+    // does not come through in part either, where the output is cut.
+    const late = harness(commands, roots, { baseline, route, exec: async () => ({ output: 'x'.repeat(31_980) + token, exitCode: 0, timedOut: true, aborted: false }) });
+    const timedOut = await late.run({ command: 'hc', operation: 'run', name: 'fix', cwd: `${root}/workspace`, task: 't' });
+    assert.equal(timedOut.details.status, 'failed');
+    assert(!timedOut.content[0]!.text.includes('ttttt'));
+    assert.deepEqual([revoked, retained], [[token], [token]]);
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
 
@@ -1906,10 +1971,10 @@ test('a token stays redacted in every later operation result and error text, a r
   const harnessWithLog = (startOutcome: 'ok' | 'fail', listError = false) => {
     const startedArgv: string[][] = [];
     const h = harness(listing, roots, { baseline, route, exec: async (bin, args) => {
-      if (args[0] === 'run') { startedArgv.push(args); return { output: startOutcome === 'fail' ? 'boom' : 'ok', failed: startOutcome === 'fail' }; }
+      if (args[0] === 'run') { startedArgv.push(args); return { output: startOutcome === 'fail' ? 'boom' : 'ok', exitCode: startOutcome === 'fail' ? 1 : 0, timedOut: false, aborted: false }; }
       if (listError) throw new Error(`cannot read the child list: ${token}`);
       // `hc list` prints the argv the children were started with, where the grants and the token travel.
-      return { output: startedArgv.map(argv => argv.join(' ')).join('\n'), failed: false };
+      return { output: startedArgv.map(argv => argv.join(' ')).join('\n'), exitCode: 0, timedOut: false, aborted: false };
     } });
     return { h, startedArgv };
   };

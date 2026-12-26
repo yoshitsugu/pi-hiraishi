@@ -37,5 +37,5 @@ export type ReasonFor<S extends RequestStatus> = S extends 'granted' ? Admission
 
 /** Why the auditor gave no judgment. A failure is never a decision. */
 export type AuditorFailure = 'error' | 'timeout' | 'malformed';
-/** How a host operation that started ended. */
+/** How a host operation or a host command ended. */
 export type RunOutcome = 'error' | 'cancelled' | 'timeout' | 'complete' | 'failed';

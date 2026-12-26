@@ -9,7 +9,7 @@ import type { DenialCount, NetworkUse } from './protocol.ts';
 import { DIALOG_DEADLINE_MS, DialogService, exact, unavailableText, type DialogQuestion, type DialogResult } from './dialogs.ts';
 import { ARG_TYPE_MEANINGS, ARG_TYPES, byName, checkArgs, DEFAULT_TIMEOUT_SECONDS, DESCRIPTION_LIMIT, dictionaryLines, digest, GIT_RUN_CONFIG, MAX_TIMEOUT_SECONDS, parseDefinition, RUN_ARG_BYTES, sameDefinition, SCRIPT_BYTES, scriptDigest, validName, type Definition, type Operation, type OperationStore } from './operations.ts';
 import type { InstructionSet } from './instructions.ts';
-import { RUN_OUTPUT_BYTES, type ScriptRun } from './host-bridge.ts';
+import { RUN_OUTPUT_BYTES, runEnding, runOutcome, type ScriptRun } from './host-bridge.ts';
 import type { RouteWorker } from './route.ts';
 import { initialControl, isStopped, stoppedSince, type Control } from './control.ts';
 import { describeRequest, targetOf, type HeldDecision, type HeldRequest } from './held.ts';
@@ -934,18 +934,14 @@ export function installRequest(pi: ExtensionAPI, options: {
                 });
               } catch (error) { note += ` This directory could not be recorded as checked (${(error as Error).message}), so the next run here is checked as a first use again.`; }
             }
-            const outcome: RunOutcome = ran.error !== undefined ? 'error' : ran.aborted ? 'cancelled' : ran.timedOut ? 'timeout' : ran.exitCode === 0 ? 'complete' : 'failed';
-            const how = outcome === 'error' ? `could not be started (${ran.error})`
-              : outcome === 'cancelled' ? 'was stopped before it finished; what it did before that may have taken effect, so check before asking for it again'
-              : outcome === 'timeout' ? `was stopped after its limit of ${reviewed.timeoutSeconds} seconds`
-              : ran.signal ? `was ended by the signal ${ran.signal}` : `ended with exit code ${ran.exitCode ?? 'none'}`;
+            const outcome = runOutcome(ran);
             const basis = instruction !== undefined
               ? options.fromParent?.()
                 ? ` The instruction it follows, typed by the user in the session that started this one: "${recordText(instruction, 300)}".`
                 : ` The user's instruction it follows: "${recordText(instruction, 300)}".`
               : ' The user allowed this one run in a dialog; that is not an instruction, and it covers no other run.';
             const output = ran.output ? `\n\nOutput${ran.truncated ? ` (the last ${RUN_OUTPUT_BYTES / 1024} KiB)` : ''}:\n${ran.output}` : '\n\nNo output.';
-            return done('granted', `${name} ran in ${cwd} and ${how}.${basis}${note}${output}`, decider, stage, decider,
+            return done('granted', `${name} ran in ${cwd} and ${runEnding(ran, reviewed.timeoutSeconds)}.${basis}${note}${output}`, decider, stage, decider,
               { outcome, ...(ran.exitCode !== null ? { exitCode: ran.exitCode } : {}), ...(ran.signal ? { signal: ran.signal } : {}), ...(instruction !== undefined ? { instruction } : {}) });
           };
 

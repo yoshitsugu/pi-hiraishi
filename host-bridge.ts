@@ -5,6 +5,7 @@ import { isAbsolute } from 'node:path';
 import { checkArgumentShapes, type ArgumentSchema } from './argument-shapes.ts';
 import type { ExtensionAPI, ExtensionToolContext, ToolInfo } from '@earendil-works/pi-coding-agent';
 import { canonicalPath, ceilingViolations, exceedsNetworkCeiling, inheritedRefusals, INHERITED_DEFINITION_LIMIT, INHERITED_LIST_LIMIT, droppedPathNote, hostPath, narrowerMode, networkRank, noHostPath, parseGrants, pathEntries, reachedAt, isLoadedFrom, within, type Ceiling, type Config, type Grants, type HostCommand, type HostOperation, type NetworkMode } from './policy.ts';
+import type { RunOutcome } from './decision.ts';
 import type { Records } from './records.ts';
 import { INSTRUCTIONS_BUDGET, newest, type InstructionSet } from './instructions.ts';
 import { initialControl, isStopped, offSince, type Control } from './control.ts';
@@ -35,9 +36,25 @@ export interface HostScope {
   /** The user's instructions this session holds: typed here at the top level, or received from its own parent. */
   instructions: InstructionSet;
 }
-export interface HostExec { (bin: string, args: string[], options: { timeout: number; cwd: string; path: string[]; env?: string[]; signal?: AbortSignal }): Promise<{ output: string; failed: boolean; aborted?: boolean }> }
-/** How one run of a host operation ended. `output` is the tail of stdout and stderr together, as they arrived. */
-export interface ScriptRun { output: string; truncated: boolean; exitCode: number | null; signal?: string; timedOut: boolean; aborted: boolean; error?: string }
+export interface HostExec { (bin: string, args: string[], options: { timeout: number; cwd: string; path: string[]; env?: string[]; signal?: AbortSignal }): Promise<HostRun> }
+/** How a program that ran on the host ended. `error` is why it could not be started; `overflow` is set when its output was cut off and it was stopped for that. */
+export interface HostRun { output: string; exitCode: number | null; signal?: string; timedOut: boolean; aborted: boolean; overflow?: true; error?: string }
+/** One run of a host operation. `output` is the tail of stdout and stderr together, as they arrived. */
+export interface ScriptRun extends HostRun { truncated: boolean }
+const HOST_OUTPUT_BYTES = 4 * 1024 * 1024;
+export const runOutcome = (ran: HostRun): RunOutcome =>
+  ran.error !== undefined ? 'error' : ran.aborted ? 'cancelled' : ran.timedOut ? 'timeout' : ran.exitCode === 0 ? 'complete' : 'failed';
+/** The words for how it ended, after the name of what ran. */
+export const runEnding = (ran: HostRun, limitSeconds: number): string => {
+  const partly = 'It, or something it started, may still be running, and what it did may have taken effect, so check before asking for it again';
+  switch (runOutcome(ran)) {
+    case 'error': return `could not be started (${ran.error})`;
+    case 'cancelled': return `was stopped before it finished. ${partly}`;
+    case 'timeout': return `was stopped after its limit of ${limitSeconds} seconds. ${partly}`;
+    default: return ran.overflow ? `was stopped because it printed more than ${HOST_OUTPUT_BYTES / 1024 / 1024} MiB. ${partly}`
+      : ran.signal ? `was ended by the signal ${ran.signal}` : `ended with exit code ${ran.exitCode ?? 'none'}`;
+  }
+};
 export interface ScriptExec { (script: string, options: { name: string; cwd: string; env: Record<string, string>; timeout: number; signal: AbortSignal }): Promise<ScriptRun> }
 export interface HostOptions {
   hiraishiPath: string;
@@ -101,7 +118,7 @@ const grantPaths = (grants: Grants | undefined): string[] => grants
 // A delegable command never has starts: the type and validateHostCommands both rule it out.
 const delegableCommands = (commands: HostCommand[]) => commands.filter(command => command.delegable === true &&
   command.operations.every(operation => operation.argv.every(arg => !arg.includes('{hiraishi}') && !arg.includes('{grants}')))).map(command => command.name);
-class Cancelled extends Error {}
+class Cancelled extends Error { constructor() { super('Host command cancelled before it started.'); } }
 // A decision about permissions: those are refusals worth recording. A malformed request is not.
 class Refused extends Error {}
 
@@ -327,12 +344,24 @@ const defaultExec: HostExec = (bin, args, options) => new Promise(resolve => {
   // A bash that the program starts with its stdin on our pipe takes that for a remote shell at shell level 1, and reads
   // the user's startup files, which can put back what this PATH leaves out.
   env.SHLVL = '1';
-  const child = execFile(bin, args, { timeout: options.timeout * 1000, cwd: options.cwd, env, signal: options.signal, maxBuffer: 4 * 1024 * 1024 },
-    (error, stdout, stderr) => resolve({
-      output: `${stdout}${stderr}`.trim(),
-      failed: !!error && !options.signal?.aborted,
-      aborted: !!options.signal?.aborted,
-    }));
+  const child = execFile(bin, args, { timeout: options.timeout * 1000, cwd: options.cwd, env, signal: options.signal, maxBuffer: HOST_OUTPUT_BYTES },
+    (error, stdout, stderr) => {
+      const overflow = error?.code === 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER';
+      const aborted = !!options.signal?.aborted && !ended();
+      resolve({
+        output: `${stdout}${stderr}`.trim(),
+        exitCode: !error ? 0 : typeof error.code === 'number' ? error.code : null,
+        ...(error?.signal ? { signal: error.signal } : {}), ...(overflow ? { overflow } : {}),
+        // Only the limits and a cancellation kill it from here. A program may then still end with a status of its own, and
+        // one that runs as another user cannot be killed, which comes back as an error of `kill`.
+        timedOut: (child.killed || error?.syscall === 'kill') && !aborted && !overflow, aborted,
+        ...(error && child.pid === undefined ? { error: error.message } : {}),
+      });
+    });
+  const ended = () => child.exitCode !== null || child.signalCode !== null;
+  // Something the program left running can hold its output open. Its result is settled by then, so a cancellation ends
+  // the wait for the rest and nothing else.
+  options.signal?.addEventListener('abort', () => { if (ended()) { child.stdout?.destroy(); child.stderr?.destroy(); } }, { once: true });
   child.stdin?.end();
 });
 
@@ -621,7 +650,7 @@ export function installHostBridge(pi: ExtensionAPI, options: HostOptions) {
     finally { running.delete(controller); also?.delete(controller); signal?.removeEventListener('abort', abort); }
   };
   const spawn = async (bin: string, argv: string[], timeout: number, cwd: string, path: string[], env: string[] | undefined, signal?: AbortSignal) => {
-    if (signal?.aborted) return { output: '', failed: false, aborted: true };
+    if (signal?.aborted) throw new Cancelled();
     // The child's argv is exactly what the template asked for: nothing is appended after it.
     return stoppedWithSession(signal, stopping => exec(bin, argv, { timeout, cwd, path, env, signal: stopping }));
   };
@@ -641,7 +670,7 @@ export function installHostBridge(pi: ExtensionAPI, options: HostOptions) {
     reachesTools: () => [],
     async execute(id, input, signal, _onUpdate, ctx) {
       if (!owns(pi.getAllTools().find(tool => tool.name === HOST_TOOL))) throw new Error('Hiraishi host bridge was replaced; execution refused');
-      if (signal?.aborted) return result('cancelled', 'Host command cancelled.');
+      if (signal?.aborted) return result('cancelled', new Cancelled().message);
       records?.enter(id, HOST_TOOL);
       try {
         const p = request(input);
@@ -672,25 +701,28 @@ export function installHostBridge(pi: ExtensionAPI, options: HostOptions) {
         }, command.starts === operation.name, () => {
           if (usesName && command.starts === operation.name && p.name) trackedChildren(command.name).add(p.name);
         });
-        let outcome: { output: string; failed: boolean; aborted?: boolean };
-        try {
-          outcome = await spawn(bin, argv, timeout, '/', path.kept, command.env, signal);
-        } catch (error) {
-          if (issued) options.route?.revoke(issued.token);
-          throw error;
-        }
-        // A failed or cancelled launch keeps its token because startup may have begun even when the outcome is uncertain, so a late child can still connect.
-        if (issued && (outcome.failed || outcome.aborted)) options.route?.retain(issued.token);
-        // A use of a registered operation is recorded with how it ended; a program that does not exist shows as failed.
-        records?.grant('host-command', `${command.name} ${operation.name}`, { usesName, status: outcome.aborted ? 'cancelled' : outcome.failed ? 'failed' : 'complete' });
+        const ran = await spawn(bin, argv, timeout, '/', path.kept, command.env, signal).catch((error: Error): HostRun => {
+          if (error instanceof Cancelled) { if (issued) options.route?.revoke(issued.token); throw error; }
+          return { output: '', exitCode: null, timedOut: false, aborted: false, error: error.message };
+        });
+        const outcome = runOutcome(ran);
+        // Nothing started uses the token of a program that did not start. Any other launch that did not complete keeps it,
+        // because startup may have begun, so a late child can still connect.
+        if (issued && outcome === 'error') options.route?.revoke(issued.token);
+        else if (issued && outcome !== 'complete') options.route?.retain(issued.token);
+        // A use of a registered operation is recorded with how it ended; a program that could not be started shows as error.
+        records?.grant('host-command', `${command.name} ${operation.name}`, { usesName, status: outcome, ...(ran.exitCode !== null ? { exitCode: ran.exitCode } : {}), ...(ran.signal ? { signal: ran.signal } : {}) });
         // Redact before clipping: a child's output can echo its argv, token included, from any operation.
-        const text = redact(outcome.output || `${command.name} ${operation.name} finished without output.`);
-        if (outcome.aborted) return result('cancelled', 'Host command cancelled.');
-        if (outcome.failed) return result('failed', clip(text) + (path.dropped.length ? `\n[Hiraishi: ${redact(droppedPathNote(path.dropped))}]` : ''));
+        const output = clip(redact(ran.output));
+        if (outcome !== 'complete') {
+          const note = outcome === 'failed' && !ran.overflow && path.dropped.length ? `\n[Hiraishi: ${redact(droppedPathNote(path.dropped))}]` : '';
+          return result(outcome === 'cancelled' ? 'cancelled' : 'failed',
+            `${command.name} ${operation.name} ${redact(runEnding(ran, timeout))}.${output ? `\n\nOutput:\n${output}` : ' No output.'}${note}`);
+        }
         if (usesName && command.starts === operation.name && p.name) trackedChildren(command.name).add(p.name);
-        return result('complete', clip(text));
+        return result('complete', output || `${command.name} ${operation.name} finished without output.`);
       } catch (error) {
-        const message = redact(error instanceof Cancelled ? 'Host command cancelled.' : String((error as Error).message)).slice(0, 4000);
+        const message = redact(String((error as Error).message)).slice(0, 4000);
         // A decision about permissions is a refusal; a malformed request is not.
         if (!(error instanceof Cancelled) && !signal?.aborted && error instanceof Refused)
           records?.denial('host-command', `${fieldOf(input, 'command')} ${fieldOf(input, 'operation')}`.trim(), message);

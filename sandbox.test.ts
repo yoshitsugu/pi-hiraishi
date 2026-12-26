@@ -1903,7 +1903,7 @@ integration('host and subagent children reach the same real home grant through t
       try {
         await child.start();
         const result = await shellIn(child, 'printf "%s\\n" "$HOME"; cat "$HOME/.local/share/mise/bin/mise"');
-        return { output: result.output, failed: result.code !== 0 };
+        return { output: result.output, exitCode: result.code, timedOut: false, aborted: false };
       } finally { await child.stop(); }
     },
   });
