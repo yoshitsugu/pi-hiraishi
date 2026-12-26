@@ -961,6 +961,13 @@ export interface ReadQuery {
 // SRT mounts these itself, so a grant could open nothing there; through a host /proc another process's files would be in reach.
 const kernelDirectories = ['/proc', '/sys', '/dev'];
 /**
+ * Whether a directory inside `readOnly` is, or holds, an entry that appeared beside a writable root since the sandbox
+ * started. Such an entry is still closed, and a grant opens it. What cannot be listed now holds none.
+ */
+const holdsUnopened = ({ path, writable, opened }: ReadQuery): boolean => {
+  try { return readBinds([path], writable).some(entry => !opened.some(root => within(entry, root))); } catch { return false; }
+};
+/**
  * The one place a directory is judged. Asking, answering a dialog, deciding a held request and starting a command all come
  * here, so a path that was swapped or hidden since the last time is refused again.
  */
@@ -974,10 +981,9 @@ export function readVerdict(query: ReadQuery): ReadVerdict {
   if (readRootError(path, agentDirs) || kernelDirectories.some(root => within(path, root)) ||
       query.privatePaths.some(secret => overlaps(path, canonicalPath(secret))) ||
       hiddenPaths(config, agentDirs, query.configPath).some(hidden => within(path, hidden) || within(path, canonicalPath(hidden)))) return refuse('read-protected');
-  // An entry that appeared beside a writable root since the start is inside `readOnly` and still closed: a grant opens it.
+  if ([query.cwd, ...config.readWrite, ...systemReadPaths].some(root => within(path, root))) return { allow: true, by: 'readable' };
   const configured = config.readOnly.some(root => within(path, root));
-  const closed = configured && grantBinds([path], query.writable)?.some(entry => !query.opened.some(root => within(entry, root)));
-  if ([query.cwd, ...config.readWrite, ...systemReadPaths].some(root => within(path, root)) || configured && !closed) return { allow: true, by: 'readable' };
+  if (configured && !holdsUnopened(query)) return { allow: true, by: 'readable' };
   const inForce = query.grants.filter(grant => grant.expiresAt > query.now);
   const covering = inForce.filter(grant => within(path, grant.path));
   if (covering.length) return { allow: true, by: 'readable', expiresAt: Math.max(...covering.map(grant => grant.expiresAt)) };

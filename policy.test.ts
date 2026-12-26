@@ -1069,6 +1069,14 @@ test('the grants of one command open real directories only, and a wide one never
     assert.deepEqual(readVerdict({ ...configured, path: `${root}/tree/lib` }), { allow: true, by: 'readable' });
     for (const path of ['tree/other', 'tree']) assert.deepEqual(readVerdict({ ...configured, path: `${root}/${path}` }), { allow: true, by: 'path-ceiling' }, path);
     assert.deepEqual(readVerdict({ ...configured, opened: [`${root}/tree/lib`, `${root}/tree/other`], path: `${root}/tree` }), { allow: true, by: 'readable' });
+    mkdirSync(`${root}/tree/lib/sub`);
+    assert.deepEqual(readVerdict({ ...configured, path: `${root}/tree/lib/sub` }), { allow: true, by: 'readable' }, 'below an entry that is open');
+    // With too many entries for a grant, the answer says so only while something in it is closed.
+    const wide = { ...configured, config: validateConfig({ readOnly: [`${root}/wide`] }), path: `${root}/wide` };
+    writeFileSync(`${root}/wide/one-more`, '');
+    assert.deepEqual(readVerdict(wide), { allow: false, code: 'read-too-wide' });
+    assert.deepEqual(readVerdict({ ...wide, opened: readBinds([`${root}/wide`], query.writable) }), { allow: true, by: 'readable' });
+    rmSync(`${root}/wide/one-more`);
     // Credentials kept elsewhere behind a link are credentials there too.
     const previousHome = process.env.HOME;
     process.env.HOME = `${root}/home`;
