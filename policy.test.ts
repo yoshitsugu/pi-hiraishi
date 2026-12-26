@@ -112,6 +112,7 @@ test('readOnly grants are listed for each command around and inside the writable
     const { binds } = sandboxPaths({ cwd: `${grant}/project/nested`, temp: `${root}/session/temp`, home: `${root}/session/home`, configPath: `${root}/config`, runtimeRoot: '/opt/hiraishi', srtRoot: '/usr/lib/srt', config });
     assert.deepEqual(binds.read.filter(path => path.startsWith(`${root}/`)), binds.write, 'the session itself opens only what it can write');
     assert.deepEqual(readBinds(config.readOnly, binds.write), [`${grant}/cache/other`, `${grant}/project/other`, `${grant}/read-only`, `${root}/outside`]);
+    mkdirSync(`${grant}/project/nested/deep`);
     // Everything in a writable root is readable, and what is there now may be a link later.
     assert.deepEqual(readBinds([`${grant}/project/nested`, `${grant}/project/nested/deep`], binds.write), []);
     // What appears later is listed, and what became a link is not.
