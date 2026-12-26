@@ -1,0 +1,254 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
+import { addHeld, emptyHeld, HELD_LIMIT, HeldRequests, parseHeldDecision, parseHeldRequest, removeHeld, type HeldDecision, type HeldPeer, type HeldRequest } from './held.ts';
+import { Records } from './records.ts';
+import { connectRoute, ROUTE_VERSION, RouteServer, type RouteConnection } from './route.ts';
+import { connect as connectSocket } from 'node:net';
+import { once } from 'node:events';
+
+const asked = (host = 'upload.invalid', effect: 'get' | 'send' = 'send', reason = 'post it'): HeldRequest => ({ effect, host, minutes: 60, reason });
+const waitFor = async (predicate: () => boolean, message: string) => {
+  for (let attempt = 0; attempt < 300 && !predicate(); attempt++) await new Promise(resolve => setTimeout(resolve, 10));
+  assert(predicate(), message);
+};
+
+/** One session's held requests. `outcome` is what running the rules says; `decided` lists what was run. */
+function held(options: { worker?: boolean; toParent?: () => RouteConnection | undefined; server?: () => RouteServer } = {}) {
+  const entries: any[] = [];
+  const records = new Records();
+  records.attach((_type, data) => entries.push(data));
+  const state = { outcome: { outcome: 'granted' } as HeldDecision, onDecide: () => {}, decided: [] as [HeldRequest, boolean][], notices: [] as string[], entries, changes: 0 };
+  const requests: HeldRequests = new HeldRequests({
+    records, worker: () => options.worker ?? false, toParent: options.toParent ?? (() => undefined),
+    toWorker: (peer, id, allow) => options.server?.().decide(peer, id, allow),
+    decide: (request, allow) => { state.decided.push([request, allow]); state.onDecide(); return allow ? state.outcome : { outcome: 'denied' }; },
+    redact: text => options.server?.().redact(text) ?? text,
+    notify: text => { state.notices.push(text); }, changed: () => { state.changes++; },
+  });
+  return Object.assign(state, { requests });
+}
+const outcomes = (entries: any[]) => entries.filter(entry => entry.kind === 'held').map(entry => entry.outcome);
+
+test('a number is never used twice, whatever left the list', () => {
+  const row = (host: string) => ({ id: randomUUID(), at: 0, request: asked(host) });
+  let list = addHeld(addHeld(emptyHeld, row('a.invalid')), row('b.invalid'));
+  assert.deepEqual(list.rows.map(entry => entry.number), [1, 2]);
+  list = addHeld(removeHeld(list, () => true), row('c.invalid'));
+  assert.deepEqual(list.rows.map(entry => entry.number), [3]);
+});
+
+test('a held request is announced, listed with its number, and leaves the list when it is decided', () => {
+  const h = held();
+  assert.deepEqual(h.requests.lines(), []);
+  assert.equal(h.requests.hold(asked('upload.invalid', 'send', 'line one\nline two\u202e')), true);
+  assert.equal(h.requests.count, 1);
+  assert.deepEqual(h.notices, ['Hiraishi: 時間切れの要求を保留にしました。1: send https://upload.invalid/(60分)。許可: /hiraishi allow 1、拒否: /hiraishi deny 1']);
+  assert.deepEqual(h.requests.lines(Date.now() + 5 * 60_000 + 1000), ['保留: 1 件(許可: /hiraishi allow <番号>、拒否: /hiraishi deny <番号>)',
+    '- 1: send https://upload.invalid/(60分)、5分前、理由: line one line two']);
+  assert.equal(h.requests.answer('1', true), undefined);
+  assert.deepEqual(h.decided, [[asked('upload.invalid', 'send', 'line one line two'), true]]);
+  assert.match(h.notices.at(-1)!, /保留 1 を許可しました/);
+  assert.equal(h.requests.count, 0);
+  assert.deepEqual(outcomes(h.entries), ['held', 'granted']);
+  assert.equal(new Set(h.entries.map(entry => entry.id)).size, 1);
+  assert.match(h.requests.answer('1', true)!, /今は保留がありません/, 'a decided number decides nothing again');
+  assert.equal(h.decided.length, 1);
+});
+
+test('an answer that cannot take effect yet keeps the request, and the rules end it', () => {
+  const h = held();
+  h.requests.hold(asked());
+  for (const outcome of ['stopped', 'not-ready'] as const) {
+    h.outcome = { outcome };
+    assert.equal(h.requests.answer('1', true), undefined);
+    assert.match(h.notices.at(-1)!, /保留 1 は残っています/, outcome);
+    assert.equal(h.requests.count, 1, outcome);
+  }
+  h.outcome = { outcome: 'rules', code: 'deny-list' };
+  h.requests.answer('1', true);
+  assert.match(h.notices.at(-1)!, /許可できません.*deny-list/);
+  assert.equal(h.requests.count, 0);
+  h.requests.hold(asked());
+  h.requests.answer('2', false);
+  assert.match(h.notices.at(-1)!, /保留 2 を拒否しました.*への送信/);
+  assert.deepEqual(outcomes(h.entries), ['held', 'rules', 'held', 'denied']);
+});
+
+test('only a number of the list decides, and the message names the numbers that are there', () => {
+  const h = held();
+  h.requests.hold(asked('a.invalid'));
+  h.requests.hold(asked('b.invalid'));
+  for (const argument of ['', '3', '0', '-1', '1 2', '1.0', 'a.invalid', '１']) assert.match(h.requests.answer(argument, true)!, /番号を指定してください: \/hiraishi allow <番号>\(今の保留: 1、2\)/, argument);
+  assert.equal(h.decided.length, 0);
+});
+
+test('asking for the same effect again replaces the request under a new number', () => {
+  const h = held();
+  h.requests.hold(asked('a.invalid'));
+  h.requests.hold({ ...asked('a.invalid'), minutes: 5 });
+  h.requests.hold(asked('a.invalid', 'get'));
+  assert.match(h.requests.answer('1', true)!, /今の保留: 2、3/);
+  assert.equal(h.decided.length, 0);
+});
+
+test('a decision made another way takes the request back, and no wider', () => {
+  const cases: [effect: 'get' | 'send', granted: boolean, left: string[]][] = [
+    ['get', true, ['send']], ['send', true, []], ['get', false, []], ['send', false, ['get']],
+  ];
+  for (const [effect, granted, left] of cases) {
+    const h = held();
+    h.requests.hold(asked('a.invalid', 'get'));
+    h.requests.hold(asked('a.invalid', 'send'));
+    h.requests.hold(asked('other.invalid', 'send'));
+    h.requests.settle(effect, 'a.invalid', granted);
+    const kept = h.requests.lines().slice(1).filter(line => line.includes('a.invalid')).map(line => /(get|send) https/.exec(line)![1]);
+    assert.deepEqual(kept, left, `${effect} ${granted}`);
+    assert.equal(h.requests.count, left.length + 1, 'another destination is untouched');
+  }
+});
+
+test('a request that settles others while it is decided is still the one reported', () => {
+  const h = held();
+  h.requests.hold(asked('a.invalid', 'get'));
+  h.requests.hold(asked('a.invalid', 'send'));
+  h.onDecide = () => h.requests.settle('send', 'a.invalid', true);
+  h.requests.answer('2', true);
+  assert.equal(h.requests.count, 0);
+  assert.deepEqual(outcomes(h.entries), ['held', 'held', 'dropped', 'granted']);
+});
+
+test('a session holds only so many requests, and the one after them ends as refused', () => {
+  const h = held();
+  for (let index = 0; index < HELD_LIMIT; index++) assert.equal(h.requests.hold(asked(`h${index}.invalid`)), true);
+  assert.equal(h.requests.hold(asked('more.invalid')), false);
+  assert.equal(h.requests.hold(asked('h0.invalid')), true, 'one of them asked again takes its own place');
+  assert.equal(h.requests.count, HELD_LIMIT);
+});
+
+test('a line from the route is read only in the exact shape', () => {
+  assert.deepEqual(parseHeldRequest(asked()), asked());
+  for (const change of [{ effect: 'define' }, { host: 'UPLOAD.invalid' }, { host: '127.0.0.1' }, { host: 1 }, { minutes: 0 }, { minutes: 121 }, { minutes: Infinity }, { reason: 'x'.repeat(302) }, { reason: undefined }, { extra: 1 }])
+    assert.equal(parseHeldRequest({ ...asked(), ...change }), undefined, JSON.stringify(change));
+  assert.deepEqual(parseHeldDecision({ outcome: 'rules', code: 'deny-list' }), { outcome: 'rules', code: 'deny-list' });
+  for (const value of [undefined, { outcome: 'rules' }, { outcome: 'rules', code: 'toString' }, { outcome: 'granted', code: 'deny-list' }, { outcome: 'allow' }, { outcome: 'granted', extra: 1 }])
+    assert.equal(parseHeldDecision(value), undefined, JSON.stringify(value));
+});
+
+/** A parent and one worker on a real route. */
+async function pair() {
+  let connection: RouteConnection | undefined;
+  let disconnected = false;
+  const server: RouteServer = new RouteServer({
+    onHold: (peer, id, request) => parent.requests.receive(peer, id, request),
+    onRelease: (peer, id) => parent.requests.released(peer, id),
+    onDecided: (peer, id, decision) => parent.requests.decided(peer, id, decision),
+    onDisconnect: (_name, peer) => { if (peer) parent.requests.removePeer(peer); },
+  });
+  const parent = held({ server: () => server });
+  const worker = held({ worker: true, toParent: () => connection });
+  server.setState({ off: false, stops: 0, pending: false, instructions: { items: [], omitted: 0 }, hasUI: true });
+  const address = (await server.issue('fix', '/work'))!;
+  const opened = await connectRoute(address, {
+    onState: () => {}, onDecide: (id, allow) => worker.requests.receiveAnswer(id, allow), onDisconnect: () => { disconnected = true; },
+  });
+  assert(opened);
+  connection = opened.connection;
+  return { parent, worker, server, token: address.token, connection, disconnected: () => disconnected, close: () => { connection!.close(); server.close(); } };
+}
+
+test('a worker request is listed and decided by the parent, while the worker runs the rules', async () => {
+  const h = await pair();
+  try {
+    assert.equal(h.worker.requests.hold(asked('upload.invalid', 'send', `token ${h.token}`)), true);
+    await waitFor(() => h.parent.requests.count === 1, 'the parent lists it');
+    assert.deepEqual(h.worker.notices, [], 'the worker shows no notice of its own');
+    assert.match(h.parent.notices[0]!, /1: send https:\/\/upload\.invalid\/\(60分、作業者 fix\)/);
+    assert(!h.parent.requests.lines().join('\n').includes(h.token), 'a token never reaches the screen');
+    assert.match(h.worker.requests.lines()[0]!, /保留: 1 件\(親の画面で決める\)/);
+
+    assert.match(h.worker.requests.answer('1', true)!, /親の画面で決めてください/);
+    assert.equal(h.worker.decided.length, 0, 'whatever types into the worker decides nothing');
+    assert.equal(h.worker.entries.at(-1)!.kind, 'denial');
+
+    h.worker.outcome = { outcome: 'stopped' };
+    assert.equal(h.parent.requests.answer('1', true), undefined);
+    assert.match(h.parent.requests.answer('1', true)!, /返事を待っています/);
+    await waitFor(() => h.parent.notices.length === 2, 'the reply');
+    assert.match(h.parent.notices[1]!, /残っています。親と作業者の両方で \/hiraishi on/);
+
+    h.worker.outcome = { outcome: 'granted' };
+    h.parent.requests.answer('1', true);
+    await waitFor(() => h.parent.requests.count === 0, 'the row is gone');
+    assert.equal(h.worker.requests.count, 0);
+    assert.equal(h.parent.decided.length, 0, 'the parent runs no rule for a worker');
+    assert.deepEqual(h.worker.decided.map(([, allow]) => allow), [true, true]);
+    const ids = (entries: any[]) => [...new Set(entries.filter(entry => entry.kind === 'held').map(entry => entry.id))];
+    assert.deepEqual(ids(h.parent.entries), ids(h.worker.entries));
+    assert.deepEqual(outcomes(h.parent.entries), ['held', 'granted']);
+    assert(h.parent.entries.filter(entry => entry.kind === 'held').every(entry => entry.worker === 'fix'));
+    assert.equal(h.disconnected(), false);
+  } finally { h.close(); }
+});
+
+test('a worker that takes its request back while the answer is on its way decides nothing', async () => {
+  const h = await pair();
+  try {
+    h.worker.requests.hold(asked());
+    await waitFor(() => h.parent.requests.count === 1, 'the parent lists it');
+    // Both sides write before either reads: the answer and the withdrawal cross on the wire.
+    h.parent.requests.answer('1', true);
+    h.worker.requests.settle('send', 'upload.invalid', true);
+    await waitFor(() => h.parent.requests.count === 0, 'the row is gone');
+    assert.match(h.parent.notices.at(-1)!, /先に取り下げました/);
+    h.worker.requests.hold(asked('next.invalid'));
+    await waitFor(() => h.parent.requests.count === 1, 'the route still works');
+    assert.equal(h.worker.decided.length, 0);
+    assert.equal(h.disconnected(), false);
+  } finally { h.close(); }
+});
+
+test('the requests of a worker end with its connection', async () => {
+  const h = await pair();
+  try {
+    h.parent.requests.hold(asked('own.invalid'));
+    h.worker.requests.hold(asked());
+    await waitFor(() => h.parent.requests.count === 2, 'the parent lists both');
+    h.connection.close();
+    await waitFor(() => h.parent.requests.count === 1, 'the worker row is gone');
+    assert.match(h.parent.notices.at(-1)!, /作業者 fix との接続が切れたので、保留 2 は消えました/);
+    assert.match(h.parent.requests.lines()[1]!, /own\.invalid/, "the parent's own request stays");
+    assert.equal(h.worker.requests.hold(asked('late.invalid')), false, 'a request that cannot be handed over is not held');
+    assert.equal(h.worker.requests.count, 1);
+  } finally { h.close(); }
+});
+
+test('a held line out of shape or out of order ends only that connection', async () => {
+  const id = randomUUID();
+  const hold = { type: 'hold', id, request: asked() };
+  const decided = { type: 'decided', id, decision: { outcome: 'granted' } };
+  const cases: Record<string, unknown[]> = {
+    'a request with an unknown field': [{ ...hold, extra: 1 }],
+    'an id that is not a UUID': [{ ...hold, id: '1' }],
+    'an effect that is never held': [{ ...hold, request: { ...asked(), effect: 'run' } }],
+    'the same id twice': [hold, hold],
+    'more than the limit': Array.from({ length: HELD_LIMIT + 1 }, (_, index) => ({ type: 'hold', id: randomUUID(), request: asked(`h${index}.invalid`) })),
+    'a release of nothing': [{ type: 'release', id }],
+    'a decision nobody asked for': [hold, decided],
+  };
+  const peers: HeldPeer[] = [];
+  const server = new RouteServer({ onHold: peer => peers.push(peer) });
+  try {
+    for (const [name, lines] of Object.entries(cases)) {
+      const address = (await server.issue(name, '/'))!;
+      const socket = connectSocket(address.socket);
+      socket.on('error', () => {});
+      const closed = once(socket, 'close');
+      socket.write(`${[{ type: 'hello', v: ROUTE_VERSION, token: address.token }, ...lines].map(line => JSON.stringify(line)).join('\n')}\n`);
+      socket.resume();
+      const timer = setTimeout(() => assert.fail(`${name}: the connection stayed open`), 2000);
+      await closed;
+      clearTimeout(timer);
+    }
+  } finally { server.close(); }
+});

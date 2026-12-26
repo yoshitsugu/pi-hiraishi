@@ -9,6 +9,7 @@ import {
   DIALOG_LINE_BYTES, DIALOG_CHOICE_CHARACTERS, DIALOG_PENDING_LIMIT, dialogView, dialogQuestionError, keysOnly, object, type DialogEvents, type DialogQuestion, type DialogResult,
   type PendingDialog, type RemoteDialog,
 } from './dialogs.ts';
+import { HELD_LIMIT, parseHeldDecision, parseHeldRequest, settled, type HeldDecision, type HeldRequest } from './held.ts';
 
 /** One line is at most 256 KiB on both sides; a line that grows past it ends the connection. */
 export const ROUTE_LINE_BYTES = DIALOG_LINE_BYTES;
@@ -34,7 +35,10 @@ export interface RouteState { off: boolean; stops: number; pending: boolean; ins
 export interface RouteAddress { socket: string; token: string }
 
 export interface RouteWorker { name: string; status: 'unconnected' | 'connected' | 'disconnected' }
-interface Connection { answered: Set<string>; failed: boolean; name: string; offStops: number; peer: RemoteDialog['peer']; pending: Set<string> }
+interface Connection { answered: Set<string>; failed: boolean; name: string; offStops: number; peer: RemoteDialog['peer']; pending: Set<string>;
+  /** The requests this worker holds here, and whether the user's answer to one is on its way. */
+  held: Map<string, { answered: boolean }>;
+}
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 function parseAsk(value: unknown): { id: string; question: DialogQuestion } | undefined {
@@ -48,6 +52,8 @@ function parseCancel(value: unknown): { id: string; reason: 'deadline' | 'cancel
       value.reason !== 'deadline' && value.reason !== 'cancelled') return undefined;
   return { id: value.id, reason: value.reason };
 }
+const heldId = (value: Record<string, unknown>, keys: readonly string[]): string | undefined =>
+  keysOnly(value, ['type', 'id', ...keys]) && typeof value.id === 'string' && UUID.test(value.id) ? value.id : undefined;
 // Lines are split on the byte 0x0a, which never appears inside a multi-byte UTF-8 character, so buffering bytes and
 // decoding one whole line at a time keeps a character that arrives split across receives intact.
 class LineBuffer {
@@ -89,12 +95,15 @@ export interface RouteServerEvents {
   onSendFailed?: (name: string) => void;
   onAsk?: (dialog: RemoteDialog) => void;
   onCancel?: (peer: RemoteDialog['peer'], id: string, reason: 'deadline' | 'cancelled' | 'unavailable') => void;
+  onHold?: (peer: RemoteDialog['peer'], id: string, request: HeldRequest) => void;
+  onRelease?: (peer: RemoteDialog['peer'], id: string) => void;
+  onDecided?: (peer: RemoteDialog['peer'], id: string, decision: HeldDecision) => void;
 }
 
 /**
  * The parent side of the route: one Unix socket in a 0700 directory under the temporary directory, one token per
- * child. Nothing here decides anything about permissions; it carries the parent's off, instructions and dialog relay
- * to the children this session started, and nothing else travels on it.
+ * child. Nothing here decides anything about permissions; it carries the parent's off, instructions, dialog relay and
+ * answers to held requests to the children this session started, and nothing else travels on it.
  */
 export class RouteServer {
   private server: Server | undefined;
@@ -303,6 +312,46 @@ export class RouteServer {
     return handle;
   }
 
+  /** One line about a held request. False when it breaks the shape or the order, which ends the connection. */
+  private receiveHeld(connection: Connection, message: Record<string, unknown>): boolean {
+    const { held, peer } = connection;
+    if (message.type === 'hold') {
+      const id = heldId(message, ['request']);
+      const request = parseHeldRequest(message.request);
+      if (id === undefined || !request || held.has(id) || held.size >= HELD_LIMIT) return false;
+      held.set(id, { answered: false });
+      this.events.onHold?.(peer, id, request);
+      return true;
+    }
+    if (message.type === 'release') {
+      const id = heldId(message, []);
+      if (id === undefined || !held.delete(id)) return false;
+      this.events.onRelease?.(peer, id);
+      return true;
+    }
+    if (message.type === 'decided') {
+      const id = heldId(message, ['decision']);
+      const row = id === undefined ? undefined : held.get(id);
+      const decision = parseHeldDecision(message.decision);
+      if (!row?.answered || !decision) return false;
+      if (settled(decision)) held.delete(id!);
+      else row.answered = false;
+      this.events.onDecided?.(peer, id!, decision);
+      return true;
+    }
+    return false;
+  }
+
+  /** Send the user's answer to the worker that holds the request; that worker runs the rules and replies. */
+  decide(peer: object, id: string, allow: boolean): void {
+    for (const [socket, connection] of this.connections) {
+      const row = connection.peer === peer ? connection.held.get(id) : undefined;
+      if (!row || row.answered) continue;
+      row.answered = true;
+      try { socket.write(`${JSON.stringify({ type: 'decide', id, allow })}\n`); } catch { socket.destroy(); }
+    }
+  }
+
   private accept(socket: Socket): void {
     socket.unref();
     const lines = new LineBuffer();
@@ -338,6 +387,7 @@ export class RouteServer {
             this.events.onCancel?.(connection.peer, cancelled.id, cancelled.reason);
             continue;
           }
+          if (object(message) && this.receiveHeld(connection, message)) continue;
           socket.destroy();
           return;
         }
@@ -353,7 +403,7 @@ export class RouteServer {
         row.socket = socket;
         clearTimeout(timer);
         const connection: Connection = {
-          name: row.name, offStops: -1, peer: { name: row.name, cwd: row.cwd }, failed: false, answered: new Set(), pending: new Set(),
+          name: row.name, offStops: -1, peer: { name: row.name, cwd: row.cwd }, failed: false, answered: new Set(), pending: new Set(), held: new Map(),
         };
         this.connections.set(socket, connection);
         row.onConnected?.();
@@ -381,12 +431,18 @@ export class RouteServer {
 
 export interface RouteClientEvents {
   onState: (state: RouteState) => void;
+  /** The user's answer to a request this session handed over with `hold`. */
+  onDecide?: (id: string, allow: boolean) => void;
   onDisconnect: () => void;
 }
 
 export interface RouteConnection {
   close(): void;
   ask(question: DialogQuestion, events: DialogEvents): PendingDialog;
+  /** Hand over a request for the user to decide later. False when the connection is gone. */
+  hold(id: string, request: HeldRequest): boolean;
+  release(id: string): void;
+  decided(id: string, decision: HeldDecision): void;
 }
 interface PendingRouteDialog {
   question: DialogQuestion;
@@ -435,8 +491,15 @@ export function connectRoute(address: RouteAddress, events: RouteClientEvents): 
         for (const row of pending.values()) row.resolve({ kind: 'unavailable', reason: 'route' });
         pending.clear();
       };
+      const send = (message: Record<string, unknown>): boolean => {
+        if (next.destroyed) return false;
+        try { next.write(`${JSON.stringify(message)}\n`); return true; } catch { return false; }
+      };
       const connection: RouteConnection = {
         close: () => next.destroy(),
+        hold: (id, request) => send({ type: 'hold', id, request }),
+        release: id => { send({ type: 'release', id }); },
+        decided: (id, decision) => { send({ type: 'decided', id, decision }); },
         ask: (question, dialogEvents) => {
           const id = randomUUID();
           let resolveDialog!: (result: DialogResult) => void;
@@ -528,6 +591,12 @@ export function connectRoute(address: RouteAddress, events: RouteClientEvents): 
         if (object(message) && message.type === 'state') {
           try { events.onState(parseState(message)); }
           catch { return false; }
+          return true;
+        }
+        if (object(message) && message.type === 'decide') {
+          const id = heldId(message, ['allow']);
+          if (id === undefined || typeof message.allow !== 'boolean') return false;
+          events.onDecide?.(id, message.allow);
           return true;
         }
         return dialogMessage(message);

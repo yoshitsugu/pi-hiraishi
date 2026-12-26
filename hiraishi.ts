@@ -20,6 +20,7 @@ import { Records } from './records.ts';
 import { INSTRUCTION_ENTRY, InstructionCapture, newest, onBranch, recordedInProcess, type InstructionSet } from './instructions.ts';
 import { connectRoute, RouteServer, type RouteConnection, type RouteState } from './route.ts';
 import { DialogService } from './dialogs.ts';
+import { HeldRequests } from './held.ts';
 
 // The session log is where the judgment record lives, so a log the sandbox could rewrite has to end the session.
 class SessionLogError extends Error {}
@@ -157,6 +158,16 @@ export default function hiraishi(pi: ExtensionAPI) {
   const dialogs = new DialogService({
     records, worker: () => worker, relay: () => routeClient, canRelay: () => routeStatus === 'connected' && parentHasUI,
   });
+  // The screen of the running session: a request can be held and decided outside any call of this session.
+  let screen: ExtensionContext | undefined;
+  const held = new HeldRequests({
+    records, worker: () => worker, toParent: () => routeClient,
+    toWorker: (peer, id, allow) => routeServer?.decide(peer, id, allow),
+    decide: (asked, allow) => session && !moving ? request.decideHeld(session, asked, allow) : { outcome: 'not-ready' },
+    redact: text => routeServer?.redact(text) ?? text,
+    notify: text => screen?.ui.notify(text, 'info'),
+    changed: () => { if (screen) display(screen); },
+  });
   const sourcePath = fileURLToPath(import.meta.url);
   const schemas = new Map<string, object>();
   const owns = (name: string) => {
@@ -173,7 +184,7 @@ export default function hiraishi(pi: ExtensionAPI) {
     return currentSession(ctx);
   };
   const display = (ctx: ExtensionContext) => {
-    ctx.ui.setStatus('hiraishi', session?.status === 'ready' ? `🛡️[sandbox:on,network:${session.mode}${session.ceilingMode !== session.mode ? `/max:${session.ceilingMode}` : ''}]` : `🛡️[sandbox:${session?.status ?? 'unavailable'},network:unavailable]`);
+    ctx.ui.setStatus('hiraishi', session?.status === 'ready' ? `🛡️[sandbox:on,network:${session.mode}${session.ceilingMode !== session.mode ? `/max:${session.ceilingMode}` : ''}${held.count ? `,held:${held.count}` : ''}]` : `🛡️[sandbox:${session?.status ?? 'unavailable'},network:unavailable]`);
   };
   // The state the children are sent whole on every change, assembled in one place. issueRoute uses sendState directly:
   // an exception aborts the child start before a token exists, while a failed delivery only warns.
@@ -210,6 +221,7 @@ export default function hiraishi(pi: ExtensionAPI) {
   const closeRoute = () => {
     routeClient?.close();
     routeServer?.close();
+    held.clear();
     routeClient = undefined;
     routeServer = undefined;
     routeStatus = undefined;
@@ -226,10 +238,13 @@ export default function hiraishi(pi: ExtensionAPI) {
     if (routeEnded) throw new Error('Hiraishi: this session has ended, so no child is started');
     const server = routeServer ??= new RouteServer({
       onConnect: child => records.grant('route-connect', child),
-      onDisconnect: (child, peer) => { records.grant('route-disconnect', child); if (peer) dialogs.removePeer(peer); },
+      onDisconnect: (child, peer) => { records.grant('route-disconnect', child); if (peer) { dialogs.removePeer(peer); held.removePeer(peer); } },
       onOffSent: child => records.grant('route-off-sent', child),
       onAsk: dialog => dialogs.receive(dialog),
       onCancel: (peer, id, reason) => dialogs.cancelRemote(peer, id, reason),
+      onHold: (peer, id, asked) => held.receive(peer, id, asked),
+      onRelease: (peer, id) => held.released(peer, id),
+      onDecided: (peer, id, decision) => held.decided(peer, id, decision),
       onSendFailed: child => {
         records.grant('route-send-failed', child);
         try { routeWarning(ctx, `Hiraishi: 作業者 ${child} との接続が切れ、状態を送れませんでした。作業者がまだ動いているなら、その作業者が /new か /reload でつなぎ直すまで、off も後からの指示も届きません。止めるには、その作業者の画面で /hiraishi off を打つか、作業者を終了してください。`); } catch {}
@@ -254,7 +269,7 @@ export default function hiraishi(pi: ExtensionAPI) {
   };
   pi.registerFlag('hiraishi-grants', {
     type: 'string',
-    description: `JSON session permissions granted by the caller, e.g. '{"networkMode":"http-get","maxNetworkMode":"http-get","readOnly":["/docs"],"replace":{"readOnly":["/docs"]},"denyRead":["/project/.env"]}'. Directory grants are additive; replace drops baseline directories explicitly; denyRead only grows; maxNetworkMode lowers the session ceiling. cwd pins the expected workspace; noHostCommands drops host commands for delegated work, and hostCommands lists configured command names to keep (with noHostCommands, only those remain). Requests beyond maxNetworkMode ask on a screen that can ask and refuse the session otherwise; a worker's startup choice is refused before the route connects. The configuration's maxReadOnly and maxReadWrite raise the path ceiling without adding grants. A session started by another Hiraishi session's host bridge also carries parent.route, the route back to that session, which its bridge alone writes: the parent's off, later instructions and worker dialogs travel on it. A parent.route a caller writes into {grants} is rebuilt by the bridge and never reaches the child.`,
+    description: `JSON session permissions granted by the caller, e.g. '{"networkMode":"http-get","maxNetworkMode":"http-get","readOnly":["/docs"],"replace":{"readOnly":["/docs"]},"denyRead":["/project/.env"]}'. Directory grants are additive; replace drops baseline directories explicitly; denyRead only grows; maxNetworkMode lowers the session ceiling. cwd pins the expected workspace; noHostCommands drops host commands for delegated work, and hostCommands lists configured command names to keep (with noHostCommands, only those remain). Requests beyond maxNetworkMode ask on a screen that can ask and refuse the session otherwise; a worker's startup choice is refused before the route connects. The configuration's maxReadOnly and maxReadWrite raise the path ceiling without adding grants. A session started by another Hiraishi session's host bridge also carries parent.route, the route back to that session, which its bridge alone writes: the parent's off, later instructions, worker dialogs and held requests travel on it. A parent.route a caller writes into {grants} is rebuilt by the bridge and never reaches the child.`,
   });
   const clean = (text: string) => text.replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, ch => `\\u{${ch.codePointAt(0)!.toString(16)}}`);
   let refused = false;
@@ -380,7 +395,7 @@ export default function hiraishi(pi: ExtensionAPI) {
     records,
   });
   const request = installRequest(pi, {
-    session: ctx => current(ctx), caller: active => children.callerOf(active), records, dialogs, worker: () => worker,
+    session: ctx => current(ctx), caller: active => children.callerOf(active), records, dialogs, held, worker: () => worker,
     operations: new OperationStore(join(getAgentDir(), 'hiraishi', 'operations.json')),
     // A subagent's call runs with its caller's context, so it is judged by the caller's instructions.
     instructions, fromParent: callerStarted, run: bridge.runOperation, control: () => control,
@@ -434,6 +449,7 @@ export default function hiraishi(pi: ExtensionAPI) {
     const workers = routeServer?.children().filter(worker => worker.status === 'connected').length ?? 0;
     if (switching && workers > 0) routeNoticeHolder[ROUTE_WORKERS_NOTICE] = workers;
     const dialogsClosed = dialogs.close();
+    screen = undefined;
     closeRoute();
     const active = session;
     for (const entry of [...pendingModeRecords]) writeModeRecord(entry, true);
@@ -473,6 +489,7 @@ export default function hiraishi(pi: ExtensionAPI) {
     installFooter(pi, ctx);
     refused = false;
     dialogs.attach(ctx);
+    screen = ctx;
     // A route left over from an earlier session is closed here even if that session had no stop of its own. Stops and
     // choices start fresh because pi re-creates the extension for every session switch.
     closeRoute();
@@ -536,6 +553,7 @@ export default function hiraishi(pi: ExtensionAPI) {
       if (route) {
         const opened = await connectRoute(route, {
           onState: state => { if (token === lifecycle && !failedStart) handleParentState(state, ctx); },
+          onDecide: (id, allow) => { if (token === lifecycle && !failedStart) held.receiveAnswer(id, allow); },
           onDisconnect: () => { if (token === lifecycle && !failedStart) handleRouteDisconnect(ctx); },
         });
         if (token !== lifecycle) { opened?.connection.close(); return; }
@@ -659,6 +677,7 @@ export default function hiraishi(pi: ExtensionAPI) {
     // Close only the parent-side route: instructions held only on the left branch must not be taken from workers.
     routeServer?.close();
     routeServer = undefined;
+    held.removePeer();
     const token = lifecycle;
     return enqueueCommand(async () => {
       const active = session;
@@ -863,6 +882,8 @@ export default function hiraishi(pi: ExtensionAPI) {
   // prohibition that was in force stays in force.
   const handleRouteDisconnect = (ctx: ExtensionContext) => {
     routeStatus = 'disconnected';
+    // Only the parent's screen could decide them.
+    held.clear();
     records.grant('route-disconnect', 'parent', parentPending ? { pending: true } : undefined);
     if (parentPending) routeWarning(ctx, parentPendingWarning);
   };
@@ -886,7 +907,13 @@ export default function hiraishi(pi: ExtensionAPI) {
       try { ctx.ui.notify(await request.revoke(revoking[1] ?? ''), 'info'); } catch (e) { ctx.ui.notify(`Hiraishi: ${(e as Error).message}`, 'error'); }
       return;
     }
-    if (arg !== 'off' && arg !== 'on' && !isNetworkMode(arg)) { notify(ctx, 'Choose off, on, allowlist, http-get, http-all, or revoke <name>.', 'error'); return; }
+    const answering = /^(allow|deny)(?:\s+(.*))?$/.exec(arg);
+    if (answering) {
+      const refusal = held.answer(answering[2] ?? '', answering[1] === 'allow');
+      if (refusal !== undefined) notify(ctx, `Hiraishi: ${refusal}`, 'error');
+      return;
+    }
+    if (arg !== 'off' && arg !== 'on' && !isNetworkMode(arg)) { notify(ctx, 'Choose off, on, allowlist, http-get, http-all, allow <number>, deny <number>, or revoke <name>.', 'error'); return; }
     // While the parent is off, this session cannot reopen itself: on and the mode names are refused with the reason,
     // and off still passes. The refusal is recorded: it is an attempt by whatever types into this session's tab.
     if (heldByParent(control) && arg !== 'off') {
@@ -898,7 +925,7 @@ export default function hiraishi(pi: ExtensionAPI) {
     await issueModeCommand(arg as 'off' | Choice, 'user', ctx);
   };
   pi.registerCommand('hiraishi', {
-    description: 'Show this session network mode, its grants, the auditor quota and the dictionary of host operations; stop or restore all network access with /hiraishi off and /hiraishi on; remove a host operation from the dictionary with /hiraishi revoke <name>. Mode names are accepted too. Human command only.',
+    description: 'Show this session network mode, its grants, the auditor quota and the dictionary of host operations; stop or restore all network access with /hiraishi off and /hiraishi on; decide a request that ran out of time with /hiraishi allow <number> and /hiraishi deny <number>; remove a host operation from the dictionary with /hiraishi revoke <name>. Mode names are accepted too. Human command only.',
     handler: networkCommand,
   });
   pi.registerCommand('hiraishi-network', {

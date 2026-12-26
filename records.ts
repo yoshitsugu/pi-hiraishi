@@ -241,6 +241,18 @@ export class Records {
     }, relayed?.worker ? {} : undefined);
   }
 
+  /**
+   * One step of a request whose dialog ran out of time: `held`, then how it ended. `dropped` is a request that ended
+   * without an answer. The sessions of a worker and its parent write the same id. The grant or the refusal an answer made
+   * has its own `request` entry in the session that asked.
+   */
+  held(effect: 'get' | 'send', target: string, step: { id: string; outcome: string; worker?: string }) {
+    this.write('held', {
+      effect, target: recordText(target), outcome: recordText(step.outcome, 32), id: recordText(step.id, 64),
+      ...(step.worker ? { worker: recordText(step.worker, 64) } : {}),
+    }, {});
+  }
+
   session(phase: 'start' | 'end', mode: NetworkMode, ceiling?: NetworkMode) {
     this.write('session', { phase, mode, ...(ceiling ? { ceiling } : {}) });
   }

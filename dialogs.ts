@@ -469,6 +469,7 @@ export class DialogService {
     const row = { stopped: options.stopped, settle: (result: DialogResult) => pending.cancel('cancelled', result) };
     this.relayed.add(row);
     if (options.signal) options.signal.addEventListener('abort', cancel, { once: true });
+    // Never unref'd: a --print worker with nothing else to wait on must stay alive until its question is settled.
     const timer = setTimeout(() => pending.cancel('deadline'), Math.max(0, deadline - Date.now()));
     try {
       const answer = await pending.result;
