@@ -1657,7 +1657,11 @@ const workerDialogPair = async (workerHasUI = true, parentHasUI = true) => {
   writeFileSync(script, `#!/bin/sh\nprintf '%s\\n' "$@" > ${capture}\n`);
   chmodSync(script, 0o755);
   const hostCommands = [{ name: 'hc', path: script, starts: 'run', operations: [{ name: 'run', argv: ['run', '--name', '{name}', '--cwd', '{cwd}', 'pi', '-e', '{hiraishi}', '--hiraishi-grants', '{grants}', '{task}'] }] }];
-  const config = { networkMode: 'allowlist', maxNetworkMode: 'http-all', network: { allow: [] }, hostCommands };
+  const note = `${dir}/note.sh`;
+  writeFileSync(note, `#!/bin/sh\nprintf '%s' "$1" > ${dir}/noted.txt\n`);
+  chmodSync(note, 0o755);
+  const delegable = { name: 'note', path: note, delegable: true, operations: [{ name: 'run', argv: ['{cwd}'] }] };
+  const config = { networkMode: 'allowlist', maxNetworkMode: 'http-all', network: { allow: [] }, hostCommands: [...hostCommands, delegable] };
   const parent = await extensionFixture(config, {}, { hasUI: parentHasUI });
   let worker: Awaited<ReturnType<typeof extensionFixture>> | undefined;
   try {
@@ -1665,7 +1669,7 @@ const workerDialogPair = async (workerHasUI = true, parentHasUI = true) => {
     assert.equal((started.result.details as any).status, 'complete', JSON.stringify(started.result));
     const argv = readFileSync(capture, 'utf8').split('\n');
     const grants = argv[argv.indexOf('--hiraishi-grants') + 1]!;
-    worker = await extensionFixture({ networkMode: 'allowlist', maxNetworkMode: 'http-all', network: { allow: [] } }, { 'hiraishi-grants': grants }, { hasUI: workerHasUI, cwd: parent.ctx.cwd });
+    worker = await extensionFixture({ networkMode: 'allowlist', maxNetworkMode: 'http-all', network: { allow: [] }, hostCommands: [delegable] }, { 'hiraishi-grants': grants }, { hasUI: workerHasUI, cwd: parent.ctx.cwd });
     await waitFor(() => parent.entries.some(entry => entry.data.kind === 'grant' && entry.data.grant === 'route-connect' && entry.data.target === 'fix'), 'the worker to connect');
     return { parent, worker, dir };
   } catch (error) {
@@ -1757,15 +1761,39 @@ integration('a worker dialog appears while the parent is running a tool', async 
   parent.ctx.ui.select = async (title: string, choices: string[]) => {
     parent.selects.push({ title, choices });
     assert.equal(toolDone, false, 'the parent tool is still running while its user answers');
+    writeFileSync(`${parent.ctx.cwd}/finish`, '');
     return '許可';
   };
   try {
-    const tool = parent.nested.execute('call-parent-tool', 'bash', { command: 'sleep 1' }).finally(() => { toolDone = true; });
+    const tool = parent.nested.execute('call-parent-tool', 'bash', { command: 'touch started; while [ ! -e finish ]; do sleep 0.05; done' }).finally(() => { toolDone = true; });
+    await waitFor(() => existsSync(`${parent.ctx.cwd}/started`), 'the parent tool to start');
     const send = await worker.nested.execute('call-during-parent-tool', 'hiraishi_request', { effect: 'send during-tool.invalid', reason: 'post' });
     assert.equal((send.result.details as any).status, 'granted', JSON.stringify(send.result));
     assert.equal(parent.selects.length, 1);
     await tool;
     assert.equal(toolDone, true);
+  } finally {
+    await worker.cleanup();
+    await parent.cleanup();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+integration('a worker host command is approved on the parent screen, details included, and a refusal starts nothing', async () => {
+  const { parent, worker, dir } = await workerDialogPair(true);
+  worker.ctx.ui.select = async () => { throw new Error('the worker showed its own dialog'); };
+  const answers = ['拒否', '詳細', '戻る', '実行'];
+  parent.ctx.ui.select = async (title: string, choices: string[]) => { parent.selects.push({ title, choices }); return answers.shift(); };
+  try {
+    const run = () => worker.nested.execute('call-worker-host', 'hiraishi_host', { command: 'note', operation: 'run', cwd: dir });
+    assert.equal(((await run()).result.details as any).status, 'blocked');
+    assert.equal(existsSync(`${dir}/noted.txt`), false);
+    const allowed = await run();
+    assert.equal((allowed.result.details as any).status, 'complete', JSON.stringify(allowed.result));
+    assert.equal(readFileSync(`${dir}/noted.txt`, 'utf8'), dir);
+    assert.deepEqual(parent.selects.map(select => select.choices), [['拒否', '実行', '詳細'], ['拒否', '実行', '詳細'], ['戻る', '拒否'], ['拒否', '実行', '詳細']]);
+    for (const select of parent.selects) assert.match(select.title, /^要求元: 作業者 fix\(/);
+    assert(parent.selects[1]!.title.includes(dir));
   } finally {
     await worker.cleanup();
     await parent.cleanup();

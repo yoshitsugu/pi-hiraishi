@@ -3008,6 +3008,11 @@ test('every question an off makes pointless can be taken back, and a definition 
     h.outputs.push(new Error('offline'), new Error('offline'));
     assert.equal(await asking({ effect: 'get failing.invalid', reason: 'read' }), 'mode-off');
     assert.deepEqual(seen, [['network-send', true], ['network-get', true], ['network-extend', true], ['operation-run', true], ['operation-define', undefined], ['auditor-failure', true]]);
+    seen.length = 0;
+    await admit(h, 19);
+    h.outputs.push(reply('escalate'));
+    assert.equal(await asking({ effect: 'get extra.invalid', reason: 'more', addHosts: 2 }), 'mode-off');
+    assert.deepEqual(seen, [['network-quota', true]]);
     assert.deepEqual([h.session.deniedHosts(), h.session.deniedSendHosts()], [[], []]);
   } finally { h.close(); }
 });

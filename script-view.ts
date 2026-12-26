@@ -55,7 +55,10 @@ export class ScriptView implements Component {
 
   render(width: number): string[] {
     if (width !== this.width) { this.width = width; this.rows = numberedScript(this.script, width); }
-    const heading = wrapTextWithAnsi(this.heading, width);
+    const room = Math.max(3, this.tui.terminal.rows - RESERVED_ROWS - MIN_WINDOW + 1);
+    const wrapped = wrapTextWithAnsi(this.heading, width);
+    // A heading that would push the script off the screen gives up its middle: its ends say whose script this is.
+    const heading = wrapped.length > room ? [...wrapped.slice(0, room - 2), '…', wrapped.at(-1)!] : wrapped;
     this.window = Math.max(MIN_WINDOW, this.tui.terminal.rows - RESERVED_ROWS - (heading.length - 1));
     this.top = Math.min(this.top, Math.max(0, this.rows.length - this.window));
     const shown = this.rows.slice(this.top, this.top + this.window);

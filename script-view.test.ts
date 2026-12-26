@@ -71,3 +71,10 @@ test('the view shows the script a window at a time, scrolls to its end, and goes
   view.handleInput('\x1b');
   assert.equal(closed, 2);
 });
+
+test('a heading too long for the screen keeps its first rows and its last, and the script stays visible', () => {
+  const tui = { terminal: { rows: 18 }, requestRender: () => {} } as unknown as TUI;
+  const heading = ['from worker', ...Array.from({ length: 30 }, (_, i) => `path ${i}`), 'asked by worker'].join('\n');
+  const rows = new ScriptView(tui, heading, 'echo one\necho two', () => {}).render(60);
+  assert.deepEqual(rows, ['from worker', 'path 0', 'path 1', 'path 2', '…', 'asked by worker', '1-2 行目 / 全 2 行', '1 │ echo one', '2 │ echo two', '↑↓ 1 行  PgUp/PgDn 1 画面  Enter/Esc 戻る']);
+});

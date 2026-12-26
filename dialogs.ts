@@ -309,8 +309,10 @@ class DialogQueue {
       const view = entry.nextView++;
       const { dialog, dialogKind, choices, title, continuation } = dialogView(entry.question, view)!;
       entry.initialQueuedMs ??= Date.now() - entry.queuedAt;
+      // Only the first view of a question recorded view by view carries the time it waited in the queue.
+      const queuedMs = eachView(entry.question.dialog) && view > 0 ? 0 : entry.initialQueuedMs;
       const started = Date.now();
-      entry.remote?.shown({ view, dialog, dialogKind, queuedMs: entry.initialQueuedMs, shownBeforeMs: entry.shownTotal });
+      entry.remote?.shown({ view, dialog, dialogKind, queuedMs, shownBeforeMs: entry.shownTotal });
       const opened = await showView(entry.ctx, title, choices, continuation?.script, continuation?.back ?? '', entry.controller.signal, dialog);
       const result = entry.cancelResult ?? (entry.signal?.aborted ? { kind: 'cancelled' } as const
         : entry.deadline !== undefined && Date.now() >= entry.deadline ? expired(entry) : opened);
@@ -318,11 +320,10 @@ class DialogQueue {
       entry.shownTotal += shownMs;
       const final = result.kind !== 'chosen' || result.choice !== (continuation?.back ?? entry.question.continuation?.trigger);
       if (eachView(entry.question.dialog) || final) {
-        const queuedMs = eachView(entry.question.dialog) ? (view === 0 ? entry.initialQueuedMs : 0) : entry.initialQueuedMs;
         const shown = eachView(entry.question.dialog) ? shownMs : entry.shownTotal;
         this.emit(entry, {
-          view, dialog, dialogKind, decision: decisionOf(result), queuedMs: queuedMs ?? 0, shownMs: shown,
-          waitMs: (queuedMs ?? 0) + shown, final,
+          view, dialog, dialogKind, decision: decisionOf(result), queuedMs, shownMs: shown,
+          waitMs: queuedMs + shown, final,
         });
       }
       if (final) { this.finish(entry, result); return; }

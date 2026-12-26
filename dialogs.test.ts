@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import type { ExtensionContext } from '@earendil-works/pi-coding-agent';
 import { DialogService, DIALOG_TITLE_BYTES, type DialogQuestion, type DialogResult } from './dialogs.ts';
 import { Records } from './records.ts';
+import { TuiMainScreen, type Terminal } from '@earendil-works/pi-tui';
 import { connectRoute, RouteServer, type RouteConnection } from './route.ts';
 
 const empty = { items: [], omitted: 0 };
@@ -548,4 +549,64 @@ test('time on the screen adds up over the details of an approval, and each view 
     assert.deepEqual(entries.map(({ decision, shownMs }) => [decision, shownMs]),
       dialog === 'host-child' ? [['拒否', 123]] : [['詳細', 100], ['戻る', 20], ['拒否', 3]]);
   }
+});
+
+test('a connection lost on a later view of a run does not count the queue twice', async () => {
+  const h = await harness();
+  let release = (_choice: string) => {};
+  h.parentCtx.ui.select = (title: string, choices: string[]) => {
+    h.selects.push({ title, choices });
+    return new Promise<string>(resolve => { release = resolve; });
+  };
+  try {
+    const own = h.parent.ask(h.parentCtx, question('own.invalid'));
+    await waitFor(() => h.selects.length === 1, 'the question holding the queue');
+    const run = h.worker.ask(h.workerCtx, {
+      dialog: 'operation-run', title: 'run', choices: ['拒否', '読む'], continuation: { trigger: '読む', dialog: 'operation-script', title: 'script', choices: ['戻る'], back: '戻る', script: 'echo one' },
+    });
+    await new Promise(resolve => setTimeout(resolve, 60));
+    release('拒否');
+    await own;
+    await waitFor(() => h.selects.length === 2, 'the run');
+    release('読む');
+    await waitFor(() => h.selects.length === 3, 'the run after its script');
+    h.connection.close();
+    assert.equal((await within(run)).kind, 'unavailable');
+    const views = h.workerEntries.filter(entry => entry.kind === 'dialog');
+    assert.deepEqual(views.map(entry => entry.decision), ['読む', 'unavailable']);
+    assert(Number(views[0]!.queuedMs) >= 50, 'the first view waited in the queue');
+    assert.equal(views[1]!.queuedMs, 0);
+    assert.equal(views[1]!.waitMs, views[1]!.shownMs);
+  } finally { release('拒否'); await h.close(); }
+});
+
+test('the real pi selector gets no key until the pause is over', async () => {
+  const { ExtensionSelectorComponent } = await import('./node_modules/@earendil-works/pi-coding-agent/dist/modes/interactive/components/extension-selector.js');
+  const { initTheme } = await import('./node_modules/@earendil-works/pi-coding-agent/dist/modes/interactive/theme/theme.js');
+  initTheme('dark');
+  let type = (_data: string) => {};
+  const terminal = new Proxy({ columns: 80, rows: 24, kittyProtocolActive: false, start: (onInput: typeof type) => { type = onInput; }, drainInput: async () => {} } as Record<string, unknown>,
+    { get: (target, name) => name in target ? target[name as string] : () => {} }) as unknown as Terminal;
+  const tui = new TuiMainScreen(terminal);
+  tui.start();
+  const ctx = { hasUI: true, mode: 'tui', ui: {
+    onTerminalInput: (handler: any) => tui.addInputListener(handler),
+    select: (title: string, choices: string[]) => new Promise<string | undefined>(resolve => {
+      const selector = new ExtensionSelectorComponent(title, choices, resolve, () => resolve(undefined), { tui });
+      tui.addChild(selector);
+      tui.setFocus(selector);
+    }),
+  } } as unknown as ExtensionContext;
+  try {
+    let answered = false;
+    const pending = new DialogService().ask(ctx, question()).finally(() => { answered = true; });
+    await new Promise(resolve => setTimeout(resolve, 20));
+    for (const key of ['j', '\r', '\x1b']) type(key);
+    await new Promise(resolve => setTimeout(resolve, 100));
+    assert.equal(answered, false, 'keys typed as the dialog opened neither choose nor close');
+    await new Promise(resolve => setTimeout(resolve, 1400));
+    type('j');
+    type('\r');
+    assert.deepEqual(await within(pending), { kind: 'chosen', choice: '許可' }, 'the ignored j moved nothing: one j reaches the second choice');
+  } finally { tui.stop(); }
 });
