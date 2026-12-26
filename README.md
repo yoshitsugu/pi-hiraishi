@@ -103,6 +103,7 @@ Hiraishi adds three tools for the agent:
 
 ```sh
 npm ci --ignore-scripts
+npm run lint
 npm run typecheck
 npm test
 ```

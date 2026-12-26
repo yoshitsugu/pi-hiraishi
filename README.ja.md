@@ -104,6 +104,7 @@ Hiraishiは、エージェント向けに3つのツールを加えます。
 
 ```sh
 npm ci --ignore-scripts
+npm run lint
 npm run typecheck
 npm test
 ```
