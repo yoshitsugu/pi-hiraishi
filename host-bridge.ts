@@ -4,7 +4,7 @@ import { homedir } from 'node:os';
 import { isAbsolute } from 'node:path';
 import { checkArgumentShapes, type ArgumentSchema } from './argument-shapes.ts';
 import type { ExtensionAPI, ExtensionToolContext, ToolInfo } from '@earendil-works/pi-coding-agent';
-import { canonicalPath, ceilingViolations, exceedsNetworkCeiling, inheritedRefusals, INHERITED_DEFINITION_LIMIT, INHERITED_LIST_LIMIT, droppedPathNote, hostPath, narrowerMode, NO_HOST_PATH, networkRank, parseGrants, pathEntries, reachedAt, isLoadedFrom, within, type Ceiling, type Config, type Grants, type HostCommand, type HostOperation, type NetworkMode } from './policy.ts';
+import { canonicalPath, ceilingViolations, exceedsNetworkCeiling, inheritedRefusals, INHERITED_DEFINITION_LIMIT, INHERITED_LIST_LIMIT, droppedPathNote, hostPath, narrowerMode, networkRank, noHostPath, parseGrants, pathEntries, reachedAt, isLoadedFrom, within, type Ceiling, type Config, type Grants, type HostCommand, type HostOperation, type NetworkMode } from './policy.ts';
 import type { Records } from './records.ts';
 import { INSTRUCTIONS_BUDGET, newest, type InstructionSet } from './instructions.ts';
 import { initialControl, isStopped, offSince, type Control } from './control.ts';
@@ -525,8 +525,9 @@ export function installHostBridge(pi: ExtensionAPI, options: HostOptions) {
       workspace = requestedWorkspace;
     }
     const preview = used.has('{grants}') ? childGrants(requested, scope, request, childCeiling, workspace) : undefined;
-    const cwdOutside = cwd !== undefined && !scope.writable.some(root => within(cwd, root)) &&
-      !scope.ceiling.readWrite.some(root => within(cwd, root));
+    const place = workspace ?? cwd;
+    const cwdOutside = place !== undefined && !scope.writable.some(root => within(place, root)) &&
+      !scope.ceiling.readWrite.some(root => within(place, root));
     // The paths the user is about to see. A directory swapped for a symlink while the dialog is open must not become the
     // child's workspace or a grant after the answer.
     const checkedPaths = [...new Set([...(cwd !== undefined ? [cwd] : []), ...(workspace !== undefined ? [workspace] : []), ...grantPaths(requested)])];
@@ -537,12 +538,12 @@ export function installHostBridge(pi: ExtensionAPI, options: HostOptions) {
     if (networkBeyond || cwdOutside) {
       if (!dialogs.canAsk(ctx)) {
         if (options.worker?.()) throw new Refused(cannotAsk(commandName, operation.name));
-        if (networkBeyond && cwdOutside) throw new Refused(`The child would run with network mode ${wantedNetwork} and in ${cwd}, both outside this session. Ask the user to raise the mode with /hiraishi-network and to add the directory to maxReadWrite in the Hiraishi configuration.`);
+        if (networkBeyond && cwdOutside) throw new Refused(`The child would run with network mode ${wantedNetwork} and in ${place}, both outside this session. Ask the user to raise the mode with /hiraishi-network and to add the directory to maxReadWrite in the Hiraishi configuration.`);
         if (networkBeyond) throw new Refused(`The child would run with network mode ${wantedNetwork}, above this session's current mode ${scope.ceiling.network.mode}, and no interactive UI is available to approve it. Ask the user to raise the mode with /hiraishi-network, or request ${scope.ceiling.network.mode} or less.`);
-        throw new Refused(`cwd ${cwd} is outside this session's writable workspace and write ceiling. A child workspace is writable, so it cannot be a read-only grant. Ask the user to add it to maxReadWrite in the Hiraishi configuration.`);
+        throw new Refused(`cwd ${place} is outside this session's writable workspace and write ceiling. A child workspace is writable, so it cannot be a read-only grant. Ask the user to add it to maxReadWrite in the Hiraishi configuration.`);
       }
       const answer = await askApproval(dialogs, ctx, {
-        command: commandName, operation: operation.name, cwd: workspace ?? cwd ?? scope.writable[0]!,
+        command: commandName, operation: operation.name, cwd: place ?? scope.writable[0]!,
         ...(request.task !== undefined ? { task: request.task } : {}),
         ...(request.lines !== undefined ? { lines: request.lines } : {}),
         timeout,
@@ -653,7 +654,7 @@ export function installHostBridge(pi: ExtensionAPI, options: HostOptions) {
         const path = hostPath(pathEntries(), scope.reach);
         // With an empty PATH, a shell looks a bare command up in its working directory.
         if (!path.kept.length)
-          throw new Refused(`Host command ${command.name} was not started. ${NO_HOST_PATH}`);
+          throw new Refused(`Host command ${command.name} was not started. ${noHostPath(path.dropped)}`);
         const timeout = Math.min(p.timeoutSeconds ?? operation.timeoutSeconds ?? 120, operation.timeoutSeconds ?? 3600);
         const usesName = used.has('{name}');
         const { argv, issued } = await substitute(operation.argv, p, operation, command.name, scope, timeout, signal, ctx, () => {

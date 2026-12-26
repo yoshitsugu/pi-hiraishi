@@ -510,7 +510,7 @@ test('a host command finds no program that an agent could have planted on the PA
     process.env.PATH = planted;
     const none = await h.run({ command: 'hc', operation: 'show' });
     assert.equal(none.details.status, 'blocked');
-    assert.match(none.content[0]!.text, /No PATH entry is left/);
+    assert.match(none.content[0]!.text, /No usable PATH entry is left\. PATH was used without .* a directory no agent can write/);
   } finally {
     if (previous === undefined) delete process.env.PATH; else process.env.PATH = previous;
     rmSync(root, { recursive: true, force: true });

@@ -4,7 +4,7 @@ import { homedir, tmpdir } from 'node:os';
 import { dirname, isAbsolute, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { once } from 'node:events';
-import { droppedPathNote, grantKey, hostPath, isRealPath, linkHomeGrants, networkRank, networkRefusalReport, normalizeHost, openReads, pathEntries, readDenialActions, readVerdict, sandboxPaths, sandboxReach, srtPackageRoot, within, type Config, type NetworkGrant, type NetworkMode, type ReadGrant, type ReadQuery, type ReadVerdict, type SessionNetwork } from './policy.ts';
+import { droppedPathNote, grantKey, hostPath, isRealPath, linkHomeGrants, networkRank, networkRefusalReport, normalizeHost, openReads, pathEntries, readDenialActions, readVerdict, reachedAt, sandboxPaths, sandboxReach, srtPackageRoot, within, type Config, type NetworkGrant, type NetworkMode, type ReadGrant, type ReadQuery, type ReadVerdict, type SessionNetwork } from './policy.ts';
 import type { Admitter } from './decision.ts';
 import type { DenialCount, DenyMessage, FileRequest, GrantMessage, NetworkDenial, NetworkUse, Request, Response, RunnerInit } from './protocol.ts';
 
@@ -68,6 +68,10 @@ export function routeRunnerMessage(message: RunnerNotification, state: RunnerMes
   }
   pending.resolve(shared.length ? { ...message, unattributed: shared } : message);
 }
+/** Why the runner could not start the sandbox, with the PATH entries it did not get when a program is missing. */
+export const startFailure = (error: string, dropped: readonly string[]): string =>
+  dropped.length && /not found|not installed/.test(error) ? `${error}. ${droppedPathNote(dropped)}` : error;
+
 export class SandboxSession {
   private runner?: ChildProcess;
   private pending = new Map<number, Pending>();
@@ -297,7 +301,10 @@ export class SandboxSession {
     for (const p of [temp, home, runtime]) mkdirSync(p, { mode: 0o700 });
     const lookup = [dirname(process.execPath), '/usr/bin', '/bin', ...pathEntries()];
     // SRT finds bwrap, socat and ripgrep through this PATH and runs them outside the sandbox.
-    const host = hostPath(lookup, sandboxReach(this.config, this.cwd));
+    const reach = sandboxReach(this.config, this.cwd);
+    const host = hostPath(lookup, reach);
+    const socat = this.config.socatPath && reachedAt(this.config.socatPath, reach);
+    if (socat) throw new Error(`socatPath ${this.config.socatPath} goes through ${socat}, which an agent can write (the working directory, readWrite, maxReadWrite, or the same of the session that started this one), so an agent may have replaced it. Use a socat outside those directories`);
     // A program found in the sandbox gains nothing there, so its commands lose only what they can write themselves.
     const inside = [...new Set(lookup.filter(isAbsolute))].filter(entry => {
       try { const path = realpathSync(entry); return ![this.cwd, ...this.config.readWrite].some(root => within(path, root)); } catch { return false; }
@@ -305,11 +312,14 @@ export class SandboxSession {
     const env: NodeJS.ProcessEnv = {
       PATH: host.kept.join(':'),
       HOME: homedir(), TMPDIR: runtime, CLAUDE_CODE_TMPDIR: temp, LANG: 'C.UTF-8', TERM: 'xterm-256color',
+      // SRT starts bwrap through a bash whose stdin is a socket. At shell level 1 bash takes that for a remote shell and
+      // reads the user's startup files, which would decide the PATH above and what the sandbox's commands see.
+      SHLVL: '1',
     };
     const init: Omit<RunnerInit, 'paths'> = {
       cwd: this.cwd, configPath: this.configPath, config: this.config, mode, runtimeRoot, srtRoot: srtPackageRoot,
       temp, home, agentDir: this.agentDir, delegated: this.delegated,
-      ...(inside.some(entry => host.dropped.includes(entry)) ? { path: inside.join(':') } : {}),
+      path: inside.join(':'),
     };
     // The session boundary, HOME and writable-ancestor checks in sandboxPaths run before SRT is forked. The result is
     // handed to the runner unchanged, so the runner's SRT policy is built from these binds.
@@ -349,8 +359,7 @@ export class SandboxSession {
         if (message.type === 'spawned') { this.processes.set(message.id, message.pid); return; }
         if (message.type === 'reaped') { this.processes.delete(message.id); return; }
         if (message.type === 'fatal') {
-          const note = /not found|not installed/.test(message.error) ? droppedPathNote(host.dropped) : '';
-          const error = new Error(note ? `${message.error}. ${note}` : message.error); this.fatal(error); finish(error); return;
+          const error = new Error(startFailure(message.error, host.dropped)); this.fatal(error); finish(error); return;
         }
         // Before the session is published as ready: a request can only be sent after this, so the runner's table and
         // this grant list agree at every point a request exists.

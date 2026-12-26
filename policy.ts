@@ -321,9 +321,9 @@ export const exceedsNetworkCeiling = (requested: NetworkMode | undefined, limit:
 /** The network a configuration starts a session with, for a check made before any session runs. Such a check reads
  * only max: grants may still change the mode a session starts with. */
 export const configuredNetwork = (config: FileConfig): SessionNetwork => ({ mode: config.networkMode, max: config.maxNetworkMode });
+const writeCeiling = (config: FileConfig, cwd: string | undefined) => [...config.readWrite, ...config.maxReadWrite, ...(cwd ? [cwd] : [])];
 // The ceiling a session may use. A running session passes its own network, so the mode it has now travels with the
 // ceiling and a caller compares a child against the right one.
-const writeCeiling = (config: FileConfig, cwd: string | undefined) => [...config.readWrite, ...config.maxReadWrite, ...(cwd ? [cwd] : [])];
 export const ceilingOf = (config: FileConfig, cwd: string | undefined, network: SessionNetwork): Ceiling => ({
   network,
   readOnly: [...config.readOnly, ...config.maxReadOnly, ...config.maxReadWrite, ...(cwd ? [cwd] : [])],
@@ -379,7 +379,9 @@ export const droppedPathNote = (dropped: readonly string[]): string => {
   const named = dropped.slice(0, 5).map(entry => JSON.stringify(entry)).join(', ') + (dropped.length > 5 ? ` and ${dropped.length - 5} more` : '');
   return `PATH was used without ${named}, because an agent can write there or the entry is relative. A program that is needed from there has to be installed outside the working directory, readWrite and maxReadWrite.`;
 };
-export const NO_HOST_PATH = 'No PATH entry is left once the directories that an agent can write are left out (the working directory, readWrite and maxReadWrite). The user can start pi with a PATH that has a directory outside them.';
+/** Why hostPath kept nothing, for a program that is then not started. */
+export const noHostPath = (dropped: readonly string[]): string =>
+  `${dropped.length ? `No usable PATH entry is left. ${droppedPathNote(dropped)}` : "pi's PATH has no usable entry."} The user can start pi with a PATH that has a directory no agent can write.`;
 /** pi's own PATH. */
 export const pathEntries = (): string[] => process.env.PATH ? process.env.PATH.split(':') : [];
 

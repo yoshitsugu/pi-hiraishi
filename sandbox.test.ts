@@ -1844,6 +1844,26 @@ integration('the programs that start the sandbox are not looked up where a subag
   }
 });
 
+integration('the shell startup files of the user neither run nor reach the sandbox', async () => {
+  const root = realpathSync(mkdtempSync('/tmp/hiraishi-startup-'));
+  const previous = process.env.HOME;
+  for (const dir of ['home', 'project']) mkdirSync(`${root}/${dir}`);
+  writeFileSync(`${root}/home/.bashrc`, `touch ${root}/ran\nexport HIRAISHI_TEST_SECRET=exported PATH=${root}/home/bin:$PATH\n`);
+  process.env.HOME = `${root}/home`;
+  const session = new SandboxSession(`${root}/project`, `${root}/config.json`, validateConfig(socatPath ? { socatPath } : {}));
+  try {
+    await session.start();
+    const seen = await shellIn(session, 'printf "%s|%s" "$HIRAISHI_TEST_SECRET" "$PATH"');
+    assert.match(seen.output, /^\|/);
+    assert(!seen.output.includes(`${root}/home/bin`), seen.output);
+    assert.equal(existsSync(`${root}/ran`), false);
+  } finally {
+    if (previous === undefined) delete process.env.HOME; else process.env.HOME = previous;
+    await session.stop();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
 integration('host and subagent children reach the same real home grant through their own temporary homes', async () => {
   const f = await homeGrantFixture();
   const children = new SubagentSandboxes();

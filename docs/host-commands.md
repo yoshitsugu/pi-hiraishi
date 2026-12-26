@@ -96,9 +96,9 @@ Every child this session starts receives `parent.route` in `{grants}`: the path 
 A host command runs outside the sandbox, so Hiraishi takes no program from a place that an agent can write. An agent could have replaced it. Those places are the working directory, `readWrite`, `maxReadWrite` (a subagent can be given it without a question) and, in a worker, the same places of the sessions that started it.
 
 - A `path` in one of them, or reached through a link in one of them, is refused, and nothing runs. Put the program somewhere else, such as `~/.local/bin` or `/usr/local/bin`, and change its `path`.
-- `PATH` is the one pi was started with, without the directories in those places and without relative entries. A script that calls `git` therefore gets the host's own, not one in the project's `node_modules/.bin` or virtualenv. When a command fails, the result names the entries that were left out. If it needs a program from one of them, install that program elsewhere.
+- `PATH` is the one pi was started with, without the directories in those places and without relative entries. The rest are passed as real paths, and an entry that cannot be read is left out. A script that calls `git` therefore gets the host's own, not one in the project's `node_modules/.bin` or virtualenv. When a command fails, the result names the entries that were left out because of these places. If it needs a program from one of them, install that program elsewhere. A `pi` that a host command starts itself has this `PATH` too, also for the commands in its sandbox.
 - With no `PATH` entry left, no host command starts.
-- The same `PATH` rule holds for bubblewrap, socat and ripgrep, which start the sandbox itself. If one of them is only in such a place, the session does not start, and the message says so.
+- The same `PATH` rule holds for bubblewrap, socat and ripgrep, which start the sandbox itself. If one of them is only in such a place, or `socatPath` leads to one, the session does not start, and the message says so.
 - A wide `maxReadWrite` has a price here. With `~` in it, a program anywhere in your home is refused, `~/.local/bin` included. List the directories you want to delegate instead. System directories such as `/usr` are never affected, because no sandbox can be given one.
 
 What this check does not know:

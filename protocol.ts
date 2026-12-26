@@ -2,8 +2,8 @@ import type { Config, NetworkGrant, NetworkMode, NetworkRefusal, SandboxPathSets
 export interface RunnerInit {
   cwd: string; configPath: string; config: Config; mode: NetworkMode; runtimeRoot: string; srtRoot: string;
   paths: SandboxPathSets; temp: string; home: string; agentDir: string; delegated?: boolean;
-  /** PATH for the commands in the sandbox, when the runner's own PATH leaves out directories that they may look in. */
-  path?: string;
+  /** PATH for the commands in the sandbox. The runner's own PATH is narrower. */
+  path: string;
 }
 export type FileOperation = 'read' | 'sample' | 'write' | 'mkdir' | 'access-read' | 'access-edit';
 export type FileRequest = { op: FileOperation; path: string; content?: string };
