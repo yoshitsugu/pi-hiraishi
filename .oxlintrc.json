@@ -1,5 +1,6 @@
 {
   "plugins": ["typescript"],
+  "options": { "typeAware": true, "denyWarnings": true },
   "categories": { "correctness": "off" },
   "rules": {
     "typescript/no-floating-promises": "error",
@@ -12,7 +13,18 @@
   "overrides": [
     {
       "files": ["**/*.test.ts"],
-      "rules": { "typescript/no-floating-promises": "off" }
+      "rules": {
+        "typescript/no-floating-promises": [
+          "error",
+          {
+            // Registering a test returns a promise that the node:test runner itself waits for.
+            "allowForKnownSafeCalls": [
+              { "from": "package", "name": "test", "package": "node:test" },
+              { "from": "file", "name": "integration" }
+            ]
+          }
+        ]
+      }
     }
   ]
 }
