@@ -1,4 +1,5 @@
 # Advisories that CI lets pass until a date. See ci/README.md before adding one.
+# An entry covers every copy of the package in both lockfiles: when a change adds a copy, check that the reason holds for it.
 
 [[IgnoredVulns]]
 id = "GHSA-mrhx-c7xc-m3w5" # zod < 4.6.6: memory exhaustion while validating an oversized collection
