@@ -1,0 +1,18 @@
+# Advisories that CI lets pass until a date. See ci/README.md before adding one.
+
+[[IgnoredVulns]]
+id = "GHSA-mrhx-c7xc-m3w5" # zod < 4.6.6: memory exhaustion while validating an oversized collection
+effectiveUntil = 2027-03-31
+reason = """
+Hiraishi does not reach it. Only @anthropic-ai/sandbox-runtime uses zod here, for the settings file of its own CLI and for
+its external decider; Hiraishi calls SandboxManager, which runs neither. There is no fixed zod 3, and sandbox-runtime
+(0.0.84 included) requires zod ^3.25.0.
+"""
+
+[[IgnoredVulns]]
+id = "GHSA-rfgr-cjwv-66j6" # semver < 7.8.6: slow parsing of a crafted version range
+effectiveUntil = 2027-01-31
+reason = """
+Hiraishi does not call semver. pi 1.11 does, for the version ranges of packages in pi's settings, and pins
+semver 7.8.5. pi 1.12 has the fixed 7.8.6; this entry goes when Hiraishi moves to pi 1.12.
+"""

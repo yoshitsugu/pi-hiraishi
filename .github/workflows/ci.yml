@@ -10,12 +10,66 @@ permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  # Only runs of the same pull request replace each other: the release age check of a push covers that push only.
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
   cancel-in-progress: true
 
 jobs:
+  lockfiles:
+    name: Package sources and release age
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+          # A pull request is checked out as a merge commit, whose first parent is the base branch.
+          fetch-depth: 2
+
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        with:
+          node-version: '24'
+          package-manager-cache: false
+
+      - name: Refuse a second lockfile
+        run: |
+          for file in npm-shrinkwrap.json ci/npm-shrinkwrap.json; do
+            if [ -e "$file" ]; then
+              echo "::error::Remove $file: npm prefers it to the package-lock.json that CI checks."
+              exit 1
+            fi
+          done
+
+      # Runs before any npm ci, and has no dependencies of its own.
+      - name: Check the versions this change adds
+        if: github.event_name == 'pull_request' || github.event_name == 'push'
+        env:
+          BEFORE: ${{ github.event.before }}
+        run: |
+          if [ "$GITHUB_EVENT_NAME" = pull_request ]; then
+            BASE=$(git rev-parse HEAD^1)
+          else
+            BASE=$BEFORE
+            git fetch --no-tags --depth=1 origin "$BASE"
+          fi
+          node ci/release-age.ts "$BASE" package-lock.json ci/package-lock.json
+
+      - name: Install lockfile-lint
+        run: npm ci --ignore-scripts --prefix ci
+
+      - name: Check where every package comes from
+        run: |
+          for lockfile in package-lock.json ci/package-lock.json; do
+            ci/node_modules/.bin/lockfile-lint --type npm --path "$lockfile" \
+              --allowed-hosts npm --validate-https --empty-hostname=false \
+              --validate-integrity-strict --validate-package-names
+          done
+
   check:
     name: Node.js ${{ matrix.node }}
+    # npm ci below must not install a package that the lockfile checks refuse.
+    needs: lockfiles
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     strategy:
@@ -28,11 +82,11 @@ jobs:
       HIRAISHI_REQUIRE_SANDBOX: '1'
 
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           persist-credentials: false
 
-      - uses: actions/setup-node@v6
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
         with:
           node-version: ${{ matrix.node }}
           package-manager-cache: false
@@ -57,3 +111,6 @@ jobs:
 
       - name: Test
         run: npm test
+
+      - name: Test the release age check
+        run: node --test ci/release-age.test.ts
