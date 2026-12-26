@@ -160,9 +160,9 @@ export default function hiraishi(pi: ExtensionAPI) {
   });
   // The screen of the running session: a request can be held and decided outside any call of this session.
   let screen: ExtensionContext | undefined;
-  let replying = false;
   // A message that starts the agent must not arrive while pi summarizes the conversation: pi checks that for a prompt only.
-  const canWake = () => replying || (screen?.isIdle?.() ?? true);
+  // `signal` is there exactly while the agent replies, when a message waits its turn.
+  const canWake = () => !screen?.isIdle || screen.isIdle() || screen.signal !== undefined;
   // Kept for the process, because /reload makes this extension anew under a user who has seen the old numbers.
   const HELD_NUMBER = Symbol.for('pi-hiraishi.held-number.v1');
   const heldNumber = globalThis as { [HELD_NUMBER]?: number };
@@ -403,7 +403,7 @@ export default function hiraishi(pi: ExtensionAPI) {
     records,
   });
   const request = installRequest(pi, {
-    session: ctx => current(ctx), caller: active => children.callerOf(active), records, dialogs, held: heldRequests, worker: () => worker,
+    session: ctx => current(ctx), caller: active => children.callerOf(active), records, dialogs, held: heldRequests, refuseInChildren: (scope, host) => children.refuse(scope, host), worker: () => worker,
     operations: new OperationStore(join(getAgentDir(), 'hiraishi', 'operations.json')),
     // A subagent's call runs with its caller's context, so it is judged by the caller's instructions.
     instructions, fromParent: callerStarted, run: bridge.runOperation, control: () => control,
@@ -663,8 +663,7 @@ export default function hiraishi(pi: ExtensionAPI) {
     publish(ctx);
   };
   pi.on('message_start', (event, ctx) => { if (event.message.role === 'assistant') flushInstructions(ctx, false); });
-  pi.on('agent_start', () => { replying = true; });
-  pi.on('agent_end', (_event, ctx) => { replying = false; flushInstructions(ctx, !ctx.hasPendingMessages()); });
+  pi.on('agent_end', (_event, ctx) => flushInstructions(ctx, !ctx.hasPendingMessages()));
   pi.on('session_start', (_event, ctx) => {
     // Resolves the path pi reports while it still leads here, before an update can move it.
     for (const name of schemas.keys()) owns(name);

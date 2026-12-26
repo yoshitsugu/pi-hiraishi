@@ -576,6 +576,8 @@ export function installRequest(pi: ExtensionAPI, options: {
   worker?: () => boolean;
   /** The requests whose dialog ran out of time. Without it, such a request ends as refused. */
   held?: { hold(request: HeldRequest): boolean; settle(decided: (request: HeldRequest) => boolean): void; lines(): string[] };
+  /** Hand a refusal of the user to the subagents that are running. */
+  refuseInChildren?: (scope: 'send' | 'host', host: string) => void;
   /** Runs a host operation's script on the host. Without it, a run is refused as unavailable. */
   run?: (script: string, run: { name: string; cwd: string; env: Record<string, string>; timeout: number }, signal?: AbortSignal) => Promise<ScriptRun>;
 }) {
@@ -604,6 +606,7 @@ export function installRequest(pi: ExtensionAPI, options: {
   const rememberRefusal = (session: SandboxSession, scope: 'send' | 'host', host: string): void => {
     if (scope === 'send') session.denyNetworkSend(host);
     else session.denyNetwork(host);
+    options.refuseInChildren?.(scope, host);
     settleHeld(session, host);
   };
 
@@ -1056,6 +1059,12 @@ export function installRequest(pi: ExtensionAPI, options: {
           return deny(`A subagent cannot ${marker.kind === 'extend' ? 'extend a grant' : 'add destinations'}: that changes what its caller holds. Return the request to the caller. Nothing was asked.`, 'caller-only', 'rules', 'rules');
 
         const verdict = verdictOf(session, effect, host, now);
+        // The user can answer a held request for the same host while this one is judged or on a screen, and that answer stands.
+        const refusedMeanwhile = (): Result | undefined => {
+          const latest = verdictOf(session, effect, host, Date.now());
+          return !latest.allow && decidedBy(latest)
+            ? deny(`The user refused ${effectText(effect, host)} while this request was being decided. Do not ask for it again in this session.`, latest.code, 'user', 'user') : undefined;
+        };
         const userRequired = (stage: Stage, text: string) => deny(text, 'user-required', stage, 'rules');
         // What the rules already admit needs no decision. The marker was not used: the destination is open as it is.
         const admitted = (allowed: Extract<NetworkVerdict, { allow: true }>, note = '') => {
@@ -1087,7 +1096,7 @@ export function installRequest(pi: ExtensionAPI, options: {
             return deny(deadlineText(deadlineMs) + (held ? heldText : ''), 'deadline', stage, 'user');
           }
           if (answer.kind === 'unavailable') return deny(cannotAskText(effectText(effect, host), answer.reason), 'user-required', stage, 'rules');
-          if (answer.kind === 'chosen' && answer.choice === ALLOW) return grant(stage, 'user');
+          if (answer.kind === 'chosen' && answer.choice === ALLOW) return refusedMeanwhile() ?? grant(stage, 'user');
           const choice = answer.kind === 'chosen' ? answer.choice : '';
           // A refusal is remembered by the session and handed to the runner, in every mode. A send can be refused for the
           // methods that change the remote only, which keeps reads to the same host open; closing the dialog without
@@ -1126,10 +1135,9 @@ export function installRequest(pi: ExtensionAPI, options: {
           return userDecides('user');
         }
 
-        const alreadyRefused = () =>
-          deny(`The user already refused GET https://${host}/ in this session. It is refused without asking again.${marker ? ` ${markerText(marker.kind)}` : ''}`, 'user-denied', 'user', 'user');
         // A destination this session's user refused is refused again without the auditor and without a dialog.
-        if (!verdict.allow && verdict.code === 'user-denied') return alreadyRefused();
+        if (!verdict.allow && verdict.code === 'user-denied')
+          return deny(`The user already refused GET https://${host}/ in this session. It is refused without asking again.${marker ? ` ${markerText(marker.kind)}` : ''}`, 'user-denied', 'user', 'user');
 
         // A reasoned retry after an inherited refusal must never go to the auditor.
         if (!verdict.allow && verdict.code === 'inherited') {
@@ -1164,10 +1172,11 @@ export function installRequest(pi: ExtensionAPI, options: {
             const payload = { request: 'get', host, workspace: basename(session.cwd), granted: [...new Set(session.activeGrants().filter(entry => entry.effect === 'get').map(entry => entry.host))] };
             const answer = await askSessionAuditor(NETWORK_INSTRUCTIONS, payload);
             if ('cancelled' in answer) throw new Error('Hiraishi request cancelled');
-            // The user may have answered a held request for the same host meanwhile. That decision stands over this one.
             const latest = verdictOf(session, effect, host, Date.now());
             if (decidedBy(latest)) {
-              const outcome = latest.allow ? admitted(latest) : alreadyRefused();
+              // The mode of a session that is stopping or changing still reads as before, so those two come first.
+              if (offDuringRequest()) outcome = modeOff();
+              else { requireReady(); outcome = latest.allow ? admitted(latest) : refusedMeanwhile()!; }
               return note ? withNote(outcome, note) : outcome;
             }
             if ('failure' in answer) {
@@ -1211,16 +1220,17 @@ export function installRequest(pi: ExtensionAPI, options: {
           if (!claim)
             return refuse(`Extending GET https://${host}/ needs a reason: say what it is for and how long you will keep using it.`, 'extend-no-claim', 'rules', 'rules');
           const off = () => refuse('The user stopped everything with /hiraishi off while the extension was being decided. The grant keeps its expiry.', 'mode-off', 'rules', 'rules');
+          // The user can answer a held request for the same host meanwhile: the row is then the user's, or the host refused.
+          const decidedMeanwhile = () => session.grantFor(host, 'get')?.by === 'auditor' && !session.deniedHosts().includes(host) ? undefined
+            : refuse(`The user decided GET https://${host}/ while the extension was being judged, so the extension was not applied. What the user decided holds.`, 'extend-no-grant', 'rules', 'rules');
           const apply = (stage: Stage, decider: Admitter) => {
             if (offDuringRequest()) return off();
             requireReady();
-            // The user may have answered a held request for the same host meanwhile: the row is then the user's.
-            const latest = session.grantFor(host, 'get');
-            if (latest?.by !== 'auditor' || session.deniedHosts().includes(host))
-              return refuse(`The user decided GET https://${host}/ while the extension was being judged, so the extension was not applied. What the user decided holds.`, 'extend-no-grant', 'rules', 'rules');
+            const overtaken = decidedMeanwhile();
+            if (overtaken) return overtaken;
             // The deadline may have taken a while, so the expiry is counted from the moment the grant is made: from the
             // row's own expiry while it is in force, from now when it has run out.
-            const extended = Math.min(MAX_TIME, Math.max(Date.now(), latest.expiresAt) + extendMinutes * 60_000);
+            const extended = Math.min(MAX_TIME, Math.max(Date.now(), session.grantFor(host, 'get')!.expiresAt) + extendMinutes * 60_000);
             // The row keeps the origin of the admission it extends: the user who allowed more time did not decide the
             // destination, so the row stays one the auditor made and can be extended again.
             session.grantNetwork(host, extended, 'get', 'auditor');
@@ -1250,6 +1260,8 @@ export function installRequest(pi: ExtensionAPI, options: {
             use: useOf(state, host), expiresAt: row ? new Date(row.expiresAt).toISOString() : null,
           });
           if ('cancelled' in answer) throw new Error('Hiraishi request cancelled');
+          const overtaken = decidedMeanwhile();
+          if (overtaken) return overtaken;
           if ('failure' in answer) {
             const failed = await auditorFailed(answer.failure, answer.attempts, host, `extending GET https://${host}/`, '宛先', offDuringRequest);
             if ('cancelled' in failed) throw new Error('Hiraishi request cancelled');

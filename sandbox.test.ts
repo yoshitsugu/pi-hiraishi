@@ -1857,7 +1857,7 @@ integration("a move with /tree keeps this session's held request and drops the o
   const { parent, worker, dir } = await workerDialogPair(true);
   parent.ctx.mode = worker.ctx.mode = 'tui';
   const late = async (f: typeof parent, host: string) => {
-    const restore = answerTooLate(parent);
+    const restore = answerTooLate(f === worker ? parent : f);
     try { await f.nested.execute(`call-${host}`, 'hiraishi_request', { effect: `send ${host}`, reason: 'post' }); } finally { restore(); }
   };
   try {
@@ -1870,15 +1870,28 @@ integration("a move with /tree keeps this session's held request and drops the o
     // Busy without a reply is pi summarizing the conversation: a message then would start a second run beside it.
     parent.ctx.isIdle = () => false;
     await parent.commands.get('hiraishi').handler(`allow ${first}`, parent.ctx);
-    assert.match(parent.notices.at(-1)!, /会話の要約中か.*残っています/);
+    assert.match(parent.notices.at(-1)!, /会話の要約中.*残っています/);
     assert.equal(parent.messages.length, 0);
-    await parent.handlers.get('agent_start')({}, parent.ctx);
+    // While the agent replies, the message waits its turn instead.
+    parent.ctx.signal = new AbortController().signal;
     await parent.commands.get('hiraishi').handler(`allow ${first}`, parent.ctx);
     assert.match(parent.notices.at(-1)!, /保留 \d+ を許可しました: send https:\/\/own\.invalid\//);
     assert.equal(parent.messages.length, 1);
     const again = await parent.nested.execute('call-again', 'hiraishi_request', { effect: 'send own.invalid', reason: 'again' });
     assert.equal((again.result.details as any).status, 'granted', 'the new sandbox holds the grant');
     await waitFor(() => !worker.statuses.at(-1)!.includes('held'), 'the worker drops what nobody can decide');
+
+    // /reload makes the extension anew in the same process: a number the user saw before it must not name a new request.
+    parent.ctx.isIdle = () => true;
+    const reloaded = await recreateExtension(parent, 'reload');
+    try {
+      reloaded.ctx.mode = 'tui';
+      await late(reloaded, 'after.invalid');
+      const number = Number(/保留にしました。(\d+): send https:\/\/after/.exec(reloaded.notices.find(text => text.includes('after.invalid'))!)![1]);
+      assert(number > first, `${number} after ${first}`);
+      await reloaded.commands.get('hiraishi').handler(`allow ${first}`, reloaded.ctx);
+      assert.equal(reloaded.messages.length, 0);
+    } finally { await reloaded.cleanup(); }
   } finally {
     await worker.cleanup();
     await parent.cleanup();

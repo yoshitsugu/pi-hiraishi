@@ -37,6 +37,11 @@ export class SubagentSandboxes {
   /** The session that started this one in process, if it is a subagent's. */
   callerOf(session: SandboxSession): SandboxSession | undefined { return this.callers.get(session); }
 
+  /** Hand a refusal the user makes now to the children that are running: they copied the earlier ones when they were opened. */
+  refuse(scope: 'send' | 'host', host: string): void {
+    for (const child of this.children) scope === 'send' ? child.denyNetworkSend(host) : child.denyNetwork(host);
+  }
+
   async open(parent: SandboxSession, ctx: ExtensionToolContext, permissions: SubagentPermissions, signal: AbortSignal, workspaceCwd?: string) {
     const { workspace, denyRead, readOnlyWorkspace, ...grants } = permissions;
     if (denyRead !== undefined && !Array.isArray(denyRead)) throw new Error('Invalid denyRead: expected an array');

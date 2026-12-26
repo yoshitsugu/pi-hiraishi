@@ -41,6 +41,20 @@ test('a child that starts in allowlist mode uses the session destination lists',
   assert.deepEqual(h.created[0]!.config.networkDeny, ['tracker.example']);
 });
 
+test('a refusal made while children run reaches each of them, and none that has ended', async () => {
+  const h = harness();
+  const refused: string[] = [];
+  const opened = [];
+  for (let index = 0; index < 2; index++) {
+    opened.push(await h.sandboxes.open(h.parent, h.ctx, defaults, new AbortController().signal));
+    Object.assign(h.created[index]!, { denyNetwork: (host: string) => refused.push(`${index} ${host}`), denyNetworkSend: (host: string) => refused.push(`${index} send ${host}`) });
+  }
+  h.sandboxes.refuse('host', 'a.example');
+  await opened[0]!.close();
+  h.sandboxes.refuse('send', 'b.example');
+  assert.deepEqual(refused, ['0 a.example', '1 a.example', '1 send b.example']);
+});
+
 test('a review child is opened with its workspace read-only; any other child is not', async () => {
   const h = harness();
   await h.sandboxes.open(h.parent, h.ctx, { networkMode: 'off', readOnly: [], readWrite: [], readOnlyWorkspace: true }, new AbortController().signal);

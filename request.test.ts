@@ -21,7 +21,7 @@ const aborted = { role: 'assistant', content: [], stopReason: 'aborted', timesta
 
 // The tool, its registration, a stopped session in a chosen mode, and a model registry that never calls a model. The
 // session is only used for its mode, its config, its grant list and its `delegated` flag, so it does not need a runner.
-function harness(options: { mode?: NetworkMode; allow?: string[]; deny?: string[]; auditor?: false | { model?: string; thinking?: string }; hasUI?: boolean; delegated?: boolean; grants?: Record<string, unknown>; deadlineMs?: number; hold?: boolean; holdView?: boolean; custom?: false; caller?: { auditor?: false | { model?: string; thinking?: string } }; operations?: OperationStore; repeats?: { count?: number; minutes?: number }; instructions?: InstructionSet | (() => InstructionSet); runner?: (script: string, run: any, signal?: AbortSignal) => Promise<ScriptRun>; halted?: () => boolean; stops?: () => number; control?: () => Control; fromParent?: () => boolean; dialogs?: DialogService; worker?: boolean; pendingInstructions?: () => { pending: boolean; texts: string[] } } = {}) {
+function harness(options: { mode?: NetworkMode; allow?: string[]; deny?: string[]; auditor?: false | { model?: string; thinking?: string }; hasUI?: boolean; delegated?: boolean; grants?: Record<string, unknown>; deadlineMs?: number; hold?: boolean; holdView?: boolean; custom?: false; caller?: { auditor?: false | { model?: string; thinking?: string } }; operations?: OperationStore; repeats?: { count?: number; minutes?: number }; instructions?: InstructionSet | (() => InstructionSet); runner?: (script: string, run: any, signal?: AbortSignal) => Promise<ScriptRun>; halted?: () => boolean; stops?: () => number; control?: () => Control; fromParent?: () => boolean; dialogs?: DialogService; worker?: boolean; pendingInstructions?: () => { pending: boolean; texts: string[] }; refuseInChildren?: (scope: 'send' | 'host', host: string) => void } = {}) {
   const root = mkdtempSync('/tmp/hiraishi-request-');
   mkdirSync(`${root}/project`);
   const network = options.allow !== undefined || options.deny !== undefined ? { ...(options.allow !== undefined ? { allow: options.allow } : {}), ...(options.deny !== undefined ? { deny: options.deny } : {}) } : undefined;
@@ -60,7 +60,7 @@ function harness(options: { mode?: NetworkMode; allow?: string[]; deny?: string[
     records, worker: () => false, nextNumber: () => ++heldNumber, toParent: () => undefined, toWorker: () => {}, stopped: () => false, redact: text => text, notify: text => { heldNotices.push(text); }, changed: () => {},
     decide: (asked, allow) => installed.decideHeld(session, asked, allow),
   });
-  const installed = installRequest(pi as any, { session: () => session, held, caller: active => active === session ? caller : undefined, records, control, ...(options.deadlineMs !== undefined ? { deadlineMs: options.deadlineMs } : {}), ...(options.operations ? { operations: options.operations } : {}), ...(options.instructions ? { instructions: instructed } : {}), ...(options.runner ? { run: options.runner } : {}), ...(options.fromParent ? { fromParent: options.fromParent } : {}), dialogs: options.dialogs ?? new DialogService({ records }), ...(options.worker ? { worker: () => true } : {}), ...(options.pendingInstructions ? { pendingInstructions: options.pendingInstructions } : {}) });
+  const installed = installRequest(pi as any, { session: () => session, held, caller: active => active === session ? caller : undefined, records, control, ...(options.deadlineMs !== undefined ? { deadlineMs: options.deadlineMs } : {}), ...(options.operations ? { operations: options.operations } : {}), ...(options.instructions ? { instructions: instructed } : {}), ...(options.runner ? { run: options.runner } : {}), ...(options.fromParent ? { fromParent: options.fromParent } : {}), dialogs: options.dialogs ?? new DialogService({ records }), ...(options.worker ? { worker: () => true } : {}), ...(options.refuseInChildren ? { refuseInChildren: options.refuseInChildren } : {}), ...(options.pendingInstructions ? { pendingInstructions: options.pendingInstructions } : {}) });
   const outputs: any[] = [];
   const answers: (string | undefined)[] = [];
   const selects: { title: string; choices: string[]; options?: { signal?: AbortSignal; blockedKind?: string } }[] = [];
@@ -3157,7 +3157,6 @@ test('an answer to a held request stands over an auditor that was still judging 
   ];
   for (const { allow, status, by, input } of cases) {
     for (const decision of ['allow', 'escalate']) {
-      if ('extendMinutes' in input && decision === 'escalate') continue;
       const h = harness();
       try {
         if ('extendMinutes' in input) await admit(h, 1, 'a');
@@ -3183,6 +3182,53 @@ test('an answer to a held request stands over an auditor that was still judging 
       } finally { h.close(); }
     }
   }
+});
+
+test('an off or a changing sandbox while the auditor judges is never answered as granted', async () => {
+  for (const decision of ['allow', 'deny', 'escalate']) {
+    for (const change of ['off', 'changing']) {
+      let halted = false;
+      const h = harness({ halted: () => halted });
+      try {
+        h.held.hold({ effect: 'get', host: 'a.invalid', minutes: 60, reason: '' });
+        const answer = reply(decision);
+        h.outputs.push({ get stopReason() {
+          if (h.held.count) {
+            h.held.answer('1', true);
+            if (change === 'off') halted = true; else (h.session as unknown as { state: string }).state = 'changing';
+          }
+          return answer.stopReason;
+        }, content: answer.content });
+        const outcome = h.run({ effect: 'get a.invalid', reason: 'again' });
+        if (change === 'off') assert.equal(((await outcome).details as any).reason, 'mode-off', decision);
+        else await assert.rejects(outcome, /the sandbox was changing/, decision);
+      } finally { h.close(); }
+    }
+  }
+});
+
+test('a refusal that arrives while a dialog for the same host is open stands over an allow in it', async () => {
+  for (const [effect, scope] of [['get', 'host'], ['send', 'send'], ['send', 'host']] as const) {
+    const h = harness({ auditor: false, dialogs: { canAsk: () => true, ask: async () => {
+      if (scope === 'send') h.held.answer('1', false); else h.session.denyNetwork('a.invalid');
+      return { kind: 'chosen', choice: '許可' };
+    } } as unknown as DialogService });
+    try {
+      h.held.hold({ effect: 'send', host: 'a.invalid', minutes: 60, reason: '' });
+      const outcome = await h.run({ effect: `${effect} a.invalid`, reason: 'again' });
+      assert.equal((outcome.details as any).reason, scope === 'send' ? 'user-denied-send' : 'user-denied', `${effect} ${scope}`);
+      assert.deepEqual(h.session.activeGrants(), []);
+    } finally { h.close(); }
+  }
+});
+
+test('a refusal of the user is handed to the running subagents', async () => {
+  const refused: unknown[] = [];
+  const { h } = await heldHarness('send', { refuseInChildren: (...refusal) => { refused.push(refusal); } });
+  try {
+    h.held.answer('1', false);
+    assert.deepEqual(refused, [['send', 'away.invalid']]);
+  } finally { h.close(); }
 });
 
 test('a grant or a refusal for the same host takes back the held requests it decided, and no other', async () => {

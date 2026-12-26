@@ -111,7 +111,7 @@ export function dialogQuestionError(value: unknown): DialogQuestionError | undef
   return undefined;
 }
 
-/** Text from another session with every control or invisible character spelled out, so two texts that differ look different. */
+/** Text from another session with its control and format characters spelled out. */
 export const visible = (text: string, multiline: boolean) => text.replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, character =>
   multiline && character === '\n' ? character : `\\u{${character.codePointAt(0)!.toString(16)}}`);
 export const dialogSourceTitle = (peer: { name: string; cwd: string }, title: string) =>

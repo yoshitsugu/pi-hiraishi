@@ -244,6 +244,13 @@ test('a worker that sends more than the limit, or one id twice, loses its connec
   }
 });
 
+test("a token in a request's reason is hidden before the reason is cut, also in the session that asked", () => {
+  const token = 'ab'.repeat(32);
+  const h = held({ server: () => ({ redact: (text: string) => text.replaceAll(token, '[redacted]') }) as RouteServer });
+  h.requests.hold(asked('a.invalid', 'send', `${'x'.repeat(280)}${token}`));
+  assert.match(h.requests.lines()[1]!, /x\[redacted\]$/);
+});
+
 test('a worker directory that only looks like another is shown apart', () => {
   const h = held();
   h.requests.receive({ name: 'fix', cwd: '/work/app\u200b' }, randomUUID(), asked());

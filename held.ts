@@ -220,7 +220,7 @@ export class HeldRequests {
       : decision.outcome === 'denied' ? `保留 ${number} を拒否しました。このあとも ${request.effect === 'send' ? `https://${request.host}/ への送信` : `https://${request.host}/`} を拒否し続けます。`
       : decision.outcome === 'stopped' ? `off の間は許可できません。保留 ${number} は残っています。${where}/hiraishi on を打ってから、もう一度許可してください。`
       : decision.outcome === 'open' ? `保留 ${number} の宛先は、今のモードか付与ですでに通ります。新しい付与は作っていません。エージェントに知らせを送りました。`
-      : decision.outcome === 'not-ready' ? `会話の要約中か、サンドボックスが切り替え中、または使えない状態です。保留 ${number} は残っています。少し待ってから、もう一度決めてください。`
+      : decision.outcome === 'not-ready' ? `今は受け取れません。会話の要約中、エージェントの応答の切れ目、サンドボックスの切り替え中か、サンドボックスが使えない状態です。保留 ${number} は残っています。少し待ってから、もう一度決めてください。`
       : `保留 ${number} は許可できません。今の規則が ${describe(row)} を拒否します(${decision.outcome === 'rules' ? decision.code : ''})。一覧から外しました。`}`);
   }
 
