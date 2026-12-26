@@ -50,7 +50,7 @@ function packagesOf(lockfile: Lockfile) {
 }
 
 async function fetchPackument(name: string): Promise<Packument> {
-  const response = await fetch(`https://registry.npmjs.org/${name.replace('/', '%2f')}`, { signal: AbortSignal.timeout(60_000) });
+  const response = await fetch(`https://registry.npmjs.org/${encodeURIComponent(name)}`, { signal: AbortSignal.timeout(60_000) });
   if (!response.ok) throw new Error(`The npm registry answered ${response.status} for ${name}`);
   return await response.json() as Packument;
 }
