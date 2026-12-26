@@ -1,0 +1,9 @@
+{
+  "name": "pi-hiraishi-ci",
+  "description": "Tools that CI runs on the lockfiles, locked apart from the extension's own dependencies",
+  "private": true,
+  "type": "module",
+  "devDependencies": {
+    "lockfile-lint": "5.1.1"
+  }
+}

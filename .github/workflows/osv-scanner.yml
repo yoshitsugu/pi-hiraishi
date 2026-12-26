@@ -1,0 +1,48 @@
+name: OSV-Scanner
+
+# Apart from CI, so that a new advisory or an outage of osv.dev or deps.dev does not hide the test results.
+on:
+  push:
+    branches: [main]
+  pull_request:
+  schedule:
+    # Advisories appear without a change here. Mondays 09:17 in Japan.
+    - cron: '17 0 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  scan:
+    name: Vulnerabilities and licenses
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env:
+      VERSION: 2.8.0
+      # osv-scanner_linux_amd64 in the release's osv-scanner_SHA256SUMS
+      SHA256: 8ef2f8645e489d8801cfa658c6e7baca2a51e8972170a09e80bedd4ccb768494
+      LICENSES: MIT,Apache-2.0,BSD-2-Clause,BSD-3-Clause,ISC,BlueOak-1.0.0,0BSD,Python-2.0
+
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+
+      - name: Install OSV-Scanner
+        run: |
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/osv-scanner" \
+            "https://github.com/google/osv-scanner/releases/download/v$VERSION/osv-scanner_linux_amd64"
+          echo "$SHA256  $RUNNER_TEMP/osv-scanner" | sha256sum --check
+          chmod +x "$RUNNER_TEMP/osv-scanner"
+
+      # Exits with an error when a lookup fails, and counts a license that deps.dev does not know as not allowed.
+      # --licenses needs the "=": without it the list is read as a directory to scan.
+      - name: Scan the lockfiles
+        run: |
+          "$RUNNER_TEMP/osv-scanner" scan source --config osv-scanner.toml "--licenses=$LICENSES" \
+            --lockfile package-lock.json --lockfile ci/package-lock.json
