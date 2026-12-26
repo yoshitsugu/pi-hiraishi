@@ -9,6 +9,7 @@ import hiraishi, { executed, noteRefusal } from './hiraishi.ts';
 import { Records } from './records.ts';
 import { onBranch, recordedInProcess } from './instructions.ts';
 import type { ExtensionAPI } from '@earendil-works/pi-coding-agent';
+import { SandboxManager } from '@anthropic-ai/sandbox-runtime';
 
 function harness(flags: Record<string, string | boolean> = {}, session: { file?: string; dir?: string; noSessionManager?: boolean } = {}) {
   const handlers = new Map<string, any>(); const tools = new Map<string, any>(); const commands = new Map<string, any>(); const flagDefs = new Map<string, any>();
@@ -473,13 +474,16 @@ test('an instruction the session log could not take still counts, and the notice
   recordedInProcess().clear();
 });
 
-const sandboxed = spawnSync('/usr/bin/bwrap', ['--unshare-user', '--unshare-pid', '--ro-bind', '/', '/', '--', '/bin/true']).status === 0 || process.env.HIRAISHI_REQUIRE_SANDBOX === '1';
+const socatPath = process.env.HIRAISHI_TEST_SOCAT;
+const sandboxed = process.env.HIRAISHI_REQUIRE_SANDBOX === '1' ||
+  !SandboxManager.checkDependencies().errors.some(error => !(socatPath && error === 'socat not installed')) &&
+  spawnSync('/usr/bin/bwrap', ['--unshare-user', '--unshare-pid', '--ro-bind', '/', '/', '--', '/bin/true']).status === 0;
 test('the extension starts no host command from a directory that only a subagent could write', { skip: !sandboxed }, async () => {
   const root = realpathSync(mkdtempSync('/tmp/hiraishi-reach-wiring-'));
   const old = process.env.HIRAISHI_CONFIG; process.env.HIRAISHI_CONFIG = `${root}/config`;
   for (const dir of ['project', 'tools', 'safe']) mkdirSync(`${root}/${dir}`);
   for (const dir of ['tools', 'safe']) writeFileSync(`${root}/${dir}/tool`, '#!/bin/sh\necho ran\n', { mode: 0o755 });
-  writeFileSync(process.env.HIRAISHI_CONFIG, JSON.stringify({ networkMode: 'off', maxReadWrite: [`${root}/tools`],
+  writeFileSync(process.env.HIRAISHI_CONFIG, JSON.stringify({ networkMode: 'off', ...(socatPath ? { socatPath } : {}), maxReadWrite: [`${root}/tools`],
     hostCommands: ['tools', 'safe'].map(name => ({ name, path: `${root}/${name}/tool`, operations: [{ name: 'run', argv: ['go'] }] })) }));
   const h = harness({}, { file: `${root}/s.jsonl`, dir: root });
   h.ctx.cwd = `${root}/project`;
