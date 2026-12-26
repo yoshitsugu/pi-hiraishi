@@ -1,8 +1,10 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-warn() { printf 'hiraishi-publish: %s\n' "$*" >&2 || true; }
-die() { warn "$@"; exit 1; }
+# Messages have a descriptor of their own, because a signal can arrive while stderr is redirected.
+exec 8>&2
+warn() { printf 'hiraishi-publish: %s\n' "$*" >&8; }
+die() { warn "$@" || true; exit 1; }
 
 # Reopening /dev/stderr fails when stderr is a pipe, so duplicate the descriptor once.
 errdst=9
@@ -45,6 +47,7 @@ workdir=$(realpath -e -- "$1" 2>&"$errdst") || die "cannot resolve workdir: $1"
 tmp=
 # Whether the branch is on the remote: no, unknown (from the start of the push until its result is known) or yes.
 published=no
+stopped=
 # Every end of the run from here on comes to this function, and only `published` decides what it reports: 0 with the
 # result on stdout, 1 when nothing was published, 3 when a branch is or may be on the remote although stdout does not
 # say so.
@@ -53,21 +56,22 @@ finish() {
   trap - EXIT
   local status=1
   case $published in
+    no) [[ -z $stopped ]] || warn 'stopped before the push; nothing was published' || true ;;
     yes)
       status=0
       printf 'branch: %s\ntip: %s\ncommits: %s\n' "$branch" "$tip" "$count" 2>&"$errdst" || {
         status=3
-        warn "$branch was published, but the result could not be written"
+        warn "$branch was published, but the result could not be written" || true
       } ;;
     unknown)
       status=3
-      warn "the result of the push is not known: $branch may be on the remote; look for it there before publishing again" ;;
+      warn "the result of the push is not known: $branch may be on the remote; look for it there before publishing again" || true ;;
   esac
   rm -rf -- "$tmp" 2>&"$errdst" || true
   exit "$status"
 }
 trap finish EXIT
-trap '[[ $published != no ]] || warn "stopped before the push; nothing was published"; finish' HUP INT TERM
+trap 'stopped=1; finish' HUP INT TERM
 
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/hiraishi-publish.XXXXXX" 2>&"$errdst") || die 'cannot create a temporary directory'
 
@@ -134,7 +138,7 @@ g() {
     -c fetch.unpackLimit=1 \
     -c transfer.unpackLimit=1 \
     -c submodule.recurse=false \
-    "$@" 2>&"$errdst"
+    "$@" 2>&"$errdst" 8>&-
 }
 
 g fetch --quiet --no-tags --no-recurse-submodules "$remote" HEAD >/dev/null ||
@@ -192,16 +196,16 @@ branch="hiraishi/$now-${tip:0:8}-$random"
 push_branch() {
   g push --quiet --porcelain --no-follow-tags "--force-with-lease=refs/heads/$branch:" "$@" "$remote" "$tip:refs/heads/$branch"
 }
-# A remote that would not take the branch (no write access, the name exists) says so here, while nothing is sent.
-push_branch --dry-run >/dev/null || die 'the remote does not accept a push of a new branch'
+# A remote that would not take the branch usually says so here, while nothing is sent.
+push_branch --dry-run >/dev/null || die 'the dry run of the push failed: no connection, no write access, or the branch exists'
 
 # Said before the push, because a caller that kills this script may read nothing written after that.
-warn "pushing $branch"
+warn "pushing $branch" || die 'cannot write to stderr'
 published=unknown
 if ! report=$(push_branch); then
   # Only a refusal the remote reported is a no: after a broken connection it may still create the branch, even later.
-  [[ $report == *'rejected]'* ]] || exit 1
+  [[ $report == *$'\t[remote rejected] '* ]] || finish
   published=no
-  die 'push failed'
+  die 'the remote refused the push; nothing was published'
 fi
 published=yes

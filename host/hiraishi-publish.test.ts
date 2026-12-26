@@ -11,6 +11,8 @@ const identity = ['-c', 'user.name=Hiraishi Test', '-c', 'user.email=hiraishi@ex
 const env: Record<string, string | undefined> = { ...process.env, GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_SYSTEM: '/dev/null', GIT_CONFIG_NOSYSTEM: '1', GIT_TERMINAL_PROMPT: '0', LC_ALL: 'C', LANG: 'C' };
 delete env.HOME;
 delete env.XDG_STATE_HOME;
+// With it the script would not start `timeout`, and a signal a fake git sends to its group would reach the test runner.
+delete env.HIRAISHI_PUBLISH_INNER;
 const realGit = spawnSync('sh', ['-c', 'command -v git'], { encoding: 'utf8' }).stdout.trim();
 const MAX_BUNDLE_BYTES = 50 * 1024 * 1024;
 
@@ -42,6 +44,8 @@ function fixture(): Fixture {
 
   const remote = join(root, 'remote.git');
   git(root, 'init', '--quiet', '--bare', remote);
+  // A push would leave maintenance running in the remote, which could then not be removed at the end of the test.
+  git(remote, 'config', 'receive.autogc', 'false');
 
   const seed = join(root, 'seed');
   mkdirSync(seed);
@@ -151,7 +155,7 @@ function installFakeGit(fx: Fixture): string {
     'if [ -n "${FAKE_KILL_AT_PUSH:-}" ] && [ -n "$refspec" ]; then kill -KILL 0; fi',
     'if [ -n "${FAKE_STOP_AT:-}" ]; then',
     '  for arg in "$@"; do',
-    '    if [ "$arg" = "$FAKE_STOP_AT" ]; then kill -TERM 0; fi',
+    '    if [ "$arg" = "$FAKE_STOP_AT" ]; then kill -"$FAKE_STOP_SIGNAL" 0; fi',
     '  done',
     'fi',
     'exec "$real" "$@"',
@@ -310,7 +314,7 @@ test('does not push when the remote would not accept the branch', () => withFixt
   const fake = installFakeGit(fx);
   const result = publish(fx, fx.work, fx.bundle, { PATH: fakePath(fake), FAKE_FAIL_DRY_RUN: '1' });
   assert.equal(result.status, 1);
-  assert.match(result.stderr, /does not accept a push/);
+  assert.match(result.stderr, /dry run of the push failed/);
   assert.deepEqual(remoteBranches(fx), []);
 }));
 
@@ -365,8 +369,9 @@ test('fails when the target branch appears immediately before the push', () => w
   const result = publish(fx, fx.work, fx.bundle, {
     PATH: fakePath(fake), FAKE_RACE_REMOTE: fx.remote, FAKE_RACE_MARKER: marker,
   });
-  assert.notEqual(result.status, 0);
-  assert.match(result.stderr, /push failed/);
+  // A branch of that name is on the remote, and the script cannot tell whose it is.
+  assert.equal(result.status, 3, result.stderr);
+  assert.match(result.stderr, /may be on the remote/);
   assert.ok(remoteBranches(fx).every(line => line.endsWith(` ${fx.base}`)), 'an existing branch was moved or a new branch was pushed');
   assert.equal(git(fx.remote, 'rev-parse', 'refs/heads/main'), fx.base);
 }));
@@ -392,7 +397,7 @@ test('says that nothing was published when the remote refuses the push', () => w
   chmodSync(hook, 0o755);
   const result = publish(fx, fx.work, fx.bundle);
   assert.equal(result.status, 1, result.stderr);
-  assert.match(result.stderr, /push failed/);
+  assert.match(result.stderr, /refused the push; nothing was published/);
   assert.deepEqual(remoteBranches(fx), []);
 }));
 
@@ -406,15 +411,26 @@ for (const [after, what] of [['cut', 'the connection breaks'], ['limit', 'the ti
 
 test('names the branch before the push starts', () => withFixture(fx => {
   const result = publish(fx, fx.work, fx.bundle, { PATH: fakePath(installFakeGit(fx)), FAKE_KILL_AT_PUSH: '1' });
-  assert.notEqual(result.status, 1);
+  assert.equal(result.signal, 'SIGKILL');
   assert.match(result.stderr, /pushing hiraishi\//);
   assert.doesNotMatch(result.stderr, /may be on the remote/);
 }));
 
+// Bash handles the signal while the redirections of the step it was in are still in force.
 test('says that nothing was published when it is stopped before the push', () => withFixture(fx => {
-  const result = publish(fx, fx.work, fx.bundle, { PATH: fakePath(installFakeGit(fx)), FAKE_STOP_AT: 'rev-list' });
-  assert.equal(result.status, 1, result.stderr);
-  assert.match(result.stderr, /stopped before the push/);
+  const PATH = fakePath(installFakeGit(fx));
+  for (const [signal, step] of [['TERM', 'cat-file'], ['HUP', 'cat-file'], ['INT', 'rev-parse']] as const) {
+    const result = publish(fx, fx.work, fx.bundle, { PATH, FAKE_STOP_AT: step, FAKE_STOP_SIGNAL: signal });
+    assert.equal(result.status, 1, `${signal}: ${result.stderr}`);
+    assert.match(result.stderr, /stopped before the push; nothing was published/, signal);
+    assert.deepEqual(readdirSync(fx.root).filter(name => name.startsWith('hiraishi-publish.')), [], signal);
+  }
+  assert.deepEqual(remoteBranches(fx), []);
+}));
+
+test('does not push when the branch cannot be announced', () => withFixture(fx => {
+  const result = publish(fx, fx.work, fx.bundle, {}, ['bash', '-c', '"$@" 2>/dev/full', 'bash']);
+  assert.equal(result.status, 1);
   assert.deepEqual(remoteBranches(fx), []);
 }));
 

@@ -54,20 +54,26 @@ tip: 0123abcdef...
 commits: 2
 ```
 
-終了コードは、ブランチが remote にあるかどうかを表します。一時ディレクトリを削除できないなど、push のあとの失敗では変わりません。
+終了コードと標準エラーの文言は、ブランチが remote にあるかどうかを表します。一時ディレクトリを削除できないなど、
+push のあとの失敗では変わりません。ブランチ名は push を始める直前に `pushing <ブランチ名>` として標準エラーに出します。
+`hiraishi_host` は終了コードを返さないので、子は文言で見分けます。上から順に当てはめてください。
 
-| 終了コード | 意味 | 標準エラー |
+| 出力 | 終了コード | 意味 |
 | --- | --- | --- |
-| 0 | 公開できた | `pushing <ブランチ名>` |
-| 1 | 何も公開していない。原因を直して、もう一度実行できる | 理由 |
-| 3 | ブランチが remote にある、またはあるかもしれない。確かめてから、もう一度実行するか決める | `<ブランチ名> may be on the remote` または `<ブランチ名> was published, but the result could not be written` |
+| 上の 3 行がある | 0 | 公開できた |
+| `Host command cancelled.` だけ(`hiraishi_host` の取り消し) | なし | 不明。ブランチ名も届かない |
+| `pushing <ブランチ名>` がない | 1 など | 何も公開していない。原因を直して、もう一度実行できる |
+| `the remote refused the push; nothing was published` がある | 1 | 同上 |
+| それ以外(`<ブランチ名> may be on the remote` など) | 3 など | ブランチが remote にある、またはあるかもしれない |
 
-ブランチ名は push を始める直前に `pushing <ブランチ名>` として標準エラーに出します。SIGKILL などで上の表にない終わり方をしたときは、
-この行がなければ何も公開していません。この行があり、標準出力の 3 行がなければ、3 と同じく remote でそのブランチを確かめてください。
+不明なときとブランチがあるかもしれないときは、もう一度実行する前に remote を確かめてください。ブランチ名には先端 sha が入っています。
 
-`hiraishi_host` は終了コードを返さないので、子は標準エラーの文言で見分けます。`hiraishi_host` の側の時間切れでは、
-そのあとに出した文言は届かず、取り消しでは何も届きません。`timeoutSeconds` は 310 より大きくし、呼び出しでは指定しないでください
-(呼び出しで指定できるのは 300 までなので、wrapper の時間切れより先に止まります)。
+```sh
+git ls-remote --heads <remote> 'refs/heads/hiraishi/*-<先端 sha の先頭 8 桁>-*'
+```
+
+`hiraishi_host` の側で時間切れになると、そのあとに出した文言は届きません。`timeoutSeconds` は 310 より大きくし、
+呼び出しでは指定しないでください(呼び出しで指定できるのは 300 までなので、wrapper の時間切れより先に止まります)。
 
 認証情報は出力しません。認証は host の ssh-agent と deploy key を前提にします。
 hostCommands 経由で使う場合は `SSH_AUTH_SOCK` を `env` で渡してください。
@@ -180,7 +186,7 @@ git bundle create .hiraishi-out.bundle origin/main..HEAD
 終了時の一時ディレクトリ削除は trap によるベストエフォートです。SIGKILL や host の crash では残るため、
 stale な一時ディレクトリの定期削除 (systemd-tmpfiles など) は host 管理者の責務です。
 
-git と Node.js の stderr は捨てます。子に返るのは固定の文言だけです。詳細が要るときは host 管理者が
+git と Node.js の stderr は捨てます。子に返るのは固定の文言とブランチ名だけです。詳細が要るときは host 管理者が
 `HIRAISHI_PUBLISH_DEBUG=1` を設定して手で実行します。この変数は hostCommands の env allowlist には入れないでください。
 子が自分で渡した引数の値はそのまま返すことがあります。
 
@@ -229,4 +235,4 @@ node --test host/hiraishi-publish.test.ts
 `push --dry-run` 失敗、count/list の `rev-list` 失敗、`cat-file` 失敗、grep の異常終了、push 直前の同名ブランチ競合、
 bundle の symlink 差し替え、作業ディレクトリの `.git` 削除、制御文字入りパス、空・制御文字・末尾 LF 入り remote、
 fetch の unpack limit、git の保守処理の停止、一時ディレクトリを削除できないとき、remote の拒否、
-push 中の切断・時間切れ・SIGKILL、push 前の中断、標準出力に書けないとき、timeout 不在時の起動チェック、HOME / XDG_STATE_HOME へ書かないこと、子の `.git` 細工を確認します。
+push 中の切断・時間切れ・SIGKILL、push 前の中断、標準出力や標準エラーに書けないとき、timeout 不在時の起動チェック、HOME / XDG_STATE_HOME へ書かないこと、子の `.git` 細工を確認します。
