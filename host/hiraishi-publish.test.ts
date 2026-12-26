@@ -11,6 +11,8 @@ const identity = ['-c', 'user.name=Hiraishi Test', '-c', 'user.email=hiraishi@ex
 const env: Record<string, string | undefined> = { ...process.env, GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_SYSTEM: '/dev/null', GIT_CONFIG_NOSYSTEM: '1', GIT_TERMINAL_PROMPT: '0', LC_ALL: 'C', LANG: 'C' };
 delete env.HOME;
 delete env.XDG_STATE_HOME;
+// With it the script would not start `timeout`, and a signal a fake git sends to its group would reach the test runner.
+delete env.HIRAISHI_PUBLISH_INNER;
 const realGit = spawnSync('sh', ['-c', 'command -v git'], { encoding: 'utf8' }).stdout.trim();
 const MAX_BUNDLE_BYTES = 50 * 1024 * 1024;
 
@@ -42,6 +44,8 @@ function fixture(): Fixture {
 
   const remote = join(root, 'remote.git');
   git(root, 'init', '--quiet', '--bare', remote);
+  // A push would leave maintenance running in the remote, which could then not be removed at the end of the test.
+  git(remote, 'config', 'receive.autogc', 'false');
 
   const seed = join(root, 'seed');
   mkdirSync(seed);
@@ -65,8 +69,9 @@ function writeAllowlist(bin: string, repos: { path: string; remote: string }[]) 
   writeFileSync(join(bin, 'publish-allow.json'), JSON.stringify({ repos }));
 }
 
-function publish(fx: Fixture, workdir: string, bundle: string, extraEnv: Record<string, string> = {}) {
-  return spawnSync(join(fx.bin, 'hiraishi-publish'), [workdir, bundle], {
+function publish(fx: Fixture, workdir: string, bundle: string, extraEnv: Record<string, string> = {}, wrapper: string[] = []) {
+  const [command, ...args] = [...wrapper, join(fx.bin, 'hiraishi-publish'), workdir, bundle];
+  return spawnSync(command!, args, {
     cwd: fx.bin, encoding: 'utf8', timeout: 120_000,
     env: { ...env, HOME: fx.home, XDG_STATE_HOME: join(fx.root, 'state'), TMPDIR: fx.root, HIRAISHI_PUBLISH_DEBUG: '', ...extraEnv },
   });
@@ -91,11 +96,14 @@ function installFakeGit(fx: Fixture): string {
     `real='${realGit}'`,
     'if [ -n "${FAKE_ARG_LOG:-}" ]; then printf \'%s\\n\' "$*" >> "$FAKE_ARG_LOG"; fi',
     'refspec=',
+    'dry=',
     'for arg in "$@"; do',
     '  case "$arg" in',
+    '    --dry-run) dry=1 ;;',
     '    *:refs/heads/*) refspec=$arg ;;',
     '  esac',
     'done',
+    'if [ -n "$dry" ]; then refspec=; [ -z "${FAKE_FAIL_DRY_RUN:-}" ] || exit 128; fi',
     'if [ -n "${FAKE_FAIL_REV_LIST:-}" ]; then',
     '  for arg in "$@"; do',
     '    if [ "$arg" = "rev-list" ]; then exit 128; fi',
@@ -118,11 +126,6 @@ function installFakeGit(fx: Fixture): string {
     '    if [ "$arg" = "cat-file" ]; then exit 128; fi',
     '  done',
     'fi',
-    'if [ -n "${FAKE_FAIL_LS_REMOTE:-}" ]; then',
-    '  for arg in "$@"; do',
-    '    if [ "$arg" = "ls-remote" ]; then exit 128; fi',
-    '  done',
-    'fi',
     'if [ -n "${FAKE_VERIFY_REPLACE:-}" ] && [ -n "${FAKE_VERIFY_PATH:-}" ] && [ ! -e "${FAKE_MARKER:-/nonexistent}" ]; then',
     '  for arg in "$@"; do',
     '    if [ "$arg" = "verify" ]; then',
@@ -142,6 +145,19 @@ function installFakeGit(fx: Fixture): string {
     '    fi',
     '  done',
     'fi',
+    // The push goes through, and then the connection breaks or the time limit ends the run. `timeout` leads the group.
+    'if [ -n "${FAKE_AFTER_PUSH:-}" ] && [ -n "$refspec" ]; then',
+    '  "$real" "$@" || exit 1',
+    '  [ "$FAKE_AFTER_PUSH" = cut ] && exit 128',
+    '  kill -ALRM "$(ps -o pgid= -p $$ | tr -d \' \')"',
+    '  exec sleep 30',
+    'fi',
+    'if [ -n "${FAKE_KILL_AT_PUSH:-}" ] && [ -n "$refspec" ]; then kill -KILL 0; fi',
+    'if [ -n "${FAKE_STOP_AT:-}" ]; then',
+    '  for arg in "$@"; do',
+    '    if [ "$arg" = "$FAKE_STOP_AT" ]; then kill -"$FAKE_STOP_SIGNAL" 0; fi',
+    '  done',
+    'fi',
     'exec "$real" "$@"',
   ].join('\n') + '\n';
   const path = join(dir, 'git');
@@ -154,11 +170,11 @@ function fakePath(fakeDir: string) {
   return `${fakeDir}:${env.PATH ?? ''}`;
 }
 
-function installFakeGrep(fx: Fixture, code: number): string {
-  const dir = join(fx.root, 'fakegrep');
+function installFake(fx: Fixture, name: string, body: string): string {
+  const dir = join(fx.root, `fake-${name}`);
   mkdirSync(dir);
-  writeFileSync(join(dir, 'grep'), `#!/bin/sh\nexit ${code}\n`);
-  chmodSync(join(dir, 'grep'), 0o755);
+  writeFileSync(join(dir, name), `#!/bin/sh\n${body}\n`);
+  chmodSync(join(dir, name), 0o755);
   return dir;
 }
 
@@ -294,11 +310,11 @@ test('refuses a bundle with more than one head', () => withFixture(fx => {
   assert.deepEqual(remoteBranches(fx), []);
 }));
 
-test('does not push when ls-remote fails', () => withFixture(fx => {
+test('does not push when the remote would not accept the branch', () => withFixture(fx => {
   const fake = installFakeGit(fx);
-  const result = publish(fx, fx.work, fx.bundle, { PATH: fakePath(fake), FAKE_FAIL_LS_REMOTE: '1' });
-  assert.notEqual(result.status, 0);
-  assert.match(result.stderr, /could not check the target branch/);
+  const result = publish(fx, fx.work, fx.bundle, { PATH: fakePath(fake), FAKE_FAIL_DRY_RUN: '1' });
+  assert.equal(result.status, 1);
+  assert.match(result.stderr, /dry run of the push failed/);
   assert.deepEqual(remoteBranches(fx), []);
 }));
 
@@ -325,14 +341,14 @@ test('does not treat a failed list rev-list as a clean history', () => withFixtu
 }));
 
 test('does not push when grep exits with an error', () => withFixture(fx => {
-  const fakeGrep = installFakeGrep(fx, 2);
+  const fakeGrep = installFake(fx, 'grep', 'exit 2');
   const result = publish(fx, fx.work, fx.bundle, { PATH: fakePath(fakeGrep) });
   assert.notEqual(result.status, 0);
   assert.match(result.stderr, /could not inspect a commit/);
   assert.deepEqual(remoteBranches(fx), []);
 }));
 
-test('passes the fetch unpack limits to git', () => withFixture(fx => {
+test('passes the fetch unpack limits to git and starts no maintenance', () => withFixture(fx => {
   const fake = installFakeGit(fx);
   const argsLog = join(fx.root, 'args.log');
   const result = publish(fx, fx.work, fx.bundle, { PATH: fakePath(fake), FAKE_ARG_LOG: argsLog });
@@ -342,6 +358,8 @@ test('passes the fetch unpack limits to git', () => withFixture(fx => {
   for (const line of fetches) {
     assert.match(line, /-c fetch\.unpackLimit=1/);
     assert.match(line, /-c transfer\.unpackLimit=1/);
+    // Maintenance would go on writing into the temporary directory after the run.
+    assert.match(line, /-c maintenance\.auto=false/);
   }
 }));
 
@@ -351,10 +369,81 @@ test('fails when the target branch appears immediately before the push', () => w
   const result = publish(fx, fx.work, fx.bundle, {
     PATH: fakePath(fake), FAKE_RACE_REMOTE: fx.remote, FAKE_RACE_MARKER: marker,
   });
-  assert.notEqual(result.status, 0);
-  assert.match(result.stderr, /push failed/);
+  // A branch of that name is on the remote, and the script cannot tell whose it is.
+  assert.equal(result.status, 3, result.stderr);
+  assert.match(result.stderr, /may be on the remote/);
   assert.ok(remoteBranches(fx).every(line => line.endsWith(` ${fx.base}`)), 'an existing branch was moved or a new branch was pushed');
   assert.equal(git(fx.remote, 'rev-parse', 'refs/heads/main'), fx.base);
+}));
+
+/** The one branch on the remote, after a run that must have pushed it. */
+function pushedBranch(fx: Fixture): string {
+  const [line, ...others] = remoteBranches(fx);
+  assert.ok(line && !others.length, `expected one branch, got ${JSON.stringify([line, ...others])}`);
+  const [ref, sha] = line.split(' ');
+  assert.equal(sha, git(fx.work, 'rev-parse', 'HEAD'));
+  return ref!.replace('refs/heads/', '');
+}
+
+test('reports a push that went through as published when the temporary directory cannot be removed', () => withFixture(fx => {
+  const result = publish(fx, fx.work, fx.bundle, { PATH: fakePath(installFake(fx, 'rm', 'exit 1')) });
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(output(result.stdout).branch, pushedBranch(fx));
+}));
+
+test('says that nothing was published when the remote refuses the push', () => withFixture(fx => {
+  const hook = join(fx.remote, 'hooks', 'pre-receive');
+  writeFileSync(hook, '#!/bin/sh\nexit 1\n');
+  chmodSync(hook, 0o755);
+  const result = publish(fx, fx.work, fx.bundle);
+  assert.equal(result.status, 1, result.stderr);
+  assert.match(result.stderr, /refused the push; nothing was published/);
+  assert.deepEqual(remoteBranches(fx), []);
+}));
+
+for (const [after, what] of [['cut', 'the connection breaks'], ['limit', 'the time limit ends the run']] as const)
+  test(`says that the result is not known when ${what} during the push`, () => withFixture(fx => {
+    const result = publish(fx, fx.work, fx.bundle, { PATH: fakePath(installFakeGit(fx)), FAKE_AFTER_PUSH: after });
+    assert.equal(result.status, 3, result.stderr);
+    assert.equal(result.stdout, '');
+    assert.ok(result.stderr.includes(`${pushedBranch(fx)} may be on the remote`), result.stderr);
+  }));
+
+test('names the branch before the push starts', () => withFixture(fx => {
+  const result = publish(fx, fx.work, fx.bundle, { PATH: fakePath(installFakeGit(fx)), FAKE_KILL_AT_PUSH: '1' });
+  assert.equal(result.signal, 'SIGKILL');
+  assert.match(result.stderr, /pushing hiraishi\//);
+  assert.doesNotMatch(result.stderr, /may be on the remote/);
+}));
+
+// Bash handles the signal while the redirections of the step it was in are still in force.
+test('says that nothing was published when it is stopped before the push', () => withFixture(fx => {
+  const PATH = fakePath(installFakeGit(fx));
+  for (const [signal, step] of [['TERM', 'cat-file'], ['HUP', 'cat-file'], ['INT', 'rev-parse']] as const) {
+    const result = publish(fx, fx.work, fx.bundle, { PATH, FAKE_STOP_AT: step, FAKE_STOP_SIGNAL: signal });
+    assert.equal(result.status, 1, `${signal}: ${result.stderr}`);
+    assert.match(result.stderr, /stopped before the push; nothing was published/, signal);
+    assert.deepEqual(readdirSync(fx.root).filter(name => name.startsWith('hiraishi-publish.')), [], signal);
+  }
+  assert.deepEqual(remoteBranches(fx), []);
+}));
+
+test('does not push when the branch cannot be announced', () => withFixture(fx => {
+  const PATH = fakePath(installFakeGit(fx));
+  for (const [index, stderr] of ['/dev/full', '>(exit 0)'].entries()) {
+    const argsLog = join(fx.root, `args-${index}.log`);
+    const result = publish(fx, fx.work, fx.bundle, { PATH, FAKE_ARG_LOG: argsLog }, ['bash', '-c', `"$@" 2> ${stderr}`, 'bash']);
+    assert.equal(result.status, 1, stderr);
+    assert.match(readFileSync(argsLog, 'utf8'), / --dry-run /, stderr);
+    assert.deepEqual(readdirSync(fx.root).filter(name => name.startsWith('hiraishi-publish.')), [], stderr);
+  }
+  assert.deepEqual(remoteBranches(fx), []);
+}));
+
+test('names the published branch on stderr when nobody reads the result', () => withFixture(fx => {
+  const result = publish(fx, fx.work, fx.bundle, {}, ['bash', '-c', '"$@" > >(exit 0)', 'bash']);
+  assert.equal(result.status, 3, result.stderr);
+  assert.ok(result.stderr.includes(`${pushedBranch(fx)} was published`), result.stderr);
 }));
 
 test('keeps using the opened bundle when the original path is replaced by a symlink', () => withFixture(fx => {

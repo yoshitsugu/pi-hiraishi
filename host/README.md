@@ -46,13 +46,36 @@ hiraishi-publish <作業ディレクトリの絶対パス> <bundle ファイル�
 
 workdir と bundle の絶対パスに制御文字は含められません。
 
-標準出力は次の 3 行だけです。
+公開できたときの標準出力は次の 3 行だけです。
 
 ```
 branch: hiraishi/20250102T030405Z-0123abcd-1a2b3c4d
 tip: 0123abcdef...
 commits: 2
 ```
+
+終了コードと標準エラーの文言は、ブランチが remote にあるかどうかを表します。一時ディレクトリを削除できないなど、
+push のあとの失敗では変わりません。ブランチ名は push を始める直前に `pushing <ブランチ名>` として標準エラーに出します。
+`hiraishi_host` は終了コードを返さないので、子は文言で見分けます。上から順に当てはめてください。
+
+| 出力 | 終了コード | 意味 |
+| --- | --- | --- |
+| 上の 3 行がある | 0(後片付けが長引いて強制終了されると 137) | 公開できた |
+| `Host command cancelled.` だけ(`hiraishi_host` の取り消し) | なし | 不明。ブランチ名も届かない |
+| `pushing <ブランチ名>` がない | 1 など | 何も公開していない。原因を直して、もう一度実行できる |
+| `nothing was published` がある | 1 | 同上 |
+| それ以外(`<ブランチ名> may be on the remote` など) | 3 など | ブランチが remote にある、またはあるかもしれない |
+
+不明なときとブランチがあるかもしれないときは、もう一度実行する前に remote を確かめてください。ブランチ名には先端 sha が入っています。
+接続が切れた直後は、remote があとからブランチを作ることがあるので、少し待ってから確かめます。
+見つかったブランチは、同じ commit を別の実行で公開したものかもしれません。先端 sha が全桁で一致すれば中身は同じなので、公開し直す必要はありません。
+
+```sh
+git ls-remote --heads <remote> 'refs/heads/hiraishi/*-<先端 sha の先頭 8 桁>-*'
+```
+
+`hiraishi_host` の側で時間切れになると、そのあとに出した文言は届きません。`timeoutSeconds` は 310 より大きくし、
+呼び出しでは指定しないでください(呼び出しで指定できるのは 300 までなので、wrapper の時間切れより先に止まります)。
 
 認証情報は出力しません。認証は host の ssh-agent と deploy key を前提にします。
 hostCommands 経由で使う場合は `SSH_AUTH_SOCK` を `env` で渡してください。
@@ -150,20 +173,22 @@ git bundle create .hiraishi-out.bundle origin/main..HEAD
    以降の verify / list-heads / fetch はそのコピーだけを使い、元のパスは再利用しない。
 3. 一時ディレクトリに使い捨ての `git init --bare` を作る。`GIT_CONFIG_GLOBAL` / `GIT_CONFIG_SYSTEM` を無効化し、
    `core.hooksPath=/dev/null`、protocol を https/ssh/file に限定し、全体を 300 秒の `timeout` で制限する。
+   `maintenance.auto=false` で、実行が終わったあとも一時ディレクトリに書き続ける git の保守処理を起動させない。
 4. allowlist の remote から既定ブランチの先端だけを fetch する (base)。子の ref から base は決めない。
 5. bundle を `git bundle verify` してから一時 ref に fetch し、先端 sha を確定する。fetch には
    `fetch.unpackLimit=1` / `transfer.unpackLimit=1` を付け、pack を展開しない。
 6. base が先端の祖先であること、commit 数が 50 以下であることを確認する。
 7. `base..先端` の各 commit の raw データに禁止されたセッション表記がないことを確認する。
 8. ブランチ名を `hiraishi/<UTC 日時>-<先端 sha の先頭 8 桁>-<乱数 8 桁>` として publisher が決める。子は指定できない。
-9. 同じ名前のブランチが remote にないことを確認し、`git push <remote> <先端 sha>:refs/heads/<ブランチ名>` を
+9. `git push --dry-run` で、remote が push を受け付けることと同じ名前のブランチがないことを確認し(書き込みの可否を push の時点まで調べない remote もある)、`git push <remote> <先端 sha>:refs/heads/<ブランチ名>` を
    `--force-with-lease=refs/heads/<ブランチ名>:` (期待値は「存在しない」) 付きで実行する。無条件 force は使わない。
-   `HEAD` は使わない。
+   `HEAD` は使わない。push が失敗したとき、公開していないと判断するのは、remote が拒否を返した場合だけにする。
+   接続が切れた場合は、remote があとからブランチを作ることがあるので、不明として扱う。
 
 終了時の一時ディレクトリ削除は trap によるベストエフォートです。SIGKILL や host の crash では残るため、
 stale な一時ディレクトリの定期削除 (systemd-tmpfiles など) は host 管理者の責務です。
 
-git と Node.js の stderr は捨てます。子に返るのは固定の文言だけです。詳細が要るときは host 管理者が
+git と Node.js の stderr は捨てます。子に返るのは固定の文言とブランチ名だけです。詳細が要るときは host 管理者が
 `HIRAISHI_PUBLISH_DEBUG=1` を設定して手で実行します。この変数は hostCommands の env allowlist には入れないでください。
 子が自分で渡した引数の値はそのまま返すことがあります。
 
@@ -184,7 +209,7 @@ git と Node.js の stderr は捨てます。子に返るのは固定の文言�
   publisher が使うのは最初に開いた内容です。
 - open 前の種別確認と open の間は原子的ではありません。検査後に bundle を FIFO へ差し替えられると、open で最大 300 秒
   ブロックしますが、全体の timeout で停止します。これは publisher を呼んだ側の自己 DoS の範囲です。
-- 既存ブランチの有無は `ls-remote` で確認し、失敗した場合は push しません。確認と push の間の競合は
+- 既存ブランチの有無は `git push --dry-run` で確認し、失敗した場合は push しません。確認と push の間の競合は
   `--force-with-lease=refs/heads/<ブランチ名>:` (期待値は「存在しない」) で拒否します。無条件 force ではありません。
 - `fetch.unpackLimit=1` / `transfer.unpackLimit=1` で pack を展開しないようにし、51 個目の commit で打ち切りますが、
   pack の解析自体のコストは残ります。完全な DoS 対策ではありません。ディスク quota や専用 tmpfs の設定は host 管理者の責務です。
@@ -209,6 +234,7 @@ node --test host/hiraishi-publish.test.ts
 ローカルの bare リポジトリを remote にして、サンドボックス内でも動く構成です。
 正常系、prerequisite 付き bundle、allowlist 外の作業ディレクトリと symlink、作業ディレクトリ外の bundle、無関係な履歴、
 中間 commit の session 表記 (`claude.ai/code/session` と `Claude-Session:`)、51 commit、サイズ超過、複数 head、
-`ls-remote` 失敗、count/list の `rev-list` 失敗、`cat-file` 失敗、grep の異常終了、push 直前の同名ブランチ競合、
+`push --dry-run` 失敗、count/list の `rev-list` 失敗、`cat-file` 失敗、grep の異常終了、push 直前の同名ブランチ競合、
 bundle の symlink 差し替え、作業ディレクトリの `.git` 削除、制御文字入りパス、空・制御文字・末尾 LF 入り remote、
-fetch の unpack limit、timeout 不在時の起動チェック、HOME / XDG_STATE_HOME へ書かないこと、子の `.git` 細工を確認します。
+fetch の unpack limit、git の保守処理の停止、一時ディレクトリを削除できないとき、remote の拒否、
+push 中の切断・時間切れ・SIGKILL、push 前の中断、標準出力や標準エラーに書けないとき、timeout 不在時の起動チェック、HOME / XDG_STATE_HOME へ書かないこと、子の `.git` 細工を確認します。

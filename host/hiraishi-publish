@@ -1,7 +1,11 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-die() { printf 'hiraishi-publish: %s\n' "$*" >&2; exit 1; }
+# Messages have a descriptor of their own, because a signal can arrive while stderr is redirected.
+exec 8>&2
+# In a subshell, because writing to a reader that has gone away ends the process that writes.
+warn() ( printf 'hiraishi-publish: %s\n' "$*" >&8 )
+die() { warn "$@" || true; exit 1; }
 
 # Reopening /dev/stderr fails when stderr is a pipe, so duplicate the descriptor once.
 errdst=9
@@ -15,9 +19,9 @@ for tool in node git timeout realpath; do
 done
 
 # The timeout re-exec keeps one limit over every git call. It is not a security boundary: the caller already runs this
-# script and can invoke the body directly.
+# script and can invoke the body directly. --preserve-status, because only the body knows how far it got.
 if [[ "${HIRAISHI_PUBLISH_INNER:-}" != 1 ]]; then
-  HIRAISHI_PUBLISH_INNER=1 exec timeout --kill-after=10 300 bash "$0" "$@"
+  HIRAISHI_PUBLISH_INNER=1 exec timeout --preserve-status --kill-after=10 300 bash "$0" "$@"
 fi
 
 readonly MAX_BUNDLE_BYTES=$((50 * 1024 * 1024))
@@ -41,10 +45,36 @@ workdir=$(realpath -e -- "$1" 2>&"$errdst") || die "cannot resolve workdir: $1"
 
 [[ -f $ALLOWLIST ]] || die 'allowlist not found'
 
+tmp=
+# Whether the branch is on the remote: no, unknown (from the start of the push until its result is known) or yes.
+published=no
+stopped=
+# Every end of the run from here on comes to this function, and only `published` decides what it reports: 0 with the
+# result on stdout, 1 when nothing was published, 3 when a branch is or may be on the remote although stdout does not
+# say so.
+finish() {
+  trap '' HUP INT TERM PIPE
+  trap - EXIT
+  local status=1
+  case $published in
+    no) [[ -z $stopped ]] || warn 'stopped before the push; nothing was published' || true ;;
+    yes)
+      status=0
+      printf 'branch: %s\ntip: %s\ncommits: %s\n' "$branch" "$tip" "$count" 2>&"$errdst" || {
+        status=3
+        warn "$branch was published, but the result could not be written" || true
+      } ;;
+    unknown)
+      status=3
+      warn "the result of the push is not known: $branch may be on the remote; look for it there before publishing again" || true ;;
+  esac
+  rm -rf -- "$tmp" 2>&"$errdst" || true
+  exit "$status"
+}
+trap finish EXIT
+trap 'stopped=1; finish' HUP INT TERM
+
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/hiraishi-publish.XXXXXX" 2>&"$errdst") || die 'cannot create a temporary directory'
-trap 'rm -rf -- "${tmp:-}" 2>/dev/null' EXIT
-trap 'exit 130' INT
-trap 'exit 143' TERM
 
 status=0
 remote=$(node -e '
@@ -105,10 +135,11 @@ g() {
     -c protocol.ssh.allow=always \
     -c protocol.file.allow=always \
     -c fetch.recurseSubmodules=false \
+    -c maintenance.auto=false \
     -c fetch.unpackLimit=1 \
     -c transfer.unpackLimit=1 \
     -c submodule.recurse=false \
-    "$@" 2>&"$errdst"
+    "$@" 2>&"$errdst" 8>&-
 }
 
 g fetch --quiet --no-tags --no-recurse-submodules "$remote" HEAD >/dev/null ||
@@ -120,7 +151,7 @@ g bundle verify "$bundle_copy" >/dev/null || die 'bundle verification failed'
 heads=$( { g bundle list-heads "$bundle_copy" | awk '{ print $1 }' | sort -u; } 2>&"$errdst") ||
   die 'could not read the bundle heads'
 [[ -n $heads ]] || die 'bundle contains no heads'
-head_count=$( { printf '%s\n' "$heads" | wc -l; } 2>&"$errdst")
+head_count=$( { printf '%s\n' "$heads" | wc -l; } 2>&"$errdst") || die 'could not read the bundle heads'
 [[ $head_count -eq 1 ]] || die 'bundle must contain exactly one head'
 tip=$heads
 [[ $tip =~ ^[0-9a-f]{40}$ ]] || die 'bundle head is not a supported commit id'
@@ -160,11 +191,22 @@ done <"$commits"
 
 random=$( { od -An -N4 -tx1 /dev/urandom | tr -d ' \n'; } 2>&"$errdst") || die 'cannot generate a random value'
 [[ $random =~ ^[0-9a-f]{8}$ ]] || die 'cannot generate a random value'
-branch="hiraishi/$(date -u +%Y%m%dT%H%M%SZ)-${tip:0:8}-$random"
-existing=$(g ls-remote --heads "$remote" "refs/heads/$branch") || die 'could not check the target branch on the remote'
-[[ -z $existing ]] || die "branch already exists on the remote: $branch"
+now=$(date -u +%Y%m%dT%H%M%SZ 2>&"$errdst") || die 'cannot read the clock'
+branch="hiraishi/$now-${tip:0:8}-$random"
 
-g push --quiet --no-follow-tags "--force-with-lease=refs/heads/$branch:" "$remote" "$tip:refs/heads/$branch" >/dev/null ||
-  die 'push failed'
+push_branch() {
+  g push --quiet --porcelain --no-follow-tags "--force-with-lease=refs/heads/$branch:" "$@" "$remote" "$tip:refs/heads/$branch"
+}
+# A remote that would not take the branch usually says so here, while nothing is sent.
+push_branch --dry-run >/dev/null || die 'the dry run of the push failed: no connection, no write access, or the branch exists'
 
-printf 'branch: %s\ntip: %s\ncommits: %s\n' "$branch" "$tip" "$count"
+# Said before the push, because a caller that kills this script may read nothing written after that.
+warn "pushing $branch" || die 'cannot write to stderr'
+published=unknown
+if ! report=$(push_branch); then
+  # Only a refusal the remote reported is a no: after a broken connection it may still create the branch, even later.
+  [[ $report == *$'\t[remote rejected] '* ]] || finish
+  published=no
+  die 'the remote refused the push; nothing was published'
+fi
+published=yes
