@@ -47,7 +47,7 @@ The settings most sessions need:
 | `denyRead` | Files or directories to hide, such as `.env`. |
 | `network` | `allow` and `deny` host lists for the network. |
 
-Apply changes with a new session or `/reload`. After updating Hiraishi, also `/reload` or restart every running parent, then start its workers again from it: a worker that was running does not connect to the parent again. The full settings table, the path rules and the protected names are in [Configuration](docs/configuration.md).
+Apply changes with a new session or `/reload`. After updating Hiraishi, also end the running workers, `/reload` or restart every running parent, and start the workers again from it: a worker left running does not connect to the parent again, so the parent's `off` does not reach it. The full settings table, the path rules and the protected names are in [Configuration](docs/configuration.md).
 
 ## Commands
 
