@@ -951,6 +951,8 @@ export interface ReadQuery {
   privatePaths: readonly string[];
   /** The write roots of the sandbox. */
   writable: readonly string[];
+  /** What the configuration's `readOnly` opened when the sandbox started. */
+  opened: readonly string[];
   grants: readonly ReadGrant[];
   /** Directories the user refused in this session. */
   denied: readonly string[];
@@ -972,14 +974,17 @@ export function readVerdict(query: ReadQuery): ReadVerdict {
   if (readRootError(path, agentDirs) || kernelDirectories.some(root => within(path, root)) ||
       query.privatePaths.some(secret => overlaps(path, canonicalPath(secret))) ||
       hiddenPaths(config, agentDirs, query.configPath).some(hidden => within(path, hidden) || within(path, canonicalPath(hidden)))) return refuse('read-protected');
-  if ([query.cwd, ...config.readOnly, ...config.readWrite, ...systemReadPaths].some(root => within(path, root))) return { allow: true, by: 'readable' };
+  // An entry that appeared beside a writable root since the start is inside `readOnly` and still closed: a grant opens it.
+  const configured = config.readOnly.some(root => within(path, root));
+  const closed = configured && grantBinds([path], query.writable)?.some(entry => !query.opened.some(root => within(entry, root)));
+  if ([query.cwd, ...config.readWrite, ...systemReadPaths].some(root => within(path, root)) || configured && !closed) return { allow: true, by: 'readable' };
   const inForce = query.grants.filter(grant => grant.expiresAt > query.now);
   const covering = inForce.filter(grant => within(path, grant.path));
   if (covering.length) return { allow: true, by: 'readable', expiresAt: Math.max(...covering.map(grant => grant.expiresAt)) };
   // The ceiling is compared as it was resolved when the session started: resolved again, a root swapped for a link would
   // carry the ceiling to wherever the link leads. The user is never asked inside it, so a refusal is about something
   // wider and does not take back what the configuration admits.
-  const ceiling = [...config.maxReadOnly, ...config.maxReadWrite].some(root => within(path, root));
+  const ceiling = configured || [...config.maxReadOnly, ...config.maxReadWrite].some(root => within(path, root));
   if (!ceiling && query.denied.some(root => overlaps(path, root))) return refuse('user-denied-read');
   if (!grantBinds([...inForce.map(grant => grant.path), path], query.writable)) return refuse('read-too-wide');
   return ceiling ? { allow: true, by: 'path-ceiling' } : refuse('read-not-granted');

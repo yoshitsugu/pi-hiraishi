@@ -1141,9 +1141,13 @@ integration('a readOnly grant around the working directory opens nothing through
       // An entry that becomes a link while the session runs.
       renameSync(`${f.root}/tree/swapped`, `${f.root}/tree/before`); symlinkSync(`${f.root}/private`, `${f.root}/tree/swapped`);
       for (const session of [f.session, inChild!]) await check(session);
+      assert.deepEqual(f.session.readVerdict(`${f.root}/tree/before`), { allow: true, by: 'path-ceiling' });
+      f.session.grantRead(`${f.root}/tree/before`, soon());
+      assert.match((await shell(f.session, `cat ${f.root}/tree/before/file`)).output, /^library/);
       // The entries are listed again when the sandbox starts again.
       await f.session.changeMode('off');
       assert.match((await shell(f.session, `cat ${f.root}/tree/before/file`)).output, /^library/);
+      assert.deepEqual(f.session.readVerdict(`${f.root}/tree/before`), { allow: true, by: 'readable' });
       await check(f.session);
     } finally { await child.close(); }
   } finally { await f.cleanup(); }

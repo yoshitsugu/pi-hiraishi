@@ -125,7 +125,7 @@ test('a directory around a writable root that cannot be listed refuses the sessi
   try {
     const cwd = `${root}/tree/project`, configPath = `${root}/config`;
     assert.throws(() => sandboxPaths({ cwd, temp: `${root}/session/temp`, home: `${root}/session/home`, configPath, runtimeRoot: '/opt/hiraishi', srtRoot: '/usr/lib/srt', config: validateConfig({ readOnly: [`${root}/tree`] }) }), /Cannot inspect readOnly grant/);
-    assert.deepEqual(readVerdict({ path: `${root}/tree`, config: validateConfig({}), cwd, configPath, privatePaths: [], writable: [cwd], grants: [], denied: [], now: Date.now() }), { allow: false, code: 'read-too-wide' });
+    assert.deepEqual(readVerdict({ path: `${root}/tree`, config: validateConfig({}), cwd, configPath, privatePaths: [], writable: [cwd], opened: [], grants: [], denied: [], now: Date.now() }), { allow: false, code: 'read-too-wide' });
   } finally { chmodSync(`${root}/tree`, 0o700); rmSync(root, { recursive: true, force: true }); }
 });
 
@@ -1039,7 +1039,7 @@ test('the grants of one command open real directories only, and a wide one never
   for (let index = 0; index < READ_BIND_LIMIT; index++) writeFileSync(`${root}/wide/${index}`, '');
   try {
     const now = Date.now();
-    const query = { config: validateConfig({}), cwd: `${root}/tree/project`, configPath: `${root}/config`, privatePaths: [], writable: [`${root}/tree/project`, `${root}/wide/project`], denied: [], now };
+    const query = { config: validateConfig({}), cwd: `${root}/tree/project`, configPath: `${root}/config`, privatePaths: [], writable: [`${root}/tree/project`, `${root}/wide/project`], opened: [], denied: [], now };
     const grant = (name: string, expiresAt = now + 1000) => ({ path: `${root}/${name}`, expiresAt });
     // Around a writable directory every entry is bound by itself: the writable one keeps its own bind, and a link would
     // carry what it leads to into the sandbox.
@@ -1064,6 +1064,11 @@ test('the grants of one command open real directories only, and a wide one never
     const refused = { ...query, config: { ...query.config, maxReadOnly: [`${root}/tree/lib`] }, denied: [`${root}/tree`], grants: [] };
     assert.deepEqual(readVerdict({ ...refused, path: `${root}/tree/lib` }), { allow: true, by: 'path-ceiling' });
     assert.deepEqual(readVerdict({ ...refused, path: `${root}/tree/other` }), { allow: false, code: 'user-denied-read' });
+    // Around a writable root, what `readOnly` opened at the start is readable; what appeared since opens with a grant.
+    const configured = { ...query, config: validateConfig({ readOnly: [`${root}/tree`] }), denied: [`${root}/tree`], grants: [], opened: [`${root}/tree/lib`] };
+    assert.deepEqual(readVerdict({ ...configured, path: `${root}/tree/lib` }), { allow: true, by: 'readable' });
+    for (const path of ['tree/other', 'tree']) assert.deepEqual(readVerdict({ ...configured, path: `${root}/${path}` }), { allow: true, by: 'path-ceiling' }, path);
+    assert.deepEqual(readVerdict({ ...configured, opened: [`${root}/tree/lib`, `${root}/tree/other`], path: `${root}/tree` }), { allow: true, by: 'readable' });
     // Credentials kept elsewhere behind a link are credentials there too.
     const previousHome = process.env.HOME;
     process.env.HOME = `${root}/home`;

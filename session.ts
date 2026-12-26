@@ -228,7 +228,7 @@ export class SandboxSession {
     return {
       config: this.config, cwd: this.cwd, configPath: this.configPath, agentDir: this.agentDir,
       privatePaths: [...(this.directory ? [this.directory] : []), ...this.privateFiles],
-      writable: this.writable, grants: [...this.reads.values()], denied: [...this.deniedReads], now,
+      writable: this.writable, opened: this.readOnly.filter(isRealPath), grants: [...this.reads.values()], denied: [...this.deniedReads], now,
     };
   }
   /** What the rules say of reading a directory now, with this session's grants and refusals. */
@@ -246,11 +246,11 @@ export class SandboxSession {
    * What the next command may read besides the writable roots, and what to tell the agent about grants that ended.
    * `told` drops those once the agent has read it.
    */
-  private startReads(): { reads: string[]; ended: string; told: () => void } {
+  private startReads(): { reads: readonly string[]; ended: string; told: () => void } {
     const now = Date.now();
-    const configured = this.readOnly.filter(isRealPath);
+    const query = this.readQuery(now), configured = query.opened;
     if (this.stopped()) return { reads: configured, ended: this.activeReads(now).length ? '[Hiraishi: the user stopped everything with /hiraishi off, so the read grants open nothing until /hiraishi on.]' : '', told: () => {} };
-    const { binds, closed } = openReads(this.readQuery(now));
+    const { binds, closed } = openReads(query);
     const lines = [
       ...[...this.reads.values()].filter(grant => grant.expiresAt <= now).map(({ path }) => ({ path, why: 'the read grant for it has expired. Ask hiraishi_request for it again if it is still needed.' })),
       ...closed.map(({ path, code }) => ({ path, why: `the read grant for it was dropped: ${readDenialActions[code]}` })),
