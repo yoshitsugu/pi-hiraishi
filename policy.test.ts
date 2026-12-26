@@ -101,7 +101,7 @@ test('SRT policy combines method filtering with TLS and opaque tunnel refusal', 
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
 
-test('readOnly grants are listed for each command around and inside the writable roots', () => {
+test('readOnly grants are listed around and inside the writable roots, without links', () => {
   const root = mkdtempSync('/tmp/hiraishi-read-grants-');
   try {
     for (const dir of ['grant/project/nested', 'grant/project/other', 'grant/cache/sub', 'grant/cache/other', 'grant/read-only', 'outside', 'session/temp', 'session/home']) mkdirSync(`${root}/${dir}`, { recursive: true });
@@ -109,16 +109,12 @@ test('readOnly grants are listed for each command around and inside the writable
     const config = validateConfig({ readOnly: [grant, `${grant}/read-only`, `${root}/outside`], readWrite: [`${grant}/cache/sub`] });
     symlinkSync(`${root}/outside`, `${grant}/link`);
     symlinkSync(`${root}/outside`, `${grant}/project/link`);
-    const { binds } = sandboxPaths({ cwd: `${grant}/project/nested`, temp: `${root}/session/temp`, home: `${root}/session/home`, configPath: `${root}/config`, runtimeRoot: '/opt/hiraishi', srtRoot: '/usr/lib/srt', config });
+    const { binds, readOnly } = sandboxPaths({ cwd: `${grant}/project/nested`, temp: `${root}/session/temp`, home: `${root}/session/home`, configPath: `${root}/config`, runtimeRoot: '/opt/hiraishi', srtRoot: '/usr/lib/srt', config });
     assert.deepEqual(binds.read.filter(path => path.startsWith(`${root}/`)), binds.write, 'the session itself opens only what it can write');
-    assert.deepEqual(readBinds(config.readOnly, binds.write), [`${grant}/cache/other`, `${grant}/project/other`, `${grant}/read-only`, `${root}/outside`]);
+    assert.deepEqual(readOnly, [`${grant}/cache/other`, `${grant}/project/other`, `${grant}/read-only`, `${root}/outside`]);
     mkdirSync(`${grant}/project/nested/deep`);
     // Everything in a writable root is readable, and what is there now may be a link later.
     assert.deepEqual(readBinds([`${grant}/project/nested`, `${grant}/project/nested/deep`], binds.write), []);
-    // What appears later is listed, and what became a link is not.
-    mkdirSync(`${grant}/late`);
-    renameSync(`${root}/outside`, `${root}/moved`); symlinkSync(`${root}/moved`, `${root}/outside`);
-    assert.deepEqual(readBinds(config.readOnly, binds.write), [`${grant}/cache/other`, `${grant}/late`, `${grant}/project/other`, `${grant}/read-only`]);
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
 

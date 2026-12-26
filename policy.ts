@@ -780,6 +780,7 @@ function requireSandboxPathInput(input: SandboxPathInput): void {
 }
 export interface SandboxPathSets {
     binds: { read: string[]; write: string[]; denyRead: string[]; denyWrite: string[]; credentials: string[] };
+    readOnly: string[];
 }
 
 // The one spelling of where the SRT package lives, used by both the host and the runner.
@@ -869,14 +870,13 @@ function expandReadGrant(dir: string, writableRoots: readonly string[]): string[
 const readEntries = (paths: readonly string[], writable: readonly string[]): string[] =>
   [...new Set(paths.flatMap(path => expandReadGrant(path, writable)))];
 /**
- * What SRT binds to open these directories, configured or granted, for the command that starts now. A directory around a
- * writable root is opened entry by entry. Links are left out: SRT binds what a link leads to, which can lie outside.
+ * What SRT binds to open these directories, configured or granted. A directory around a writable root is opened entry by
+ * entry. Links are left out: SRT binds what a link leads to, which can lie outside.
  */
-export const readBinds = (paths: readonly string[], writable: readonly string[]): string[] =>
-  readEntries(paths.filter(isRealPath), writable).filter(isRealPath);
-// The bind sets SRT is given for a whole session, handed to the runner through the IPC init message. What `readOnly`
-// opens is not among them: readBinds lists it for each command. The ceiling the approval dialog shows is computed separately by ceilingOf from the configuration and the
-// session cwd.
+export const readBinds = (paths: readonly string[], writable: readonly string[]): string[] => readEntries(paths, writable).filter(isRealPath);
+// The bind sets SRT is given for a whole session, handed to the runner through the IPC init message, and what `readOnly`
+// opens, which the host checks again for each command. The ceiling the approval dialog shows is computed separately by
+// ceilingOf from the configuration and the session cwd.
 export function sandboxPaths(input: SandboxPathInput): SandboxPathSets {
   requireSandboxPathInput(input);
   const { config, temp, home } = input;
@@ -906,8 +906,6 @@ export function sandboxPaths(input: SandboxPathInput): SandboxPathSets {
       if (within(target, path)) throw new Error(`Install runtime and configuration outside writable directories: ${protectedPath}`);
     }
   }
-  // Listed here only to refuse the session when a grant cannot be listed.
-  readEntries(config.readOnly, writes);
   // A root inside another one needs no bind of its own, and the sandbox could put a link in its place for SRT to follow.
   const write = [...new Set(writes)].filter(path => !writes.some(root => root !== path && within(path, root)));
   const systemRoots = [...systemReadPaths, dirname(process.execPath), input.srtRoot, ...(config.socatPath ? [config.socatPath] : [])].filter(existsSync);
@@ -917,6 +915,7 @@ export function sandboxPaths(input: SandboxPathInput): SandboxPathSets {
     ...protectedPaths(userWrites, config.protectedNames)];
   return {
     binds: { read, write, denyRead, denyWrite, credentials: denyRead },
+    readOnly: readBinds(config.readOnly, writes),
   };
 }
 /** A directory opened for reading while the session runs, by its real path. Memory only. */

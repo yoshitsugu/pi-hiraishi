@@ -1071,13 +1071,37 @@ integration('the directories in HOME that SRT makes writable are read-only howev
       } finally { await session.stop(); }
     }
     // A readWrite grant around one of them, or a working directory in one, still writes there.
-    for (const [cwd, readWrite] of [[`${root}/project`, [dirname(logs[0]!)]], [logs[0]!, []]] as const) {
+    mkdirSync(`${logs[0]}/sub`);
+    for (const [cwd, readWrite] of [[`${root}/project`, [dirname(logs[0]!)]], [logs[0]!, []], [`${logs[0]}/sub`, []]] as const) {
       const session = new SandboxSession(cwd, `${root}/config.json`, validateConfig({ ...(socatPath ? { socatPath } : {}), readWrite }));
       try {
         await session.start();
-        assert.equal((await shell(session, `echo x > ${logs[0]}/mine && rm ${logs[0]}/mine`)).exitCode, 0);
+        assert.equal((await shell(session, `echo x > ${cwd.startsWith(logs[0]!) ? cwd : logs[0]}/mine`)).exitCode, 0, cwd);
       } finally { await session.stop(); }
     }
+  } finally { process.env.HOME = previousHome; rmSync(root, { recursive: true, force: true }); }
+});
+integration('whatever is in HOME at those places, a session starts and a read grant does not make them writable', async () => {
+  const root = realpathSync(mkdtempSync('/tmp/hiraishi-odd-home-'));
+  const home = `${root}/home`, project = `${root}/project`, debug = `${home}/.claude/debug`, previousHome = process.env.HOME;
+  mkdirSync(`${home}/.npm`, { recursive: true }); mkdirSync(`${project}/logs`, { recursive: true });
+  process.env.HOME = `${home}//`;
+  const session = async (body: (session: SandboxSession) => Promise<void>) => {
+    const started = new SandboxSession(project, `${root}/config.json`, validateConfig(socatPath ? { socatPath } : {}));
+    try { await started.start(); await body(started); } finally { await started.stop(); }
+  };
+  try {
+    // A file in the place of a directory, and a link a sandbox with ~/.npm could leave.
+    writeFileSync(`${home}/.claude`, ''); symlinkSync('_logs', `${home}/.npm/_logs`);
+    await session(async started => assert.equal((await shell(started, 'echo x > file')).exitCode, 0));
+    rmSync(`${home}/.claude`); mkdirSync(`${home}/.claude`); symlinkSync(`${project}/logs`, debug);
+    await session(async started => {
+      assert.equal((await shell(started, 'echo x > logs/file')).exitCode, 0, 'a link there does not take the working directory away');
+      rmSync(debug); mkdirSync(debug);
+      started.grantRead(debug, soon());
+      await shell(started, `echo x > ${debug}/new`);
+      assert.deepEqual(readdirSync(debug), []);
+    });
   } finally { process.env.HOME = previousHome; rmSync(root, { recursive: true, force: true }); }
 });
 // The configured grants below are reached by the name of the grant and by the real path: SRT binds what a link leads to
@@ -1114,12 +1138,9 @@ integration('a readOnly grant around the working directory opens nothing through
     try {
       await child.executeTool('bash', {});
       for (const session of [f.session, inChild!]) await check(session);
-      // An entry that becomes a link while the session runs, and one that appears.
+      // An entry that becomes a link while the session runs.
       renameSync(`${f.root}/tree/swapped`, `${f.root}/tree/before`); symlinkSync(`${f.root}/private`, `${f.root}/tree/swapped`);
-      for (const session of [f.session, inChild!]) {
-        await check(session);
-        assert.match((await shell(session, `cat ${f.root}/tree/before/file`)).output, /^library/);
-      }
+      for (const session of [f.session, inChild!]) await check(session);
     } finally { await child.close(); }
   } finally { await f.cleanup(); }
 });

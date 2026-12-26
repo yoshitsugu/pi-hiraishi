@@ -4,7 +4,7 @@ import { homedir, tmpdir } from 'node:os';
 import { dirname, isAbsolute, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { once } from 'node:events';
-import { grantKey, linkHomeGrants, networkRank, networkRefusalReport, normalizeHost, openReads, readBinds, readDenialActions, readVerdict, sandboxPaths, srtPackageRoot, within, type Config, type NetworkGrant, type NetworkMode, type ReadGrant, type ReadQuery, type ReadVerdict, type SessionNetwork } from './policy.ts';
+import { grantKey, isRealPath, linkHomeGrants, networkRank, networkRefusalReport, normalizeHost, openReads, readDenialActions, readVerdict, sandboxPaths, srtPackageRoot, within, type Config, type NetworkGrant, type NetworkMode, type ReadGrant, type ReadQuery, type ReadVerdict, type SessionNetwork } from './policy.ts';
 import type { Admitter } from './decision.ts';
 import type { DenialCount, DenyMessage, FileRequest, GrantMessage, NetworkDenial, NetworkUse, Request, Response, RunnerInit } from './protocol.ts';
 
@@ -87,6 +87,8 @@ export class SandboxSession {
   private reads = new Map<string, ReadGrant>();
   private deniedReads = new Set<string>();
   private writable: readonly string[] = [];
+  /** What the configuration's `readOnly` opens, as listed when the runner started. */
+  private readOnly: readonly string[] = [];
   /** Host files the sandbox may never read, besides what the policy hides itself: the session log. */
   privateFiles: readonly string[] = [];
   /** Whether the user stopped the session: its read grants then open nothing, and count again after an on. */
@@ -246,7 +248,7 @@ export class SandboxSession {
    */
   private startReads(): { reads: string[]; ended: string; told: () => void } {
     const now = Date.now();
-    const configured = readBinds(this.config.readOnly, this.writable);
+    const configured = this.readOnly.filter(isRealPath);
     if (this.stopped()) return { reads: configured, ended: this.activeReads(now).length ? '[Hiraishi: the user stopped everything with /hiraishi off, so the read grants open nothing until /hiraishi on.]' : '', told: () => {} };
     const { binds, closed } = openReads(this.readQuery(now));
     const lines = [
@@ -310,6 +312,7 @@ export class SandboxSession {
       srtRoot: init.srtRoot, runtimeRoot: init.runtimeRoot, configPath: init.configPath,
     });
     this.writable = paths.binds.write;
+    this.readOnly = paths.readOnly;
     linkHomeGrants([...this.config.readOnly, ...this.config.readWrite], home);
     const child = fork(join(runtimeRoot, 'runner.ts'), [], { cwd: this.cwd, env, execArgv: [], detached: true, stdio: ['ignore', 'pipe', 'pipe', 'ipc'] });
     this.runner = child;
@@ -394,7 +397,7 @@ export class SandboxSession {
     if (this.cleanupFailure) throw this.cleanupFailure;
     if (this.directory) { rmSync(this.directory, { recursive: true, force: true }); this.directory = undefined; }
   }
-  async request(request: Omit<Extract<Request, {op: 'bash'}>, 'id'> | FileRequest, options: { signal?: AbortSignal; onData?: (data: Buffer) => void; onDenials?: (denials: DenialCount[]) => void; onUses?: (uses: NetworkUse[]) => void } = {}) {
+  request(request: Omit<Extract<Request, {op: 'bash'}>, 'id'> | FileRequest, options: { signal?: AbortSignal; onData?: (data: Buffer) => void; onDenials?: (denials: DenialCount[]) => void; onUses?: (uses: NetworkUse[]) => void } = {}) {
     if (this.state !== 'ready') return Promise.reject(this.notReadyError());
     if (options.signal?.aborted) return Promise.reject(new Error('Tool execution cancelled'));
     if (request.op === 'bash' && request.timeout !== undefined && (!Number.isFinite(request.timeout) || request.timeout <= 0 || request.timeout > 3600)) return Promise.reject(new Error('Invalid timeout'));
