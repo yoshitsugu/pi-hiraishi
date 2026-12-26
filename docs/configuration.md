@@ -45,8 +45,9 @@ Apply changes with a new session or `/reload`.
 - Use absolute paths or `~/...`. Globs are rejected.
 - Grants must name existing directories.
 - A `readOnly` grant may contain the working directory or a `readWrite` directory: those writable roots stay writable, while their siblings under the grant remain read-only.
-- A symlink never widens a grant: what it leads to can be read only where another grant covers it. Around a writable root, a grant is opened entry by entry, and the symlinks among those entries do not appear in the sandbox at all, even when they lead to something it can read. Use the real path instead; for a target outside the grant, add the target to `readOnly` first.
-- The paths are checked again for every command. A `readOnly` directory that was replaced by a symlink is not opened, and a working or `readWrite` directory that was replaced by one stops every command until it is put back.
+- A `readOnly` grant inside the working directory or a `readWrite` directory changes nothing: what it names stays writable. To keep a name from being written there, use `protectedNames`.
+- A path you configure may be a symlink: the grant is for the directory it leads to when the configuration is read. A symlink inside a granted directory never widens the grant: what it leads to can be read only where a grant covers it. Around a writable root, a grant is opened entry by entry, and the symlinks among those entries do not appear in the sandbox at all, even when they lead to something it can read. Use the real path instead; for a target outside the grant, add the target to `readOnly` first.
+- The paths are checked and the entries around a writable root listed again for every command. A `readOnly` directory that was replaced by a symlink is not opened, and a working directory that was replaced by one, or a `readWrite` directory that is not inside another writable one, stops every command until it is put back. A change of the network mode starts the sandbox again, which fails while a configured directory is missing or replaced.
 - Do not name a path inside a directory that some session can write: a symlink its sandbox leaves there is followed when the next session or worker reads the configuration, like a symlink you made.
 - HOME and pi's state directory cannot be granted whole. Grant the specific subdirectories you need.
 

@@ -778,8 +778,6 @@ function requireSandboxPathInput(input: SandboxPathInput): void {
   }
   if (input.agentDir !== undefined && (typeof input.agentDir !== 'string' || !input.agentDir)) throw new SandboxPathError('agentDir');
 }
-// What SRT is given for one session: the read, write and deny sets, built once by the host and handed to the runner
-// through the IPC init message.
 export interface SandboxPathSets {
     binds: { read: string[]; write: string[]; denyRead: string[]; denyWrite: string[]; credentials: string[] };
 }
@@ -874,9 +872,10 @@ const readEntries = (paths: readonly string[], writable: readonly string[]): str
  * What SRT binds to open these directories, configured or granted, for the command that starts now. A directory around a
  * writable root is opened entry by entry. Links are left out: SRT binds what a link leads to, which can lie outside.
  */
-export const readBinds = (paths: readonly string[], writable: readonly string[]): string[] => readEntries(paths, writable).filter(isRealPath);
-// The bind sets SRT is given for a whole session. What `readOnly` opens is not among them: readBinds lists it for each
-// command. The ceiling the approval dialog shows is computed separately by ceilingOf from the configuration and the
+export const readBinds = (paths: readonly string[], writable: readonly string[]): string[] =>
+  readEntries(paths.filter(isRealPath), writable).filter(isRealPath);
+// The bind sets SRT is given for a whole session, handed to the runner through the IPC init message. What `readOnly`
+// opens is not among them: readBinds lists it for each command. The ceiling the approval dialog shows is computed separately by ceilingOf from the configuration and the
 // session cwd.
 export function sandboxPaths(input: SandboxPathInput): SandboxPathSets {
   requireSandboxPathInput(input);
@@ -990,7 +989,10 @@ export function readVerdict(query: ReadQuery): ReadVerdict {
 export const READ_BIND_LIMIT = 1000;
 /** What these grants open, or undefined when that is too much or cannot be listed. */
 function grantBinds(paths: readonly string[], writable: readonly string[]): string[] | undefined {
-  try { return readEntries(paths, writable).length <= READ_BIND_LIMIT ? readBinds(paths, writable) : undefined; } catch { return undefined; }
+  try {
+    const entries = readEntries(paths, writable);
+    return entries.length <= READ_BIND_LIMIT ? entries.filter(isRealPath) : undefined;
+  } catch { return undefined; }
 }
 /**
  * What the grants in force open for the command that starts now, and the ones that open nothing because the rules refuse

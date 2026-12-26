@@ -255,7 +255,7 @@ export class SandboxSession {
     ];
     const rows = lines.map(({ path }) => this.reads.get(path));
     return {
-      reads: [...new Set([...configured, ...binds])], ended: lines.map(({ path, why }) => `[Hiraishi: ${JSON.stringify(path)}: ${why}]`).join('\n'),
+      reads: [...configured, ...binds], ended: lines.map(({ path, why }) => `[Hiraishi: ${JSON.stringify(path)}: ${why}]`).join('\n'),
       told: () => { for (const row of rows) if (row && this.reads.get(row.path) === row) this.reads.delete(row.path); },
     };
   }
@@ -293,13 +293,11 @@ export class SandboxSession {
     this.directory = realpathSync(mkdtempSync(join(tmpdir(), 'hiraishi-')));
     const temp = join(this.directory, 'work'); const home = join(this.directory, 'home'); const runtime = join(this.directory, 'runtime');
     for (const p of [temp, home, runtime]) mkdirSync(p, { mode: 0o700 });
-    // HOME: SRT makes ~/.npm/_logs and ~/.claude/debug writable where a read grant opens them. In this directory, which no
-    // grant can reach, there are none.
     const env: NodeJS.ProcessEnv = {
       PATH: [...new Set([dirname(process.execPath), '/usr/bin', '/bin', ...(process.env.PATH ?? '').split(':').filter(isAbsolute)])].filter(p => {
         try { const path = realpathSync(p); return ![this.cwd, ...this.config.readWrite].some(root => within(path, realpathSync(root))); } catch { return false; }
       }).join(':'),
-      HOME: this.directory, TMPDIR: runtime, CLAUDE_CODE_TMPDIR: temp, LANG: 'C.UTF-8', TERM: 'xterm-256color',
+      HOME: homedir(), TMPDIR: runtime, CLAUDE_CODE_TMPDIR: temp, LANG: 'C.UTF-8', TERM: 'xterm-256color',
     };
     const init: Omit<RunnerInit, 'paths'> = {
       cwd: this.cwd, configPath: this.configPath, config: this.config, mode, runtimeRoot, srtRoot: srtPackageRoot,

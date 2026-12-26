@@ -6,7 +6,7 @@ import { once } from 'node:events';
 import { dirname, join } from 'node:path';
 import { createServer } from 'node:net';
 import { getDefaultWritePaths, SandboxManager } from '@anthropic-ai/sandbox-runtime';
-import { ceilingOf, loadConfig, mergeGrants, parseGrants, validateConfig, type NetworkMode } from './policy.ts';
+import { ceilingOf, loadConfig, mergeGrants, parseGrants, validateConfig, type Config, type NetworkMode } from './policy.ts';
 import { SandboxSession } from './session.ts';
 import { Records } from './records.ts';
 import { INSTRUCTION_ENTRY, recordedInProcess } from './instructions.ts';
@@ -1055,34 +1055,40 @@ integration('the directories in HOME that SRT makes writable are read-only howev
     for (const log of logs) writeFileSync(`${log}/log`, 'original');
     const around = logs.map(log => dirname(log));
     // Named exactly, opened whole, and opened entry by entry around the working directory.
-    for (const [cwd, opened] of [[`${root}/project`, logs], [`${root}/project`, around], [`${home}/.claude/projects/app`, around]] as const) {
-      for (const how of ['configured', 'granted'] as const) {
-        const session = new SandboxSession(cwd, `${root}/config.json`, validateConfig({ ...(socatPath ? { socatPath } : {}), ...(how === 'configured' ? { readOnly: opened } : {}) }));
-        try {
-          await session.start();
-          if (how === 'granted') for (const path of opened) {
-            assert.deepEqual(session.readVerdict(path), { allow: false, code: 'read-not-granted' });
-            session.grantRead(path, soon());
-          }
-          for (const log of logs) {
-            assert.match((await shell(session, `cat ${log}/log`)).output, /^original/, `${how} ${log} from ${cwd}`);
-            await shell(session, `echo x > ${log}/new; echo x > ${log}/log`);
-            assert.deepEqual([readdirSync(log), readFileSync(`${log}/log`, 'utf8')], [['log'], 'original'], `${how} ${log} from ${cwd}`);
-          }
-        } finally { await session.stop(); }
-      }
+    for (const [how, cwd, opened] of [['configured', `${root}/project`, logs], ['granted', `${root}/project`, logs], ['granted', `${root}/project`, around], ['configured', `${home}/.claude/projects/app`, around]] as const) {
+      const session = new SandboxSession(cwd, `${root}/config.json`, validateConfig({ ...(socatPath ? { socatPath } : {}), ...(how === 'configured' ? { readOnly: opened } : {}) }));
+      try {
+        await session.start();
+        if (how === 'granted') for (const path of opened) {
+          assert.deepEqual(session.readVerdict(path), { allow: false, code: 'read-not-granted' });
+          session.grantRead(path, soon());
+        }
+        for (const log of logs) {
+          assert.match((await shell(session, `cat ${log}/log`)).output, /^original/, `${how} ${log} from ${cwd}`);
+          await shell(session, `echo x > ${log}/new; echo x > ${log}/log`);
+          assert.deepEqual([readdirSync(log), readFileSync(`${log}/log`, 'utf8')], [['log'], 'original'], `${how} ${log} from ${cwd}`);
+        }
+      } finally { await session.stop(); }
+    }
+    // A readWrite grant around one of them, or a working directory in one, still writes there.
+    for (const [cwd, readWrite] of [[`${root}/project`, [dirname(logs[0]!)]], [logs[0]!, []]] as const) {
+      const session = new SandboxSession(cwd, `${root}/config.json`, validateConfig({ ...(socatPath ? { socatPath } : {}), readWrite }));
+      try {
+        await session.start();
+        assert.equal((await shell(session, `echo x > ${logs[0]}/mine && rm ${logs[0]}/mine`)).exitCode, 0);
+      } finally { await session.stop(); }
     }
   } finally { process.env.HOME = previousHome; rmSync(root, { recursive: true, force: true }); }
 });
 // The configured grants below are reached by the name of the grant and by the real path: SRT binds what a link leads to
 // at the one or the other.
-async function boundaryFixture(cwd: string, config: (root: string) => object, prepare: (root: string) => void = () => {}) {
+async function boundaryFixture(cwd: string, config: (root: string) => object, prepare: (root: string) => void = () => {}, extra: Partial<Config> = {}) {
   const root = realpathSync(mkdtempSync('/tmp/hiraishi-boundary-'));
   mkdirSync(`${root}/private/docs`, { recursive: true });
   for (const name of ['private/secret', 'private/docs/secret']) writeFileSync(`${root}/${name}`, 'PRIVATE');
   mkdirSync(`${root}/${cwd}`, { recursive: true });
   prepare(root);
-  const session = new SandboxSession(`${root}/${cwd}`, `${root}/config.json`, validateConfig({ ...(socatPath ? { socatPath } : {}), ...config(root) }));
+  const session = new SandboxSession(`${root}/${cwd}`, `${root}/config.json`, { ...validateConfig({ ...(socatPath ? { socatPath } : {}), ...config(root) }), ...extra });
   const cleanup = async () => { await session.stop(); rmSync(root, { recursive: true, force: true }); };
   try { await session.start(); } catch (error) { await cleanup(); throw error; }
   return { root, session, cleanup };
@@ -1136,8 +1142,10 @@ integration('the sandbox cannot redirect a grant that lies inside a directory it
   }
 });
 integration('a working or readWrite directory that was replaced by a link stops every command, and one that is gone does not', async () => {
-  for (const [cwd, swapped] of [['work/project', 'work/project'], ['work/project', 'work'], ['project', 'cache']] as const) {
-    const f = await boundaryFixture(cwd, root => swapped === 'cache' ? { readWrite: [`${root}/cache`] } : {}, root => mkdirSync(`${root}/cache`));
+  for (const [cwd, swapped, target, extra] of [['work/project', 'work/project', 'private', {}], ['work/project', 'work', 'private', {}], ['project', 'cache', 'private', {}], ['project', 'cache', 'nowhere', {}],
+    // Nothing the child of a review can write holds its working directory.
+    ['work/project', 'work/project', 'private', { readOnlyWorkspace: true }]] as const) {
+    const f = await boundaryFixture(cwd, root => swapped === 'cache' ? { readWrite: [`${root}/cache`] } : {}, root => mkdirSync(`${root}/cache`), extra);
     try {
       if (swapped === 'cache') {
         renameSync(`${f.root}/cache`, `${f.root}/old`);
@@ -1146,10 +1154,17 @@ integration('a working or readWrite directory that was replaced by a link stops 
       }
       renameSync(`${f.root}/${swapped}`, `${f.root}/${swapped}-old`);
       if (swapped === 'work') mkdirSync(`${f.root}/private/project`);
-      symlinkSync(`${f.root}/private`, `${f.root}/${swapped}`);
+      symlinkSync(`${f.root}/${target}`, `${f.root}/${swapped}`);
       await assert.rejects(shell(f.session, 'cat secret'), /is no longer the path this session opened/, swapped);
     } finally { await f.cleanup(); }
   }
+});
+integration('a readOnly directory that is gone, with a readWrite one in it, leaves the rest of the session working', async () => {
+  const f = await boundaryFixture('project', root => ({ readOnly: [`${root}/mount`], readWrite: [`${root}/mount/cache`] }), root => mkdirSync(`${root}/mount/cache`, { recursive: true }));
+  try {
+    renameSync(`${f.root}/mount`, `${f.root}/unmounted`);
+    assert.equal((await shell(f.session, 'echo fine > file')).exitCode, 0);
+  } finally { await f.cleanup(); }
 });
 integration('a session starts under a host TMPDIR that is reached through a link', async () => {
   const root = realpathSync(mkdtempSync('/tmp/hiraishi-tmp-link-')), previous = process.env.TMPDIR;

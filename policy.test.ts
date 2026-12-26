@@ -121,6 +121,17 @@ test('readOnly grants are listed for each command around and inside the writable
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
 
+test('a directory around a writable root that cannot be listed refuses the session, and a request for it', { skip: process.getuid?.() === 0 }, () => {
+  const root = realpathSync(mkdtempSync('/tmp/hiraishi-unlisted-'));
+  for (const dir of ['tree/project', 'session/temp', 'session/home']) mkdirSync(`${root}/${dir}`, { recursive: true });
+  chmodSync(`${root}/tree`, 0o311);
+  try {
+    const cwd = `${root}/tree/project`, configPath = `${root}/config`;
+    assert.throws(() => sandboxPaths({ cwd, temp: `${root}/session/temp`, home: `${root}/session/home`, configPath, runtimeRoot: '/opt/hiraishi', srtRoot: '/usr/lib/srt', config: validateConfig({ readOnly: [`${root}/tree`] }) }), /Cannot inspect readOnly grant/);
+    assert.deepEqual(readVerdict({ path: `${root}/tree`, config: validateConfig({}), cwd, configPath, privatePaths: [], writable: [cwd], grants: [], denied: [], now: Date.now() }), { allow: false, code: 'read-too-wide' });
+  } finally { chmodSync(`${root}/tree`, 0o700); rmSync(root, { recursive: true, force: true }); }
+});
+
 test('a writable root inside another one is not bound by itself, and keeps its protected names', () => {
   const root = mkdtempSync('/tmp/hiraishi-nested-writes-');
   try {
