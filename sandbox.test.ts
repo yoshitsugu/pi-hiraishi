@@ -15,7 +15,7 @@ import { SubagentSandboxes } from './subagent-sandbox.ts';
 import { installHostBridge, HOST_TOOL } from './host-bridge.ts';
 import { connectRoute, RouteServer, type RouteState } from './route.ts';
 import { createEditToolDefinition, createReadToolDefinition, SessionManager, type ExtensionAPI, type ExtensionToolContext } from '@earendil-works/pi-coding-agent';
-import { DialogService } from './dialogs.ts';
+import { DIALOG_DEADLINE_MS, DialogService } from './dialogs.ts';
 
 const socatPath = process.env.HIRAISHI_TEST_SOCAT;
 const dependencyErrors = SandboxManager.checkDependencies().errors.filter(e => !(socatPath && e === 'socat not installed'));
@@ -1780,18 +1780,22 @@ integration('a worker dialog appears while the parent is running a tool', async 
   }
 });
 
-/** Let the dialogs of `f` close as if nobody answered before the deadline: the answer arrives after it. */
+/**
+ * Let the dialogs of `f` close as if nobody answered before the deadline: the answer arrives after it, but before the
+ * longer deadline a parent gives a worker's question.
+ */
 const answerTooLate = (f: Awaited<ReturnType<typeof extensionFixture>>) => {
   const now = Date.now;
   f.ctx.ui.select = async (title: string, choices: string[]) => {
     f.selects.push({ title, choices });
-    Date.now = () => now() + 301_000;
+    Date.now = () => now() + DIALOG_DEADLINE_MS + 1000;
     return '許可';
   };
   return () => { Date.now = now; };
 };
 integration('a worker request nobody answered in time is allowed later on the parent screen, and the idle worker starts again', async () => {
   const { parent, worker, dir } = await workerDialogPair(true);
+  worker.ctx.mode = 'tui';
   const restore = answerTooLate(parent);
   const command = (f: typeof parent, text: string) => f.commands.get('hiraishi').handler(text, f.ctx);
   const ask = async (host: string) => {
@@ -1802,7 +1806,7 @@ integration('a worker request nobody answered in time is allowed later on the pa
   };
   try {
     await ask('late.invalid');
-    assert.match(parent.notices.at(-1)!, /保留にしました。1: send https:\/\/late\.invalid\/\(60分、作業者 fix\)/);
+    assert.match(parent.notices.at(-1)!, /保留にしました。1: send https:\/\/late\.invalid\/\(60分、すべてのメソッド。リモートを変えうる、セッションの上限を超える、作業者 fix\(".*"\)\)/);
     await command(parent, '');
     assert.match(parent.notices.at(-1)!, /保留: 1 件.*\n- 1: send https:\/\/late\.invalid\/.*理由: publish the notes/);
 
@@ -1849,6 +1853,7 @@ integration('a worker request nobody answered in time is allowed later on the pa
 
 integration("a move with /tree keeps this session's held request and drops the ones of its workers", async () => {
   const { parent, worker, dir } = await workerDialogPair(true);
+  parent.ctx.mode = worker.ctx.mode = 'tui';
   const late = async (f: typeof parent, host: string) => {
     const restore = answerTooLate(parent);
     try { await f.nested.execute(`call-${host}`, 'hiraishi_request', { effect: `send ${host}`, reason: 'post' }); } finally { restore(); }

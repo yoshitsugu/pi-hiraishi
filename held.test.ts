@@ -5,7 +5,6 @@ import { addHeld, emptyHeld, HELD_LIMIT, HeldRequests, parseHeldDecision, parseH
 import { Records } from './records.ts';
 import { connectRoute, ROUTE_VERSION, RouteServer, type RouteConnection } from './route.ts';
 import { connect as connectSocket } from 'node:net';
-import { once } from 'node:events';
 
 const asked = (host = 'upload.invalid', effect: 'get' | 'send' = 'send', reason = 'post it'): HeldRequest => ({ effect, host, minutes: 60, reason });
 const waitFor = async (predicate: () => boolean, message: string) => {
@@ -18,10 +17,11 @@ function held(options: { worker?: boolean; toParent?: () => RouteConnection | un
   const entries: any[] = [];
   const records = new Records();
   records.attach((_type, data) => entries.push(data));
-  const state = { outcome: { outcome: 'granted' } as HeldDecision, onDecide: () => {}, decided: [] as [HeldRequest, boolean][], notices: [] as string[], entries, changes: 0 };
+  const state = { outcome: { outcome: 'granted' } as HeldDecision, stopped: false, onDecide: () => {}, decided: [] as [HeldRequest, boolean][], notices: [] as string[], entries, changes: 0 };
   const requests: HeldRequests = new HeldRequests({
     records, worker: () => options.worker ?? false, toParent: options.toParent ?? (() => undefined),
     toWorker: (peer, id, allow) => options.server?.().decide(peer, id, allow),
+    stopped: () => state.stopped,
     decide: (request, allow) => { state.decided.push([request, allow]); state.onDecide(); return allow ? state.outcome : { outcome: 'denied' }; },
     redact: text => options.server?.().redact(text) ?? text,
     notify: text => { state.notices.push(text); }, changed: () => { state.changes++; },
@@ -43,9 +43,9 @@ test('a held request is announced, listed with its number, and leaves the list w
   assert.deepEqual(h.requests.lines(), []);
   assert.equal(h.requests.hold(asked('upload.invalid', 'send', 'line one\nline two\u202e')), true);
   assert.equal(h.requests.count, 1);
-  assert.deepEqual(h.notices, ['Hiraishi: 時間切れの要求を保留にしました。1: send https://upload.invalid/(60分)。許可: /hiraishi allow 1、拒否: /hiraishi deny 1']);
+  assert.deepEqual(h.notices, ['Hiraishi: 時間切れの要求を保留にしました。1: send https://upload.invalid/(60分、すべてのメソッド。リモートを変えうる)。許可: /hiraishi allow 1、拒否: /hiraishi deny 1']);
   assert.deepEqual(h.requests.lines(Date.now() + 5 * 60_000 + 1000), ['保留: 1 件(許可: /hiraishi allow <番号>、拒否: /hiraishi deny <番号>)',
-    '- 1: send https://upload.invalid/(60分)、5分前、理由: line one line two']);
+    '- 1: send https://upload.invalid/(60分、すべてのメソッド。リモートを変えうる)、5分前、理由: line one line two']);
   assert.equal(h.requests.answer('1', true), undefined);
   assert.deepEqual(h.decided, [[asked('upload.invalid', 'send', 'line one line two'), true]]);
   assert.match(h.notices.at(-1)!, /保留 1 を許可しました/);
@@ -92,27 +92,29 @@ test('asking for the same effect again replaces the request under a new number',
   assert.equal(h.decided.length, 0);
 });
 
-test('a decision made another way takes the request back, and no wider', () => {
-  const cases: [effect: 'get' | 'send', granted: boolean, left: string[]][] = [
-    ['get', true, ['send']], ['send', true, []], ['get', false, []], ['send', false, ['get']],
-  ];
-  for (const [effect, granted, left] of cases) {
-    const h = held();
-    h.requests.hold(asked('a.invalid', 'get'));
-    h.requests.hold(asked('a.invalid', 'send'));
-    h.requests.hold(asked('other.invalid', 'send'));
-    h.requests.settle(effect, 'a.invalid', granted);
-    const kept = h.requests.lines().slice(1).filter(line => line.includes('a.invalid')).map(line => /(get|send) https/.exec(line)![1]);
-    assert.deepEqual(kept, left, `${effect} ${granted}`);
-    assert.equal(h.requests.count, left.length + 1, 'another destination is untouched');
-  }
+test('a send over the ceiling of its session says so, as its dialog did', () => {
+  const h = held();
+  h.requests.hold({ ...asked(), overCeiling: true });
+  assert.match(h.notices[0]!, /すべてのメソッド。リモートを変えうる、セッションの上限を超える\)/);
+  assert.match(h.requests.lines()[1]!, /リモートを変えうる、セッションの上限を超える\)/);
+});
+
+test('a decision that throws leaves the request where it was', () => {
+  const h = held();
+  h.requests.hold(asked());
+  h.onDecide = () => { throw new Error('broken'); };
+  assert.throws(() => h.requests.answer('1', true), /broken/);
+  assert.equal(h.requests.count, 1);
+  h.onDecide = () => {};
+  h.requests.answer('1', true);
+  assert.equal(h.requests.count, 0);
 });
 
 test('a request that settles others while it is decided is still the one reported', () => {
   const h = held();
   h.requests.hold(asked('a.invalid', 'get'));
   h.requests.hold(asked('a.invalid', 'send'));
-  h.onDecide = () => h.requests.settle('send', 'a.invalid', true);
+  h.onDecide = () => h.requests.settle(request => request.host === 'a.invalid');
   h.requests.answer('2', true);
   assert.equal(h.requests.count, 0);
   assert.deepEqual(outcomes(h.entries), ['held', 'held', 'dropped', 'granted']);
@@ -128,7 +130,8 @@ test('a session holds only so many requests, and the one after them ends as refu
 
 test('a line from the route is read only in the exact shape', () => {
   assert.deepEqual(parseHeldRequest(asked()), asked());
-  for (const change of [{ effect: 'define' }, { host: 'UPLOAD.invalid' }, { host: '127.0.0.1' }, { host: 1 }, { minutes: 0 }, { minutes: 121 }, { minutes: Infinity }, { reason: 'x'.repeat(302) }, { reason: undefined }, { extra: 1 }])
+  assert.deepEqual(parseHeldRequest({ ...asked(), overCeiling: true }), { ...asked(), overCeiling: true });
+  for (const change of [{ effect: 'define' }, { host: 'UPLOAD.invalid' }, { host: '127.0.0.1' }, { host: 1 }, { minutes: 0 }, { minutes: 121 }, { minutes: Infinity }, { reason: 'x'.repeat(302) }, { reason: undefined }, { overCeiling: false }, { effect: 'get', overCeiling: true }, { extra: 1 }])
     assert.equal(parseHeldRequest({ ...asked(), ...change }), undefined, JSON.stringify(change));
   assert.deepEqual(parseHeldDecision({ outcome: 'rules', code: 'deny-list' }), { outcome: 'rules', code: 'deny-list' });
   for (const value of [undefined, { outcome: 'rules' }, { outcome: 'rules', code: 'toString' }, { outcome: 'granted', code: 'deny-list' }, { outcome: 'allow' }, { outcome: 'granted', extra: 1 }])
@@ -163,7 +166,7 @@ test('a worker request is listed and decided by the parent, while the worker run
     assert.equal(h.worker.requests.hold(asked('upload.invalid', 'send', `token ${h.token}`)), true);
     await waitFor(() => h.parent.requests.count === 1, 'the parent lists it');
     assert.deepEqual(h.worker.notices, [], 'the worker shows no notice of its own');
-    assert.match(h.parent.notices[0]!, /1: send https:\/\/upload\.invalid\/\(60分、作業者 fix\)/);
+    assert.match(h.parent.notices[0]!, /1: send https:\/\/upload\.invalid\/\(60分、すべてのメソッド。リモートを変えうる、作業者 fix\("\/work"\)\)/);
     assert(!h.parent.requests.lines().join('\n').includes(h.token), 'a token never reaches the screen');
     assert.match(h.worker.requests.lines()[0]!, /保留: 1 件\(親の画面で決める\)/);
 
@@ -177,7 +180,12 @@ test('a worker request is listed and decided by the parent, while the worker run
     await waitFor(() => h.parent.notices.length === 2, 'the reply');
     assert.match(h.parent.notices[1]!, /残っています。親と作業者の両方で \/hiraishi on/);
 
+    // The parent knows its own off, so an allow does not depend on whether the worker has heard of it.
     h.worker.outcome = { outcome: 'granted' };
+    h.parent.stopped = true;
+    h.parent.requests.answer('1', true);
+    assert.match(h.parent.notices[2]!, /残っています。親と作業者の両方で/);
+    h.parent.stopped = false;
     h.parent.requests.answer('1', true);
     await waitFor(() => h.parent.requests.count === 0, 'the row is gone');
     assert.equal(h.worker.requests.count, 0);
@@ -198,7 +206,7 @@ test('a worker that takes its request back while the answer is on its way decide
     await waitFor(() => h.parent.requests.count === 1, 'the parent lists it');
     // Both sides write before either reads: the answer and the withdrawal cross on the wire.
     h.parent.requests.answer('1', true);
-    h.worker.requests.settle('send', 'upload.invalid', true);
+    h.worker.requests.settle(() => true);
     await waitFor(() => h.parent.requests.count === 0, 'the row is gone');
     assert.match(h.parent.notices.at(-1)!, /先に取り下げました/);
     h.worker.requests.hold(asked('next.invalid'));
@@ -206,6 +214,44 @@ test('a worker that takes its request back while the answer is on its way decide
     assert.equal(h.worker.decided.length, 0);
     assert.equal(h.disconnected(), false);
   } finally { h.close(); }
+});
+
+test('a worker may hold as many as the limit, and a line out of order changes nothing', async () => {
+  const h = await pair();
+  try {
+    for (let index = 0; index < HELD_LIMIT; index++) assert.equal(h.worker.requests.hold(asked(`h${index}.invalid`)), true);
+    h.worker.requests.hold(asked('h0.invalid'));
+    await waitFor(() => h.parent.notices.length === HELD_LIMIT + 1, 'every request');
+    assert.equal(h.parent.requests.count, HELD_LIMIT);
+    // A release of something unknown, and a reply to an answer the user never gave.
+    h.connection.release(randomUUID());
+    const id = h.worker.entries.filter(entry => entry.outcome === 'held').at(-1)!.id;
+    h.connection.decided(id, { outcome: 'stopped' });
+    h.worker.requests.settle(request => request.host === 'h1.invalid');
+    await waitFor(() => h.parent.requests.count === HELD_LIMIT - 1, 'the route still works');
+    assert.equal(h.parent.notices.length, HELD_LIMIT + 1, 'no answer is reported that nobody gave');
+    assert.equal(h.disconnected(), false);
+  } finally { h.close(); }
+});
+
+test('a failure while a held line is read ends that connection, not pi', async () => {
+  const h = await pair();
+  try {
+    h.worker.requests.hold(asked());
+    await waitFor(() => h.parent.requests.count === 1, 'the parent lists it');
+    h.worker.onDecide = () => { throw new Error('broken'); };
+    h.parent.requests.answer('1', true);
+    await waitFor(() => h.parent.requests.count === 0, 'the connection ended');
+    assert(h.disconnected());
+  } finally { h.close(); }
+  const server = new RouteServer({ onHold: () => { throw new Error('broken'); } });
+  try {
+    const address = (await server.issue('fix', '/'))!;
+    let gone = false;
+    const opened = await connectRoute(address, { onState: () => {}, onDisconnect: () => { gone = true; } });
+    opened!.connection.hold(randomUUID(), asked());
+    await waitFor(() => gone, 'the connection ended');
+  } finally { server.close(); }
 });
 
 test('the requests of a worker end with its connection', async () => {
@@ -223,7 +269,7 @@ test('the requests of a worker end with its connection', async () => {
   } finally { h.close(); }
 });
 
-test('a held line out of shape or out of order ends only that connection', async () => {
+test('a held line out of shape or over the limit ends only that connection', async () => {
   const id = randomUUID();
   const hold = { type: 'hold', id, request: asked() };
   const decided = { type: 'decided', id, decision: { outcome: 'granted' } };
@@ -233,8 +279,8 @@ test('a held line out of shape or out of order ends only that connection', async
     'an effect that is never held': [{ ...hold, request: { ...asked(), effect: 'run' } }],
     'the same id twice': [hold, hold],
     'more than the limit': Array.from({ length: HELD_LIMIT + 1 }, (_, index) => ({ type: 'hold', id: randomUUID(), request: asked(`h${index}.invalid`) })),
-    'a release of nothing': [{ type: 'release', id }],
-    'a decision nobody asked for': [hold, decided],
+    'a release without an id': [{ type: 'release' }],
+    'a decision out of shape': [hold, { ...decided, decision: { outcome: 'allow' } }],
   };
   const peers: HeldPeer[] = [];
   const server = new RouteServer({ onHold: peer => peers.push(peer) });
@@ -243,12 +289,10 @@ test('a held line out of shape or out of order ends only that connection', async
       const address = (await server.issue(name, '/'))!;
       const socket = connectSocket(address.socket);
       socket.on('error', () => {});
-      const closed = once(socket, 'close');
+      const closed = new Promise<boolean>(resolve => { socket.once('close', () => resolve(true)); setTimeout(() => resolve(false), 2000).unref(); });
       socket.write(`${[{ type: 'hello', v: ROUTE_VERSION, token: address.token }, ...lines].map(line => JSON.stringify(line)).join('\n')}\n`);
       socket.resume();
-      const timer = setTimeout(() => assert.fail(`${name}: the connection stayed open`), 2000);
-      await closed;
-      clearTimeout(timer);
+      assert.equal(await closed, true, `${name}: the connection stayed open`);
     }
   } finally { server.close(); }
 });

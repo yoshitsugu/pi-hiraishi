@@ -49,12 +49,12 @@ The default mode is `allowlist`: only the hosts in `network.allow` are reachable
 
 ## Requests you did not answer in time
 
-A `get` or a `send` whose dialog reached its deadline is held, so you can decide it when you are back. A one-line notice gives it a number, the footer shows how many are held, and `/hiraishi` lists them with their effect, destination, minutes, worker, age and reason.
+A `get` or a `send` whose dialog reached its deadline is held, so you can decide it when you are back. A one-line notice gives it a number, the footer shows how many are held, and `/hiraishi` lists them with their age and reason. Both say what the dialog said: the effect, the destination, the minutes, that a `send` admits every method and can change the remote, whether it goes over the session's ceiling, and the worker with its directory.
 
-- `/hiraishi allow <number>` runs the rules again on the session as it is now. An `off`, `network.deny` or a refusal you made since then stops it: during an `off` the request stays held, and otherwise it leaves the list. When it passes, the grant is made with the minutes the agent asked for, counted from your answer, and a message starts the agent again and tells it to check what it did without the effect. That message is never recorded as your instruction.
+- `/hiraishi allow <number>` runs the rules again on the session as it is now. An `off`, `network.deny` or a refusal you made since then stops it: during an `off`, or while the sandbox is changing, the request stays held; otherwise it leaves the list. When it passes, the grant is made with the minutes the agent asked for, counted from your answer, and a message starts the agent again and tells it to check what it did without the effect; after a `/tree`, that is the agent on the branch you moved to. What is already open by then keeps its own expiry. That message is never recorded as your instruction.
 - `/hiraishi deny <number>` is the refusal the dialog makes when you close it: the destination for a `get`, sending only for a `send`. It does not start the agent.
-- A number is never used again. Asking for the same effect and destination again replaces the held request under a new number, and deciding it another way (in a new dialog, or by the auditor) takes the held one away.
-- Only these requests are held. An extension, a quota add, a definition, a run and a host command are asked for again. A dialog you closed is a refusal, and a request that could not be shown is not held.
+- A number is never used again. Asking for the same effect and destination again replaces the held request under a new number, and a grant or a refusal of yours that decides it another way takes the held one away.
+- Only these requests are held. An extension, a quota add, a definition, a run and a host command are asked for again. A dialog you closed is a refusal, and a request that had no screen to appear on is not held. Neither is one in print or JSON mode, where pi ends with the reply.
 - Held requests live in memory only, at most 16 for each session; one more ends as refused. `/tree` keeps this session's own. `/new`, `/fork`, `/resume`, `/reload` and the end of pi discard them. For a worker's requests, see [Worker dialogs](host-commands.md#worker-dialogs).
 
 ## Auditor

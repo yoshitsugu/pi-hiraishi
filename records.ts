@@ -164,12 +164,12 @@ export class Records {
    * who settled it: a request refused by the session policy after an auditor failure is stage `auditor`, decider
    * `rules`. The reason is a short classification, never the agent's own text or the auditor's findings.
    */
-  request(effect: 'get' | 'send' | 'invalid', target: string, decision: RecordedDecision & { expiresAt?: number }) {
+  request(effect: 'get' | 'send' | 'invalid', target: string, decision: RecordedDecision & { expiresAt?: number }, who?: Attribution | {}) {
     this.write('request', {
       effect: recordText(effect, 32), target: recordText(target), stage: decision.stage, decider: decision.decider, result: decision.result,
       ...(decision.reason ? { reason: recordText(decision.reason, 64) } : {}),
       ...(decision.expiresAt !== undefined ? { expiresAt: new Date(decision.expiresAt).toISOString() } : {}),
-    });
+    }, who);
   }
 
   /** One failed attempt to obtain a judgment: an error, the timeout, or output that was not the fixed shape. */

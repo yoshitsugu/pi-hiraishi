@@ -160,13 +160,15 @@ export default function hiraishi(pi: ExtensionAPI) {
   });
   // The screen of the running session: a request can be held and decided outside any call of this session.
   let screen: ExtensionContext | undefined;
-  const held = new HeldRequests({
+  const heldRequests = new HeldRequests({
     records, worker: () => worker, toParent: () => routeClient,
     toWorker: (peer, id, allow) => routeServer?.decide(peer, id, allow),
     decide: (asked, allow) => session && !moving ? request.decideHeld(session, asked, allow) : { outcome: 'not-ready' },
     redact: text => routeServer?.redact(text) ?? text,
-    notify: text => screen?.ui.notify(text, 'info'),
-    changed: () => { if (screen) display(screen); },
+    stopped: () => isStopped(control),
+    // Both can run while a line from a worker is read: a screen that fails must not take that connection, or pi, with it.
+    notify: text => { try { screen?.ui.notify(text, 'info'); } catch {} },
+    changed: () => { try { if (screen) display(screen); } catch {} },
   });
   const sourcePath = fileURLToPath(import.meta.url);
   const schemas = new Map<string, object>();
@@ -184,7 +186,7 @@ export default function hiraishi(pi: ExtensionAPI) {
     return currentSession(ctx);
   };
   const display = (ctx: ExtensionContext) => {
-    ctx.ui.setStatus('hiraishi', session?.status === 'ready' ? `🛡️[sandbox:on,network:${session.mode}${session.ceilingMode !== session.mode ? `/max:${session.ceilingMode}` : ''}${held.count ? `,held:${held.count}` : ''}]` : `🛡️[sandbox:${session?.status ?? 'unavailable'},network:unavailable]`);
+    ctx.ui.setStatus('hiraishi', session?.status === 'ready' ? `🛡️[sandbox:on,network:${session.mode}${session.ceilingMode !== session.mode ? `/max:${session.ceilingMode}` : ''}${heldRequests.count ? `,held:${heldRequests.count}` : ''}]` : `🛡️[sandbox:${session?.status ?? 'unavailable'},network:unavailable]`);
   };
   // The state the children are sent whole on every change, assembled in one place. issueRoute uses sendState directly:
   // an exception aborts the child start before a token exists, while a failed delivery only warns.
@@ -221,7 +223,7 @@ export default function hiraishi(pi: ExtensionAPI) {
   const closeRoute = () => {
     routeClient?.close();
     routeServer?.close();
-    held.clear();
+    heldRequests.clear();
     routeClient = undefined;
     routeServer = undefined;
     routeStatus = undefined;
@@ -238,13 +240,13 @@ export default function hiraishi(pi: ExtensionAPI) {
     if (routeEnded) throw new Error('Hiraishi: this session has ended, so no child is started');
     const server = routeServer ??= new RouteServer({
       onConnect: child => records.grant('route-connect', child),
-      onDisconnect: (child, peer) => { records.grant('route-disconnect', child); if (peer) { dialogs.removePeer(peer); held.removePeer(peer); } },
+      onDisconnect: (child, peer) => { records.grant('route-disconnect', child); if (peer) { dialogs.removePeer(peer); heldRequests.removePeer(peer); } },
       onOffSent: child => records.grant('route-off-sent', child),
       onAsk: dialog => dialogs.receive(dialog),
       onCancel: (peer, id, reason) => dialogs.cancelRemote(peer, id, reason),
-      onHold: (peer, id, asked) => held.receive(peer, id, asked),
-      onRelease: (peer, id) => held.released(peer, id),
-      onDecided: (peer, id, decision) => held.decided(peer, id, decision),
+      onHold: (peer, id, asked) => heldRequests.receive(peer, id, asked),
+      onRelease: (peer, id) => heldRequests.released(peer, id),
+      onDecided: (peer, id, decision) => heldRequests.decided(peer, id, decision),
       onSendFailed: child => {
         records.grant('route-send-failed', child);
         try { routeWarning(ctx, `Hiraishi: 作業者 ${child} との接続が切れ、状態を送れませんでした。作業者がまだ動いているなら、その作業者が /new か /reload でつなぎ直すまで、off も後からの指示も届きません。止めるには、その作業者の画面で /hiraishi off を打つか、作業者を終了してください。`); } catch {}
@@ -395,7 +397,7 @@ export default function hiraishi(pi: ExtensionAPI) {
     records,
   });
   const request = installRequest(pi, {
-    session: ctx => current(ctx), caller: active => children.callerOf(active), records, dialogs, held, worker: () => worker,
+    session: ctx => current(ctx), caller: active => children.callerOf(active), records, dialogs, held: heldRequests, worker: () => worker,
     operations: new OperationStore(join(getAgentDir(), 'hiraishi', 'operations.json')),
     // A subagent's call runs with its caller's context, so it is judged by the caller's instructions.
     instructions, fromParent: callerStarted, run: bridge.runOperation, control: () => control,
@@ -553,7 +555,7 @@ export default function hiraishi(pi: ExtensionAPI) {
       if (route) {
         const opened = await connectRoute(route, {
           onState: state => { if (token === lifecycle && !failedStart) handleParentState(state, ctx); },
-          onDecide: (id, allow) => { if (token === lifecycle && !failedStart) held.receiveAnswer(id, allow); },
+          onDecide: (id, allow) => { if (token === lifecycle && !failedStart) heldRequests.receiveAnswer(id, allow); },
           onDisconnect: () => { if (token === lifecycle && !failedStart) handleRouteDisconnect(ctx); },
         });
         if (token !== lifecycle) { opened?.connection.close(); return; }
@@ -677,7 +679,7 @@ export default function hiraishi(pi: ExtensionAPI) {
     // Close only the parent-side route: instructions held only on the left branch must not be taken from workers.
     routeServer?.close();
     routeServer = undefined;
-    held.removePeer();
+    heldRequests.removePeer();
     const token = lifecycle;
     return enqueueCommand(async () => {
       const active = session;
@@ -883,7 +885,7 @@ export default function hiraishi(pi: ExtensionAPI) {
   const handleRouteDisconnect = (ctx: ExtensionContext) => {
     routeStatus = 'disconnected';
     // Only the parent's screen could decide them.
-    held.clear();
+    heldRequests.clear();
     records.grant('route-disconnect', 'parent', parentPending ? { pending: true } : undefined);
     if (parentPending) routeWarning(ctx, parentPendingWarning);
   };
@@ -909,7 +911,7 @@ export default function hiraishi(pi: ExtensionAPI) {
     }
     const answering = /^(allow|deny)(?:\s+(.*))?$/.exec(arg);
     if (answering) {
-      const refusal = held.answer(answering[2] ?? '', answering[1] === 'allow');
+      const refusal = heldRequests.answer(answering[2] ?? '', answering[1] === 'allow');
       if (refusal !== undefined) notify(ctx, `Hiraishi: ${refusal}`, 'error');
       return;
     }

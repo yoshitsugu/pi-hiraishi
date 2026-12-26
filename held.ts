@@ -8,14 +8,18 @@ export const HELD_LIMIT = 16;
 const REASON_CHARACTERS = 300;
 
 /** What a held request keeps: values only. The call that asked has ended, and an allow runs the rules from the start. */
-export interface HeldRequest { readonly effect: 'get' | 'send'; readonly host: string; readonly minutes: number; readonly reason: string }
+export interface HeldRequest {
+  readonly effect: 'get' | 'send'; readonly host: string; readonly minutes: number; readonly reason: string;
+  /** A send in a session whose ceiling is lower than what the grant opens. The dialog said so, and the list does too. */
+  readonly overCeiling?: true;
+}
 /** The worker a row belongs to, one object per connection. A row without one is this session's own. */
-export interface HeldPeer { readonly name: string }
+export interface HeldPeer { readonly name: string; readonly cwd: string }
 export interface HeldRow {
   readonly id: string; readonly number: number; readonly at: number; readonly request: HeldRequest;
   readonly peer?: HeldPeer;
-  /** The worker's name as it is shown and recorded. */
-  readonly worker?: string;
+  /** The worker's name and directory as they are shown and recorded. */
+  readonly worker?: { readonly name: string; readonly cwd: string };
   /** The user's answer is on its way to the worker. */
   readonly deciding?: true;
 }
@@ -32,11 +36,12 @@ export const addHeld = (list: HeldList, row: Omit<HeldRow, 'number'>): HeldList 
 export const removeHeld = (list: HeldList, gone: (row: HeldRow) => boolean): HeldList => ({ ...list, rows: list.rows.filter(row => !gone(row)) });
 
 export function parseHeldRequest(value: unknown): HeldRequest | undefined {
-  if (!object(value) || !keysOnly(value, ['effect', 'host', 'minutes', 'reason']) || value.effect !== 'get' && value.effect !== 'send' ||
+  if (!object(value) || !keysOnly(value, ['effect', 'host', 'minutes', 'reason', 'overCeiling']) || value.effect !== 'get' && value.effect !== 'send' ||
       typeof value.host !== 'string' || normalizeHost(value.host) !== value.host ||
       typeof value.minutes !== 'number' || !(value.minutes > 0 && value.minutes <= MAX_GRANT_MINUTES) ||
-      typeof value.reason !== 'string' || value.reason.length > REASON_CHARACTERS + 1) return undefined;
-  return { effect: value.effect, host: value.host, minutes: value.minutes, reason: value.reason };
+      typeof value.reason !== 'string' || value.reason.length > REASON_CHARACTERS + 1 ||
+      value.overCeiling !== undefined && (value.overCeiling !== true || value.effect !== 'send')) return undefined;
+  return { effect: value.effect, host: value.host, minutes: value.minutes, reason: value.reason, ...(value.overCeiling ? { overCeiling: true } : {}) };
 }
 export function parseHeldDecision(value: unknown): HeldDecision | undefined {
   if (!object(value) || !keysOnly(value, ['outcome', 'code'])) return undefined;
@@ -47,8 +52,13 @@ export function parseHeldDecision(value: unknown): HeldDecision | undefined {
     ? { outcome: value.outcome } : undefined;
 }
 
-const describe = ({ request, worker }: HeldRow): string =>
-  `${request.effect} https://${request.host}/(${Number(request.minutes.toFixed(2))}分${worker !== undefined ? `、作業者 ${worker}` : ''})`;
+/** What the dialog showed before its choices, on one line: an answer by number must not know less than an answer there. */
+const describe = ({ request, worker }: HeldRow): string => [
+  `${request.effect} https://${request.host}/(${Number(request.minutes.toFixed(2))}分`,
+  ...(request.effect === 'send' ? ['すべてのメソッド。リモートを変えうる'] : []),
+  ...(request.overCeiling ? ['セッションの上限を超える'] : []),
+  ...(worker ? [`作業者 ${worker.name}(${JSON.stringify(worker.cwd)})`] : []),
+].join('、') + ')';
 
 export interface HeldOptions {
   records?: Records;
@@ -57,6 +67,8 @@ export interface HeldOptions {
   toParent: () => { hold(id: string, request: HeldRequest): boolean; release(id: string): void; decided(id: string, decision: HeldDecision): void } | undefined;
   /** Hand the user's answer to the worker that holds the request. */
   toWorker: (peer: HeldPeer, id: string, allow: boolean) => void;
+  /** Whether the user stopped this session. Its workers are stopped with it, whatever they have heard so far. */
+  stopped: () => boolean;
   /** Run the rules for a request of this session and apply the user's answer. */
   decide: (request: HeldRequest, allow: boolean) => HeldDecision;
   /** Hide the route's tokens in a worker's text. */
@@ -89,11 +101,8 @@ export class HeldRequests {
     return true;
   }
 
-  /** The user or the auditor decided the same destination another way: an allow of the old request would say nothing new. */
-  settle(effect: HeldRequest['effect'], host: string, granted: boolean): void {
-    // Granting a send opens reads too, and refusing the destination, which a get names, closes both.
-    this.release(row => row.request.host === host && (row.request.effect === effect || effect === (granted ? 'send' : 'get')));
-  }
+  /** Take back this session's requests that were decided another way. */
+  settle(decided: (request: HeldRequest) => boolean): void { this.release(row => decided(row.request)); }
 
   /** A worker's request, as it arrived on the route. */
   receive(peer: HeldPeer, id: string, request: HeldRequest): void {
@@ -118,7 +127,7 @@ export class HeldRequests {
   /** The worker's reply to the user's answer. */
   decided(peer: HeldPeer, id: string, decision: HeldDecision): void {
     const row = this.find(peer, id);
-    if (row) this.report(row, decision);
+    if (row?.deciding) this.report(row, decision);
   }
 
   /** `/hiraishi allow <number>` and `/hiraishi deny <number>`. Returns what to say when nothing was decided. */
@@ -135,6 +144,7 @@ export class HeldRequests {
     }
     if (row.deciding) return `保留 ${row.number} は、作業者の返事を待っています。`;
     if (row.peer) {
+      if (allow && this.options.stopped()) { this.report(row, { outcome: 'stopped' }); return undefined; }
       this.replace({ ...row, deciding: true });
       this.options.toWorker(row.peer, row.id, allow);
       return undefined;
@@ -147,7 +157,7 @@ export class HeldRequests {
   removePeer(peer?: HeldPeer): void {
     const rows = this.list.rows.filter(row => row.peer && (!peer || row.peer === peer));
     for (const row of rows) this.drop(row, 'dropped');
-    if (peer && rows.length) this.options.notify(`Hiraishi: 作業者 ${rows[0]!.worker} との接続が切れたので、保留 ${rows.map(row => row.number).join('、')} は消えました。`);
+    if (peer && rows.length) this.options.notify(`Hiraishi: 作業者 ${rows[0]!.worker!.name} との接続が切れたので、保留 ${rows.map(row => row.number).join('、')} は消えました。`);
   }
 
   clear(): void { for (const row of this.list.rows) this.drop(row, 'dropped'); }
@@ -164,7 +174,8 @@ export class HeldRequests {
   private replace(row: HeldRow): void { this.list = { ...this.list, rows: this.list.rows.map(old => old.id === row.id && old.peer === row.peer ? row : old) }; }
 
   private add(id: string, request: HeldRequest, peer?: HeldPeer): void {
-    this.list = addHeld(this.list, { id, at: Date.now(), request, ...(peer ? { peer, worker: recordText(this.options.redact(peer.name), 64) } : {}) });
+    const shown = (text: string, limit: number) => recordText(this.options.redact(text), limit);
+    this.list = addHeld(this.list, { id, at: Date.now(), request, ...(peer ? { peer, worker: { name: shown(peer.name, 64), cwd: shown(peer.cwd, 300) } } : {}) });
     const row = this.list.rows.at(-1)!;
     this.record(row, 'held');
     this.options.changed();
@@ -190,9 +201,10 @@ export class HeldRequests {
   private apply(row: HeldRow, allow: boolean): HeldDecision {
     const before = this.list;
     this.list = removeHeld(this.list, other => other === row);
-    const decision = this.options.decide(row.request, allow);
+    let decision: HeldDecision | undefined;
+    try { decision = this.options.decide(row.request, allow); }
+    finally { if (!decision || !settled(decision)) this.list = before; }
     if (settled(decision)) { this.record(row, decision.outcome); this.options.changed(); }
-    else this.list = before;
     return decision;
   }
 
@@ -204,7 +216,7 @@ export class HeldRequests {
       else { const { deciding: _, ...waiting } = row; this.replace(waiting); }
     }
     const where = row.peer ? '親と作業者の両方で ' : '';
-    this.options.notify(`Hiraishi: ${decision.outcome === 'granted' ? `保留 ${number} を許可しました: ${describe(row)}。エージェントに知らせて再開します。`
+    this.options.notify(`Hiraishi: ${decision.outcome === 'granted' ? `保留 ${number} を許可しました: ${describe(row)}。エージェントに知らせました。`
       : decision.outcome === 'denied' ? `保留 ${number} を拒否しました。このあとも ${request.effect === 'send' ? `https://${request.host}/ への送信` : `https://${request.host}/`} を拒否し続けます。`
       : decision.outcome === 'stopped' ? `off の間は許可できません。保留 ${number} は残っています。${where}/hiraishi on を打ってから、もう一度許可してください。`
       : decision.outcome === 'not-ready' ? `サンドボックスが切り替え中か、使えない状態です。保留 ${number} は残っています。少し待ってから、もう一度決めてください。`
@@ -212,6 +224,6 @@ export class HeldRequests {
   }
 
   private record(row: HeldRow, outcome: string): void {
-    this.options.records?.held(row.request.effect, row.request.host, { id: row.id, outcome, ...(row.worker !== undefined ? { worker: row.worker } : {}) });
+    this.options.records?.held(row.request.effect, row.request.host, { id: row.id, outcome, ...(row.worker ? { worker: row.worker.name } : {}) });
   }
 }

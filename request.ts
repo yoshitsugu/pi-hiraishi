@@ -16,7 +16,7 @@ import type { HeldDecision, HeldRequest } from './held.ts';
 
 export const REQUEST_TOOL = 'hiraishi_request';
 /** The message that starts the agent again when a held request is allowed. */
-export const HELD_MESSAGE = 'hiraishi-held';
+const HELD_MESSAGE = 'hiraishi-held';
 const INVALID_EFFECT_TARGET = 'invalid-effect';
 const DEFAULT_MINUTES = 60;
 // A grant may be a few seconds long so that an expiry can be observed without a long wait. One second is the floor.
@@ -309,8 +309,8 @@ const grantedText = (effect: Effect['effect'], host: string, expiresAt: number) 
 const deadlineText = (deadlineMs: number, nothing = 'nothing was granted and nothing was sent on your behalf') =>
   `The request reached its ${Math.max(1, Math.round(deadlineMs / 1000))} second deadline without a decision, so ${nothing}. Go on without this effect and write it as unresolved in your final report.`;
 const heldText = ' The request is held: the user may still allow it later, and a message will tell you if they do. Do not wait for it, and do not ask for it again unless the user tells you to.';
-const heldAllowedText = (effect: Effect['effect'], host: string, expiresAt: number) =>
-  `The user has now allowed a request of yours that had run out of time. ${grantedText(effect, host, expiresAt)} You went on without it: check again what you skipped, worked around or reported as unresolved because of it, and finish what still belongs to your task. This message reports a permission and is not a new instruction.`;
+const heldAllowedText = (now: string) =>
+  `The user has now allowed a request of yours that had run out of time. ${now} You went on without it: check again what you skipped, worked around or reported as unresolved because of it, and finish what still belongs to your task. This message reports a permission and is not a new instruction.`;
 const extendedText = (host: string, minutes: number, expiresAt: number) =>
   `The grant for GET https://${host}/ is extended by ${minutes} minute${minutes === 1 ? '' : 's'}: it now ends ${expiry(expiresAt)}, and in no case past the end of this session.`;
 const quotaFullText = (limit: number) =>
@@ -573,7 +573,7 @@ export function installRequest(pi: ExtensionAPI, options: {
   /** Whether this session was started by another session's host bridge. */
   worker?: () => boolean;
   /** The requests whose dialog ran out of time. Without it, such a request ends as refused. */
-  held?: { hold(request: HeldRequest): boolean; settle(effect: HeldRequest['effect'], host: string, granted: boolean): void; lines(): string[] };
+  held?: { hold(request: HeldRequest): boolean; settle(decided: (request: HeldRequest) => boolean): void; lines(): string[] };
   /** Runs a host operation's script on the host. Without it, a run is refused as unavailable. */
   run?: (script: string, run: { name: string; cwd: string; env: Record<string, string>; timeout: number }, signal?: AbortSignal) => Promise<ScriptRun>;
 }) {
@@ -581,19 +581,29 @@ export function installRequest(pi: ExtensionAPI, options: {
   const owns = (info: ToolInfo | undefined) => !!info && info.name === REQUEST_TOOL && info.parameters === parameters &&
     info.sourceInfo.source !== 'builtin' && info.sourceInfo.path === pi.getAllTools().find(tool => tool.name === 'read')?.sourceInfo.path;
   const dialogs = options.dialogs;
+  // The held requests a grant or a refusal for this host has just decided, as the rules see them now. A subagent's rows are
+  // its own: they settle nothing its caller holds.
+  const settleHeld = (session: SandboxSession, host: string): void => {
+    if (options.caller?.(session)) return;
+    options.held?.settle(request => {
+      if (request.host !== host) return false;
+      const verdict = verdictOf(session, request.effect, host, Date.now());
+      return verdict.allow || verdict.code === 'user-denied' || verdict.code === 'user-denied-send';
+    });
+  };
   // One place each for a network grant and for a refusal the user made, so a dialog answered in time and a held request
-  // decided later leave the same trace. A subagent's rows are its own: they settle nothing its caller holds.
-  const admit = (session: SandboxSession, { effect, host, minutes }: Omit<HeldRequest, 'reason'>, stage: Stage, decider: Admitter): number => {
+  // decided later leave the same trace.
+  const openHost = (session: SandboxSession, { effect, host, minutes }: Pick<HeldRequest, 'effect' | 'host' | 'minutes'>, stage: Stage, decider: Admitter, who?: {}): number => {
     const expiresAt = Date.now() + minutes * 60_000;
     session.grantNetwork(host, expiresAt, effect, decider);
-    options.records?.request(effect, host, { stage, decider, result: 'allow', reason: decider, expiresAt });
-    if (!options.caller?.(session)) options.held?.settle(effect, host, true);
+    options.records?.request(effect, host, { stage, decider, result: 'allow', reason: decider, expiresAt }, who);
+    settleHeld(session, host);
     return expiresAt;
   };
   const rememberRefusal = (session: SandboxSession, scope: 'send' | 'host', host: string): void => {
     if (scope === 'send') session.denyNetworkSend(host);
     else session.denyNetwork(host);
-    options.held?.settle(scope === 'send' ? 'send' : 'get', host, false);
+    settleHeld(session, host);
   };
 
   pi.registerTool({
@@ -617,7 +627,7 @@ export function installRequest(pi: ExtensionAPI, options: {
       const toCaller = caller ? ' Return it to the caller.' : '';
       const cannotAskText = (subject: string, reason?: Extract<DialogResult, { kind: 'unavailable' }>['reason']) =>
         `The user could not be asked about ${subject}${worker ? ` because ${unavailableText(reason)}` : ''}, so it is refused and nothing changed. This was not remembered as a user refusal.${
-          caller ? toCaller : worker || session.delegated ? ' Report it to the session that started this one.' : ''}`;
+          caller ? toCaller : (worker || session.delegated ? ' Report it to the session that started this one.' : '') + (worker ? '' : ' Do not repeat it.')}`;
       const records = options.records;
       records?.enter(id, REQUEST_TOOL);
       try {
@@ -1033,7 +1043,7 @@ export function installRequest(pi: ExtensionAPI, options: {
         const grant = (stage: Stage, decider: Admitter) => {
           if (offDuringRequest()) return modeOff();
           requireReady();
-          const expiresAt = admit(session, { effect, host, minutes: minutes ?? DEFAULT_MINUTES }, stage, decider);
+          const expiresAt = openHost(session, { effect, host, minutes: minutes ?? DEFAULT_MINUTES }, stage, decider);
           // The quota counts the destinations the auditor admitted, once each; a user's allow is not the auditor's.
           countAdmission(shared.quota, effect, host, decider);
           return result('granted', grantedText(effect, host, expiresAt), { effect, host, expiresAt, stage, decider });
@@ -1068,7 +1078,11 @@ export function installRequest(pi: ExtensionAPI, options: {
           if (answer.kind === 'cancelled') throw new Error('Hiraishi request cancelled');
           if (answer.kind === 'deadline') {
             if (offDuringRequest()) return modeOff();
-            const held = options.held?.hold({ effect, host, minutes: minutes ?? DEFAULT_MINUTES, reason }) ?? false;
+            // Print and JSON modes end with the reply, so nothing would be left to start again.
+            const held = ctx.mode !== 'print' && ctx.mode !== 'json' && (options.held?.hold({
+              effect, host, minutes: minutes ?? DEFAULT_MINUTES, reason,
+              ...(effect === 'send' && session.ceilingMode !== 'http-all' ? { overCeiling: true } : {}),
+            }) ?? false);
             return deny(deadlineText(deadlineMs) + (held ? heldText : ''), 'deadline', stage, 'user');
           }
           if (answer.kind === 'unavailable') return deny(cannotAskText(effectText(effect, host), answer.reason), 'user-required', stage, 'rules');
@@ -1198,6 +1212,7 @@ export function installRequest(pi: ExtensionAPI, options: {
             // The row keeps the origin of the admission it extends: the user who allowed more time did not decide the
             // destination, so the row stays one the auditor made and can be extended again.
             session.grantNetwork(host, extended, 'get', 'auditor');
+            settleHeld(session, host);
             const extensions = (state.extensions.get(host) ?? 0) + 1;
             state.extensions.set(host, extensions);
             records?.extend(host, { stage, decider, result: 'allow', reason: decider, minutes: extendMinutes, expiresAt: extended, extensions });
@@ -1327,12 +1342,12 @@ export function installRequest(pi: ExtensionAPI, options: {
   /**
    * The user's answer to a request whose dialog ran out of time. Nothing of the first judgment is kept: the rules run
    * again on the session as it is now, so an off, the deny list or a refusal made since then stops an allow. A refusal is
-   * the one the dialog makes when it is closed.
+   * the one the dialog makes when it is closed. No call of this session made the answer, so its records name none.
    */
   const decideHeld = (session: SandboxSession, request: HeldRequest, allow: boolean): HeldDecision => {
     const { effect, host } = request;
     const refused = (reason: NetworkDenialCode, decider: 'rules' | 'user') =>
-      options.records?.request(effect, host, { stage: decider, decider, result: 'deny', reason });
+      options.records?.request(effect, host, { stage: decider, decider, result: 'deny', reason }, {});
     if (!allow) {
       rememberRefusal(session, effect === 'send' ? 'send' : 'host', host);
       refused(effect === 'send' ? 'user-denied-send' : 'user-denied', 'user');
@@ -1346,10 +1361,15 @@ export function installRequest(pi: ExtensionAPI, options: {
       refused(verdict.code, 'rules');
       return { outcome: 'rules', code: verdict.code };
     }
-    const expiresAt = admit(session, request, 'user', 'user');
+    let now: string;
+    // What is open already, by the mode or a later grant, keeps its own expiry: a new row could only shorten it.
+    if (verdict.allow) {
+      options.records?.request(effect, host, { stage: 'rules', decider: 'rules', result: 'allow', reason: verdict.by }, {});
+      now = `This session already admits ${effectText(effect, host)}.`;
+    } else now = grantedText(effect, host, openHost(session, request, 'user', 'user', {}));
     // A custom message is never recorded as an instruction of the user, so it cannot make the auditor allow a host operation.
-    try { pi.sendMessage({ customType: HELD_MESSAGE, content: heldAllowedText(effect, host, expiresAt), display: true }, { triggerTurn: true }); }
-    catch { /* the grant stands, and the agent meets it when it asks or uses the destination again */ }
+    try { pi.sendMessage({ customType: HELD_MESSAGE, content: heldAllowedText(now), display: true }, { triggerTurn: true }); }
+    catch { /* pi reports a run that fails to start by itself; the grant stands either way */ }
     return { outcome: 'granted' };
   };
   /** The user's `/hiraishi revoke <name>`: the definition leaves the dictionary for every project. */

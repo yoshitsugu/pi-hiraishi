@@ -36,8 +36,8 @@ export interface RouteAddress { socket: string; token: string }
 
 export interface RouteWorker { name: string; status: 'unconnected' | 'connected' | 'disconnected' }
 interface Connection { answered: Set<string>; failed: boolean; name: string; offStops: number; peer: RemoteDialog['peer']; pending: Set<string>;
-  /** The requests this worker holds here, and whether the user's answer to one is on its way. */
-  held: Map<string, { answered: boolean }>;
+  /** The requests this worker holds here, for the limit alone. What each one waits for is known to the list that shows it. */
+  requests: Set<string>;
 }
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -312,31 +312,30 @@ export class RouteServer {
     return handle;
   }
 
-  /** One line about a held request. False when it breaks the shape or the order, which ends the connection. */
+  /** One line about a held request. False when it breaks the shape or the limit, which ends the connection. */
   private receiveHeld(connection: Connection, message: Record<string, unknown>): boolean {
-    const { held, peer } = connection;
+    const { requests, peer } = connection;
     if (message.type === 'hold') {
       const id = heldId(message, ['request']);
       const request = parseHeldRequest(message.request);
-      if (id === undefined || !request || held.has(id) || held.size >= HELD_LIMIT) return false;
-      held.set(id, { answered: false });
+      if (id === undefined || !request || requests.has(id) || requests.size >= HELD_LIMIT) return false;
+      requests.add(id);
       this.events.onHold?.(peer, id, request);
       return true;
     }
     if (message.type === 'release') {
       const id = heldId(message, []);
-      if (id === undefined || !held.delete(id)) return false;
+      if (id === undefined) return false;
+      requests.delete(id);
       this.events.onRelease?.(peer, id);
       return true;
     }
     if (message.type === 'decided') {
       const id = heldId(message, ['decision']);
-      const row = id === undefined ? undefined : held.get(id);
       const decision = parseHeldDecision(message.decision);
-      if (!row?.answered || !decision) return false;
-      if (settled(decision)) held.delete(id!);
-      else row.answered = false;
-      this.events.onDecided?.(peer, id!, decision);
+      if (id === undefined || !decision) return false;
+      if (settled(decision)) requests.delete(id);
+      this.events.onDecided?.(peer, id, decision);
       return true;
     }
     return false;
@@ -345,9 +344,7 @@ export class RouteServer {
   /** Send the user's answer to the worker that holds the request; that worker runs the rules and replies. */
   decide(peer: object, id: string, allow: boolean): void {
     for (const [socket, connection] of this.connections) {
-      const row = connection.peer === peer ? connection.held.get(id) : undefined;
-      if (!row || row.answered) continue;
-      row.answered = true;
+      if (connection.peer !== peer) continue;
       try { socket.write(`${JSON.stringify({ type: 'decide', id, allow })}\n`); } catch { socket.destroy(); }
     }
   }
@@ -387,7 +384,9 @@ export class RouteServer {
             this.events.onCancel?.(connection.peer, cancelled.id, cancelled.reason);
             continue;
           }
-          if (object(message) && this.receiveHeld(connection, message)) continue;
+          let received = false;
+          try { received = object(message) && this.receiveHeld(connection, message); } catch { /* ends this connection, not pi */ }
+          if (received) continue;
           socket.destroy();
           return;
         }
@@ -403,7 +402,7 @@ export class RouteServer {
         row.socket = socket;
         clearTimeout(timer);
         const connection: Connection = {
-          name: row.name, offStops: -1, peer: { name: row.name, cwd: row.cwd }, failed: false, answered: new Set(), pending: new Set(), held: new Map(),
+          name: row.name, offStops: -1, peer: { name: row.name, cwd: row.cwd }, failed: false, answered: new Set(), pending: new Set(), requests: new Set(),
         };
         this.connections.set(socket, connection);
         row.onConnected?.();
@@ -596,7 +595,7 @@ export function connectRoute(address: RouteAddress, events: RouteClientEvents): 
         if (object(message) && message.type === 'decide') {
           const id = heldId(message, ['allow']);
           if (id === undefined || typeof message.allow !== 'boolean') return false;
-          events.onDecide?.(id, message.allow);
+          try { events.onDecide?.(id, message.allow); } catch { return false; }
           return true;
         }
         return dialogMessage(message);
