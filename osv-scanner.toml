@@ -9,11 +9,3 @@ Hiraishi does not reach it. Only @anthropic-ai/sandbox-runtime uses zod here, fo
 its external decider; Hiraishi calls SandboxManager, which runs neither. There is no fixed zod 3, and sandbox-runtime
 (0.0.84 included) requires zod ^3.25.0.
 """
-
-[[IgnoredVulns]]
-id = "GHSA-rfgr-cjwv-66j6" # semver < 7.8.6: slow parsing of a crafted version range
-effectiveUntil = 2027-01-31
-reason = """
-Hiraishi does not call semver. pi 1.11 does, for the version ranges of packages in pi's settings, and pins
-semver 7.8.5. pi 1.12 has the fixed 7.8.6; this entry goes when Hiraishi moves to pi 1.12.
-"""
