@@ -410,8 +410,7 @@ export function parseRequest(input: unknown, now: number): { command: RequestCom
     const named = effect === undefined ? null : /^define\s+(\S+)$/.exec(effect);
     if (named) return { kind: 'define', name: named[1]!, definition: fields.definition, marked };
     if (fields.definition !== undefined) return { kind: 'invalid', reason: 'invalid-definition', text: 'A definition belongs to the effect "define <name>" alone. Nothing was asked.' };
-    const directory = effect === undefined ? null : /^read\s+(.+)$/s.exec(effect);
-    if (directory) return { kind: 'read', asked: directory[1]!, ...(minutes !== undefined ? { minutes } : {}), marked: extendMinutes !== undefined || addHosts !== undefined };
+    if (effect !== undefined && /^read\s/.test(effect)) return { kind: 'read', asked: effect.slice('read'.length).trim(), ...(minutes !== undefined ? { minutes } : {}), marked: extendMinutes !== undefined || addHosts !== undefined };
     const parsed = parseEffect(fields.effect);
     if (!parsed) return { kind: 'invalid', reason: 'invalid-effect', text: 'The effect could not be read. This release admits "get <host>", "send <host>", "read <directory>", "define <name>" with a definition and "run <name>" with args, each with one name and nothing after it. Nothing was asked.' };
     // A marker belongs to a get, one at a time. A send is never extended and has no quota: it is the user's decision.
