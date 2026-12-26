@@ -962,10 +962,10 @@ export interface ReadQuery {
 const kernelDirectories = ['/proc', '/sys', '/dev'];
 /**
  * Whether a directory inside `readOnly` is, or holds, an entry that appeared beside a writable root since the sandbox
- * started. Such an entry is still closed, and a grant opens it. What cannot be listed now holds none.
+ * started. Such an entry is still closed, and a grant opens it. A directory that cannot be listed now may hold one.
  */
 const holdsUnopened = ({ path, writable, opened }: ReadQuery): boolean => {
-  try { return readBinds([path], writable).some(entry => !opened.some(root => within(entry, root))); } catch { return false; }
+  try { return readBinds([path], writable).some(entry => !opened.some(root => within(entry, root))); } catch { return true; }
 };
 /**
  * The one place a directory is judged. Asking, answering a dialog, deciding a held request and starting a command all come
