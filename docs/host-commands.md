@@ -24,7 +24,7 @@ When you need a host program the sandbox cannot reach, declare it under `hostCom
 
 The model calls the declared operations through `hiraishi_host`. It cannot choose the binary, add flags or use a shell; it can only supply values for the placeholders.
 
-A program that ends by itself with status 0 gives its output. Any other end is named first, with the output that had arrived: the exit code, the signal, the time limit (`timeoutSeconds`, 120 seconds by default), more than 4 MiB of output, a cancellation, or the reason why it could not be started. At a limit and on a cancellation the program gets SIGTERM, and what it prints after that is lost, and sometimes the last lines before that as well. At a limit the call returns once the program has ended, on a cancellation at once. It may have done part of its work, so the result asks the agent to check before it repeats the call. `Host command cancelled before it started.` means that nothing ran.
+A program that ends by itself with status 0 gives its output, up to 4 MiB. Any other end is named first, with the output that had arrived: the exit code, the signal, the time limit (`timeoutSeconds`, 120 seconds by default), more than 4 MiB of output, a cancellation, or the reason why it could not be started. At a limit and on a cancellation the program gets SIGTERM, and what it prints after that is lost, and sometimes the last lines before that as well. At a limit the call returns once the program has ended, on a cancellation at once. It may have done part of its work, so the result asks the agent to check before it repeats the call. `Host command cancelled before it started.` means that nothing ran.
 
 ## Placeholders
 
