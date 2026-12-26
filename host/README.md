@@ -63,10 +63,11 @@ push のあとの失敗では変わりません。ブランチ名は push を始
 | 上の 3 行がある | 0 | 公開できた |
 | `Host command cancelled.` だけ(`hiraishi_host` の取り消し) | なし | 不明。ブランチ名も届かない |
 | `pushing <ブランチ名>` がない | 1 など | 何も公開していない。原因を直して、もう一度実行できる |
-| `the remote refused the push; nothing was published` がある | 1 | 同上 |
+| `nothing was published` がある | 1 | 同上 |
 | それ以外(`<ブランチ名> may be on the remote` など) | 3 など | ブランチが remote にある、またはあるかもしれない |
 
 不明なときとブランチがあるかもしれないときは、もう一度実行する前に remote を確かめてください。ブランチ名には先端 sha が入っています。
+接続が切れた直後は、remote があとからブランチを作ることがあるので、少し待ってから確かめます。
 
 ```sh
 git ls-remote --heads <remote> 'refs/heads/hiraishi/*-<先端 sha の先頭 8 桁>-*'
@@ -178,7 +179,7 @@ git bundle create .hiraishi-out.bundle origin/main..HEAD
 6. base が先端の祖先であること、commit 数が 50 以下であることを確認する。
 7. `base..先端` の各 commit の raw データに禁止されたセッション表記がないことを確認する。
 8. ブランチ名を `hiraishi/<UTC 日時>-<先端 sha の先頭 8 桁>-<乱数 8 桁>` として publisher が決める。子は指定できない。
-9. `git push --dry-run` で、remote に書き込めることと同じ名前のブランチがないことを確認し、`git push <remote> <先端 sha>:refs/heads/<ブランチ名>` を
+9. `git push --dry-run` で、remote が push を受け付けることと同じ名前のブランチがないことを確認し(書き込みの可否を push の時点まで調べない remote もある)、`git push <remote> <先端 sha>:refs/heads/<ブランチ名>` を
    `--force-with-lease=refs/heads/<ブランチ名>:` (期待値は「存在しない」) 付きで実行する。無条件 force は使わない。
    `HEAD` は使わない。push が失敗したとき、公開していないと判断するのは、remote が拒否を返した場合だけにする。
    接続が切れた場合は、remote があとからブランチを作ることがあるので、不明として扱う。

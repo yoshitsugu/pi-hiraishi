@@ -429,8 +429,10 @@ test('says that nothing was published when it is stopped before the push', () =>
 }));
 
 test('does not push when the branch cannot be announced', () => withFixture(fx => {
-  const result = publish(fx, fx.work, fx.bundle, {}, ['bash', '-c', '"$@" 2>/dev/full', 'bash']);
+  const argsLog = join(fx.root, 'args.log');
+  const result = publish(fx, fx.work, fx.bundle, { PATH: fakePath(installFakeGit(fx)), FAKE_ARG_LOG: argsLog }, ['bash', '-c', '"$@" 2>/dev/full', 'bash']);
   assert.equal(result.status, 1);
+  assert.match(readFileSync(argsLog, 'utf8'), / --dry-run /);
   assert.deepEqual(remoteBranches(fx), []);
 }));
 
