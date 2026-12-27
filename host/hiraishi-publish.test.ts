@@ -78,9 +78,9 @@ function publish(fx: Fixture, workdir: string, bundle: string, extraEnv: Record<
 }
 
 function output(text: string) {
-  const match = /^branch: (hiraishi\/\d{8}T\d{6}Z-[0-9a-f]{8}-[0-9a-f]{8})\ntip: ([0-9a-f]{40})\ncommits: (\d+)\n$/.exec(text);
+  const match = /^branch: (hiraishi\/([0-9a-f]{40}))\ntip: (\2)\ncommits: (\d+)\n$/.exec(text);
   assert.ok(match, `unexpected output: ${JSON.stringify(text)}`);
-  return { branch: match[1]!, tip: match[2]!, commits: Number(match[3]) };
+  return { branch: match[1]!, tip: match[3]!, commits: Number(match[4]) };
 }
 
 function withFixture(run: (fx: Fixture) => void) {
@@ -145,13 +145,18 @@ function installFakeGit(fx: Fixture): string {
     '    fi',
     '  done',
     'fi',
-    // The push goes through, and then the connection breaks or the time limit ends the run. `timeout` leads the group.
+    // The push is lost; or it goes through, and then the connection breaks, the remote refuses it because another run was
+    // first, or the time limit ends the run. `timeout` leads the group.
+    'if [ "${FAKE_AFTER_PUSH:-}" = lost ] && [ -n "$refspec" ]; then exit 128; fi',
     'if [ -n "${FAKE_AFTER_PUSH:-}" ] && [ -n "$refspec" ]; then',
     '  "$real" "$@" || exit 1',
     '  [ "$FAKE_AFTER_PUSH" = cut ] && exit 128',
+    '  [ "$FAKE_AFTER_PUSH" = stop ] && : > "$0.pushed" && exit 128',
+    '  [ "$FAKE_AFTER_PUSH" = refused ] && printf "!\\t%s\\t[remote rejected] (failed to update ref)\\n" "$refspec" && exit 1',
     '  kill -ALRM "$(ps -o pgid= -p $$ | tr -d \' \')"',
     '  exec sleep 30',
     'fi',
+    'if [ -e "$0.pushed" ]; then case " $* " in *" ls-remote "*) kill -TERM 0 ;; esac; fi',
     'if [ -n "${FAKE_KILL_AT_PUSH:-}" ] && [ -n "$refspec" ]; then kill -KILL 0; fi',
     'if [ -n "${FAKE_STOP_AT:-}" ]; then',
     '  for arg in "$@"; do',
@@ -363,17 +368,59 @@ test('passes the fetch unpack limits to git and starts no maintenance', () => wi
   }
 }));
 
-test('fails when the target branch appears immediately before the push', () => withFixture(fx => {
+test('leaves a branch that appears at another commit immediately before the push', () => withFixture(fx => {
   const fake = installFakeGit(fx);
   const marker = join(fx.root, 'race.marker');
   const result = publish(fx, fx.work, fx.bundle, {
     PATH: fakePath(fake), FAKE_RACE_REMOTE: fx.remote, FAKE_RACE_MARKER: marker,
   });
-  // A branch of that name is on the remote, and the script cannot tell whose it is.
-  assert.equal(result.status, 3, result.stderr);
-  assert.match(result.stderr, /may be on the remote/);
+  assert.equal(result.status, 1, result.stderr);
+  assert.match(result.stderr, /push was refused; nothing was published/);
   assert.ok(remoteBranches(fx).every(line => line.endsWith(` ${fx.base}`)), 'an existing branch was moved or a new branch was pushed');
   assert.equal(git(fx.remote, 'rev-parse', 'refs/heads/main'), fx.base);
+}));
+
+test('publishes nothing when it cannot look for the branch', () => withFixture(fx => {
+  const fake = installFake(fx, 'git', `case " $* " in *" ls-remote "*) exit 128 ;; esac\nexec '${realGit}' "$@"`);
+  const result = publish(fx, fx.work, fx.bundle, { PATH: fakePath(fake) });
+  assert.equal(result.status, 1);
+  assert.match(result.stderr, /could not look for the branch/);
+  assert.deepEqual(remoteBranches(fx), []);
+}));
+
+test('publishes the same commit again without a second branch', () => withFixture(fx => {
+  const first = publish(fx, fx.work, fx.bundle);
+  const second = publish(fx, fx.work, fx.bundle);
+  assert.equal(second.status, 0, second.stderr);
+  assert.equal(second.stdout, first.stdout);
+  assert.equal(output(second.stdout).branch, pushedBranch(fx));
+}));
+
+test('finds a published branch after the default branch has moved', () => withFixture(fx => {
+  const { branch } = output(publish(fx, fx.work, fx.bundle).stdout);
+  git(fx.seed, 'commit', '--quiet', '--allow-empty', '-m', 'main moves');
+  git(fx.seed, 'push', '--quiet', fx.remote, 'main');
+  const result = publish(fx, fx.work, fx.bundle);
+  assert.equal(result.status, 0, result.stderr);
+  assert.deepEqual([output(result.stdout).branch, output(result.stdout).commits], [branch, 2]);
+  assert.equal(pushedBranch(fx), branch);
+}));
+
+test('leaves a published branch that has moved on', () => withFixture(fx => {
+  const { branch } = output(publish(fx, fx.work, fx.bundle).stdout);
+  const other = join(fx.root, 'reviewer');
+  git(fx.root, 'clone', '--quiet', '--branch', branch, fx.remote, other);
+  git(other, 'commit', '--quiet', '--allow-empty', '-m', 'review fix');
+  git(other, 'push', '--quiet', 'origin', branch);
+  git(fx.seed, 'commit', '--quiet', '--allow-empty', '-m', 'main moves');
+  git(fx.seed, 'push', '--quiet', fx.remote, 'main');
+  const before = remoteBranches(fx);
+
+  const result = publish(fx, fx.work, fx.bundle);
+  assert.equal(result.status, 1, result.stderr);
+  assert.ok(result.stderr.includes(`${branch} is already on the remote at another commit`), result.stderr);
+  assert.doesNotMatch(result.stderr, /pushing/);
+  assert.deepEqual(remoteBranches(fx), before);
 }));
 
 /** The one branch on the remote, after a run that must have pushed it. */
@@ -397,16 +444,24 @@ test('says that nothing was published when the remote refuses the push', () => w
   chmodSync(hook, 0o755);
   const result = publish(fx, fx.work, fx.bundle);
   assert.equal(result.status, 1, result.stderr);
-  assert.match(result.stderr, /refused the push; nothing was published/);
+  assert.match(result.stderr, /push was refused; nothing was published/);
   assert.deepEqual(remoteBranches(fx), []);
 }));
 
-for (const [after, what] of [['cut', 'the connection breaks'], ['limit', 'the time limit ends the run']] as const)
+for (const [after, what] of [['cut', 'the connection breaks after it'], ['refused', 'another run published it first']] as const)
+  test(`finds the branch on the remote when the push fails because ${what}`, () => withFixture(fx => {
+    const result = publish(fx, fx.work, fx.bundle, { PATH: fakePath(installFakeGit(fx)), FAKE_AFTER_PUSH: after });
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(output(result.stdout).branch, pushedBranch(fx));
+  }));
+
+for (const [after, what] of [['lost', 'the connection breaks'], ['limit', 'the time limit ends the run'], ['stop', 'the run is stopped while it asks the remote']] as const)
   test(`says that the result is not known when ${what} during the push`, () => withFixture(fx => {
     const result = publish(fx, fx.work, fx.bundle, { PATH: fakePath(installFakeGit(fx)), FAKE_AFTER_PUSH: after });
     assert.equal(result.status, 3, result.stderr);
     assert.equal(result.stdout, '');
-    assert.ok(result.stderr.includes(`${pushedBranch(fx)} may be on the remote`), result.stderr);
+    assert.ok(result.stderr.includes(`hiraishi/${git(fx.work, 'rev-parse', 'HEAD')} may be on the remote`), result.stderr);
+    assert.equal(remoteBranches(fx).length, after === 'lost' ? 0 : 1);
   }));
 
 test('names the branch before the push starts', () => withFixture(fx => {

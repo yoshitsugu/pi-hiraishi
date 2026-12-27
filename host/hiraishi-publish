@@ -50,7 +50,7 @@ tmp=
 published=no
 stopped=
 # Every end of the run from here on comes to this function, and only `published` decides what it reports: 0 with the
-# result on stdout, 1 when nothing was published, 3 when a branch is or may be on the remote although stdout does not
+# result on stdout, 1 when this run published nothing, 3 when a branch is or may be on the remote although stdout does not
 # say so.
 finish() {
   trap '' HUP INT TERM PIPE
@@ -66,7 +66,7 @@ finish() {
       } ;;
     unknown)
       status=3
-      warn "the result of the push is not known: $branch may be on the remote; look for it there before publishing again" || true ;;
+      warn "the result of the push is not known: $branch may be on the remote; publish the same commit again to make sure" || true ;;
   esac
   rm -rf -- "$tmp" 2>&"$errdst" || true
   exit "$status"
@@ -161,6 +161,20 @@ g fetch --quiet --no-tags --no-recurse-submodules "$bundle_copy" "$tip:refs/hira
 fetched=$(g rev-parse --verify 'refs/hiraishi/bundle^{commit}') || die 'bundle head is not a commit'
 [[ $fetched == "$tip" ]] || die 'bundle head is not a commit'
 
+# The name comes from the commit alone, so publishing a commit again finds its branch and never makes a second one.
+branch="hiraishi/$tip"
+
+remote_line() { g ls-remote "$remote" "refs/heads/$branch"; }
+published_line="$tip"$'\t'"refs/heads/$branch"
+# Asked before the checks below, because the default branch may have moved since the commit was published.
+line=$(remote_line) || die 'could not look for the branch on the remote'
+if [[ -n $line ]]; then
+  [[ $line == "$published_line" ]] || die "$branch is already on the remote at another commit; it was left as it is"
+  count=$(g rev-list --count "$base..$tip") || die 'could not count commits'
+  published=yes
+  exit
+fi
+
 if g merge-base --is-ancestor "$base" "$tip"; then
   :
 else
@@ -189,11 +203,7 @@ while IFS= read -r commit; do
   esac
 done <"$commits"
 
-random=$( { od -An -N4 -tx1 /dev/urandom | tr -d ' \n'; } 2>&"$errdst") || die 'cannot generate a random value'
-[[ $random =~ ^[0-9a-f]{8}$ ]] || die 'cannot generate a random value'
-now=$(date -u +%Y%m%dT%H%M%SZ 2>&"$errdst") || die 'cannot read the clock'
-branch="hiraishi/$now-${tip:0:8}-$random"
-
+# A push to a branch that is already at the tip succeeds; the lease refuses one that is at any other commit.
 push_branch() {
   g push --quiet --porcelain --no-follow-tags "--force-with-lease=refs/heads/$branch:" "$@" "$remote" "$tip:refs/heads/$branch"
 }
@@ -203,10 +213,10 @@ push_branch --dry-run >/dev/null || die 'the dry run of the push failed: no conn
 # Said before the push, because a caller that kills this script may read nothing written after that.
 warn "pushing $branch" || die 'cannot write to stderr'
 published=unknown
-if ! report=$(push_branch); then
-  # Only a refusal the remote reported is a no: after a broken connection it may still create the branch, even later.
-  [[ $report == *$'\t[remote rejected] '* ]] || finish
+if ! report=$(push_branch) && [[ $(remote_line) != "$published_line" ]]; then
+  # Only a reported refusal is a no: after a broken connection the remote may still create the branch, even later.
+  [[ $report == *$'\t[rejected] '* || $report == *$'\t[remote rejected] '* ]] || finish
   published=no
-  die 'the remote refused the push; nothing was published'
+  die 'the push was refused; nothing was published'
 fi
 published=yes
