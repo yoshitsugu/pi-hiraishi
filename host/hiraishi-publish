@@ -57,7 +57,7 @@ finish() {
   trap - EXIT
   local status=1
   case $published in
-    no) [[ -z $stopped ]] || warn 'stopped before the push; nothing was published' || true ;;
+    no) [[ -z $stopped ]] || warn 'stopped before the push; this run published nothing' || true ;;
     yes)
       status=0
       printf 'branch: %s\ntip: %s\ncommits: %s\n' "$branch" "$tip" "$count" 2>&"$errdst" || {
@@ -164,7 +164,8 @@ fetched=$(g rev-parse --verify 'refs/hiraishi/bundle^{commit}') || die 'bundle h
 # The name comes from the commit alone, so publishing a commit again finds its branch and never makes a second one.
 branch="hiraishi/$tip"
 
-remote_line() { g ls-remote "$remote" "refs/heads/$branch"; }
+# `ls-remote` also lists refs that only end in the name.
+remote_line() { { g ls-remote "$remote" "refs/heads/$branch" | awk -v ref="refs/heads/$branch" '$2 == ref'; } 2>&"$errdst"; }
 published_line="$tip"$'\t'"refs/heads/$branch"
 # Asked before the checks below, because the default branch may have moved since the commit was published.
 line=$(remote_line) || die 'could not look for the branch on the remote'
@@ -217,6 +218,6 @@ if ! report=$(push_branch) && [[ $(remote_line) != "$published_line" ]]; then
   # Only a reported refusal is a no: after a broken connection the remote may still create the branch, even later.
   [[ $report == *$'\t[rejected] '* || $report == *$'\t[remote rejected] '* ]] || finish
   published=no
-  die 'the push was refused; nothing was published'
+  die 'the push was refused; this run published nothing'
 fi
 published=yes

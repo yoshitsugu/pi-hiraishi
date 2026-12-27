@@ -63,17 +63,20 @@ push のあとの失敗では変わりません。ブランチ名は push を始
 | 出力 | 終了コード | 意味 |
 | --- | --- | --- |
 | 上の 3 行がある | 0(後片付けが長引いて強制終了されると 137。`hiraishi_host` では signal SIGKILL) | 公開できた |
+| `was published, but the result could not be written` がある | 3 | 公開できた。3 行を書き出せなかっただけ |
 | `Host command cancelled before it started.` | なし | この実行は何も公開していない |
 | `already on the remote at another commit` がある | 1 | 同じ名前のブランチが、別の commit を指している。公開したあとに remote で更新されたと考えられるので、上書きしない。どう続けるかを利用者に確かめる |
-| `nothing was published` がある | 1 | この実行は何も公開していない。原因を直して、もう一度実行できる |
+| `this run published nothing` がある | 1 | この実行は何も公開していない。原因を直して、もう一度実行できる |
 | `hiraishi_host` の時間切れか取り消し、または signal で終わり、`pushing <ブランチ名>` がない | なし | 不明。直前の出力が届いていないか、まだ動いていることがある |
 | `pushing <ブランチ名>` がない | 1 など、またはなし | この実行は何も公開していない。原因を直して、もう一度実行できる |
 | それ以外(`<ブランチ名> may be on the remote` など) | 3 など、またはなし | ブランチが remote にある、またはあるかもしれない |
 
 不明なときとブランチがあるかもしれないときは、同じ commit のまま、もう一度実行してください。前の実行がまだ動いていても、ブランチは増えません。
-公開済みなら、そのあとに既定ブランチが進んでいても、上の 3 行が返ります。commit を作り直すと別のブランチになるので、まず同じ commit で
-もう一度実行し、公開済みでないと分かってから作り直してください。接続が切れた直後は、remote があとからブランチを作ることがあるので、
-少し待ってから実行します。
+公開済みのブランチがそのまま残っていれば、そのあとに既定ブランチが進んでいても、上の 3 行が返ります。
+commit を作り直すと別のブランチになります。作り直すのは、commit が理由で拒否されたとき(既定ブランチの先端の子孫でない、commit が多すぎる、
+セッション表記がある)だけにしてください。接続の失敗や中断で終わったときは、作り直さずに同じ commit でもう一度実行します。
+`bundle verification failed` のときは、commit はそのままで、いまの既定ブランチを base にして bundle だけを作り直します。
+接続が切れた直後は、remote があとからブランチを作ることがあるので、少し待ってから実行します。
 
 `hiraishi_host` の側で時間切れや取り消しになると、そのあとに出した文言は届きません。`timeoutSeconds` は 310 より大きくし、
 呼び出しでは指定しないでください(呼び出しで指定できるのは 300 までなので、wrapper の時間切れより先に止まります)。
@@ -235,7 +238,7 @@ node --test host/hiraishi-publish.test.ts
 ローカルの bare リポジトリを remote にして、サンドボックス内でも動く構成です。
 正常系、prerequisite 付き bundle、allowlist 外の作業ディレクトリと symlink、作業ディレクトリ外の bundle、無関係な履歴、
 中間 commit の session 表記 (`claude.ai/code/session` と `Claude-Session:`)、51 commit、サイズ超過、複数 head、
-`push --dry-run` 失敗、count/list の `rev-list` 失敗、`cat-file` 失敗、grep の異常終了、push 直前の同名ブランチ競合、同じ commit の公開のやり直し (既定ブランチが進んだあとも)、公開後に更新されたブランチ、remote のブランチを調べられないとき、
+`push --dry-run` 失敗、count/list の `rev-list` 失敗、`cat-file` 失敗、grep の異常終了、push 直前の同名ブランチ競合、同じ commit の公開のやり直し (既定ブランチが進んだあとと、差し替えられたあとも)、公開後に更新されたブランチ、remote のブランチを調べられないとき、
 bundle の symlink 差し替え、作業ディレクトリの `.git` 削除、制御文字入りパス、空・制御文字・末尾 LF 入り remote、
 fetch の unpack limit、git の保守処理の停止、一時ディレクトリを削除できないとき、remote の拒否、
 push 中の切断・時間切れ・SIGKILL、push 前の中断、標準出力や標準エラーに書けないとき、timeout 不在時の起動チェック、HOME / XDG_STATE_HOME へ書かないこと、子の `.git` 細工を確認します。

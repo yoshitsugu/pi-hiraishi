@@ -375,7 +375,7 @@ test('leaves a branch that appears at another commit immediately before the push
     PATH: fakePath(fake), FAKE_RACE_REMOTE: fx.remote, FAKE_RACE_MARKER: marker,
   });
   assert.equal(result.status, 1, result.stderr);
-  assert.match(result.stderr, /push was refused; nothing was published/);
+  assert.match(result.stderr, /push was refused; this run published nothing/);
   assert.ok(remoteBranches(fx).every(line => line.endsWith(` ${fx.base}`)), 'an existing branch was moved or a new branch was pushed');
   assert.equal(git(fx.remote, 'rev-parse', 'refs/heads/main'), fx.base);
 }));
@@ -390,10 +390,30 @@ test('publishes nothing when it cannot look for the branch', () => withFixture(f
 
 test('publishes the same commit again without a second branch', () => withFixture(fx => {
   const first = publish(fx, fx.work, fx.bundle);
+  // The remote lists this branch too when it is asked for the published one.
+  git(fx.remote, 'branch', `refs/heads/${output(first.stdout).branch}`, 'main');
   const second = publish(fx, fx.work, fx.bundle);
   assert.equal(second.status, 0, second.stderr);
   assert.equal(second.stdout, first.stdout);
   assert.equal(output(second.stdout).branch, pushedBranch(fx));
+
+  // The count is of the commits that the default branch does not have now.
+  git(fx.work, 'push', '--quiet', fx.remote, 'HEAD~1:refs/heads/main');
+  assert.equal(output(publish(fx, fx.work, fx.bundle).stdout).commits, 1);
+}));
+
+test('finds a published branch with a new bundle after the default branch was replaced', () => withFixture(fx => {
+  const first = publish(fx, fx.work, fx.bundle);
+  git(fx.seed, 'checkout', '--quiet', '--orphan', 'other');
+  git(fx.seed, 'commit', '--quiet', '--allow-empty', '-m', 'other history');
+  git(fx.seed, 'push', '--quiet', '--force', fx.remote, 'other:main');
+  assert.match(publish(fx, fx.work, fx.bundle).stderr, /bundle verification failed/);
+
+  git(fx.work, 'fetch', '--quiet', 'origin');
+  git(fx.work, 'bundle', 'create', fx.bundle, 'origin/main..HEAD');
+  const result = publish(fx, fx.work, fx.bundle);
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(output(result.stdout).branch, output(first.stdout).branch);
 }));
 
 test('finds a published branch after the default branch has moved', () => withFixture(fx => {
@@ -402,6 +422,7 @@ test('finds a published branch after the default branch has moved', () => withFi
   git(fx.seed, 'push', '--quiet', fx.remote, 'main');
   const result = publish(fx, fx.work, fx.bundle);
   assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stderr, '');
   assert.deepEqual([output(result.stdout).branch, output(result.stdout).commits], [branch, 2]);
   assert.equal(pushedBranch(fx), branch);
 }));
@@ -444,7 +465,7 @@ test('says that nothing was published when the remote refuses the push', () => w
   chmodSync(hook, 0o755);
   const result = publish(fx, fx.work, fx.bundle);
   assert.equal(result.status, 1, result.stderr);
-  assert.match(result.stderr, /push was refused; nothing was published/);
+  assert.match(result.stderr, /push was refused; this run published nothing/);
   assert.deepEqual(remoteBranches(fx), []);
 }));
 
@@ -474,10 +495,10 @@ test('names the branch before the push starts', () => withFixture(fx => {
 // Bash handles the signal while the redirections of the step it was in are still in force.
 test('says that nothing was published when it is stopped before the push', () => withFixture(fx => {
   const PATH = fakePath(installFakeGit(fx));
-  for (const [signal, step] of [['TERM', 'cat-file'], ['HUP', 'cat-file'], ['INT', 'rev-parse']] as const) {
+  for (const [signal, step] of [['TERM', 'cat-file'], ['TERM', 'ls-remote'], ['HUP', 'cat-file'], ['INT', 'rev-parse']] as const) {
     const result = publish(fx, fx.work, fx.bundle, { PATH, FAKE_STOP_AT: step, FAKE_STOP_SIGNAL: signal });
     assert.equal(result.status, 1, `${signal}: ${result.stderr}`);
-    assert.match(result.stderr, /stopped before the push; nothing was published/, signal);
+    assert.match(result.stderr, /stopped before the push; this run published nothing/, signal);
     assert.deepEqual(readdirSync(fx.root).filter(name => name.startsWith('hiraishi-publish.')), [], signal);
   }
   assert.deepEqual(remoteBranches(fx), []);
