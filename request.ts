@@ -1,7 +1,7 @@
-import { basename, isAbsolute, resolve } from 'node:path';
+import { basename } from 'node:path';
 import { checkArgumentShapes, type ArgumentSchema } from './argument-shapes.ts';
 import type { ExtensionAPI, ExtensionToolContext, ToolInfo } from '@earendil-works/pi-coding-agent';
-import { AUDITOR_HOST_LIMIT, canonicalPath, DEFAULT_DEFINITION_REPEATS, MAX_GRANT_MINUTES, networkDenialActions, networkVerdict, normalizeHost, QUOTA_STEP_LIMIT, readDenialActions, readTarget, type AuditorThinking, type NetworkDenialCode, type NetworkMode, type NetworkVerdict, type ReadDenialCode, within } from './policy.ts';
+import { AUDITOR_HOST_LIMIT, canonicalPath, DEFAULT_DEFINITION_REPEATS, hostPath, MAX_GRANT_MINUTES, networkDenialActions, networkVerdict, noHostPath, normalizeHost, pathEntries, QUOTA_STEP_LIMIT, readDenialActions, readTarget, sandboxReach, type AuditorThinking, type NetworkDenialCode, type NetworkMode, type NetworkVerdict, type ReadDenialCode } from './policy.ts';
 import { recordedResult, type Admitter, type AuditorFailure, type Decider, type DenialReason, type ReasonFor, type RequestStatus, type RunOutcome, type Stage } from './decision.ts';
 import { recordText, type Records } from './records.ts';
 import type { SandboxSession } from './session.ts';
@@ -9,7 +9,7 @@ import type { DenialCount, NetworkUse } from './protocol.ts';
 import { DIALOG_DEADLINE_MS, DialogService, exact, unavailableText, type DialogQuestion, type DialogResult } from './dialogs.ts';
 import { ARG_TYPE_MEANINGS, ARG_TYPES, byName, checkArgs, DEFAULT_TIMEOUT_SECONDS, DESCRIPTION_LIMIT, dictionaryLines, digest, GIT_RUN_CONFIG, MAX_TIMEOUT_SECONDS, parseDefinition, RUN_ARG_BYTES, sameDefinition, SCRIPT_BYTES, scriptDigest, validName, type Definition, type Operation, type OperationStore } from './operations.ts';
 import type { InstructionSet } from './instructions.ts';
-import { RUN_OUTPUT_BYTES, type ScriptRun } from './host-bridge.ts';
+import { RUN_OUTPUT_BYTES, runEnding, runOutcome, type ScriptRun } from './host-bridge.ts';
 import type { RouteWorker } from './route.ts';
 import { initialControl, isStopped, stoppedSince, type Control } from './control.ts';
 import { describeRequest, targetOf, type HeldDecision, type HeldRequest } from './held.ts';
@@ -330,21 +330,6 @@ const quoteIn = (quote: string | undefined, held: InstructionSet) => {
   const wanted = squash(quote ?? '');
   return wanted && held.items.some(item => squash(item.text).includes(wanted)) ? wanted : undefined;
 };
-/**
- * The host's PATH without what the sandbox could have written: a relative entry, or a directory inside a place the session
- * may write (a virtualenv or node_modules/.bin in the project). A program the agent put there would otherwise run on the host
- * in place of the one the reviewed script names. Each entry kept is its real path, so a link the sandbox swaps later
- * cannot lead bash anywhere else while the script runs.
- */
-const hostPath = (writable: readonly string[]) => {
-  const entries = process.env.PATH ? process.env.PATH.split(':') : [];
-  const paths = entries.flatMap(entry => {
-    if (!isAbsolute(entry) || writable.some(root => within(resolve(entry), root))) return [];
-    // A real path with a colon would be read back as two entries, the second of them relative.
-    try { const path = canonicalPath(entry); return writable.some(root => within(path, root)) || path.includes(':') ? [] : [path]; } catch { return []; }
-  });
-  return { kept: [...new Set(paths)], dropped: entries.length - paths.length };
-};
 /** The environment of one run: the fixed variables and the definition's names from the host, then the values chosen for it. */
 const runEnvironment = (operation: Operation, args: Record<string, string>, path: readonly string[]) => {
   const env: Record<string, string> = {};
@@ -630,7 +615,7 @@ export function installRequest(pi: ExtensionAPI, options: {
 
   pi.registerTool({
     name: REQUEST_TOOL, label: 'Hiraishi request', parameters, prepareArguments: (input: unknown) => checkArgumentShapes(input, parameters) as any, executionMode: 'sequential',
-    description: 'Ask for one bounded network effect over HTTPS on port 443, open one directory for reading, add a host operation to the dictionary, or run one from it. "get <host>" admits GET and HEAD to one host until the returned expiry or the end of the session; the auditor decides, or the user when the auditor is disabled or unsure. "send <host>" admits every HTTP method to one host and can change data on the remote; the user alone decides it in a dialog, never the auditor. In a host-command worker, every dialog appears on the parent session\'s screen, one at a time, never in the worker\'s tab; if the route or parent screen is unavailable, the request is refused without remembering a user refusal. A get may carry one marker: extendMinutes extends the grant the auditor already made for that destination, and addHosts raises the destinations the auditor may admit after they are used up; either way the reason is the explanation the auditor checks against this session\'s record, and a get without a marker never gives it the reason. A dialog that decides an effect waits at most 300 seconds: after that the request is refused, and the effect is left unused and unresolved. "read <directory>" opens one directory outside the session\'s own for reading, from the next command on, until the returned expiry or the end of the session: without asking inside the path ceiling of the configuration (maxReadOnly and maxReadWrite; a host-command worker has none), and otherwise by the user\'s decision in a dialog, never the auditor\'s. HOME itself, pi\'s own state, credentials and denyRead are refused without asking. A subagent cannot open a directory. A get, a send or a read that ran out of time is held, so the user may still allow it later; a message then says so. (The dialog that offers a way to continue after an auditor failure is not a decision about an effect. It has a 300-second timeout for workers and no deadline otherwise.) A refused request must not be repeated, and a destination the user refused is refused again without asking. "define <name>" with a definition adds a host operation to the dictionary every project shares: the auditor reviews the definition alone (never the reason), and the user decides when the auditor is unsure or disabled. A definition the user or the auditor refused is refused again without asking for the rest of the session, under any name. A name already in the dictionary is never replaced. A subagent cannot define. "run <name>" with args runs that operation on the host, outside the sandbox, in this session\'s working directory: the auditor checks it against the instructions the user typed (never the conversation or the reason) and it runs without asking when they ask for it; otherwise the user decides in a dialog, or it is refused where nobody can be asked. The result quotes the instruction it relied on and returns the last 16 KiB of the output.' + dictionaryText(options.operations),
+    description: 'Ask for one bounded network effect over HTTPS on port 443, open one directory for reading, add a host operation to the dictionary, or run one from it. "get <host>" admits GET and HEAD to one host until the returned expiry or the end of the session; the auditor decides, or the user when the auditor is disabled or unsure. "send <host>" admits every HTTP method to one host and can change data on the remote; the user alone decides it in a dialog, never the auditor. In a host-command worker, every dialog appears on the parent session\'s screen, one at a time, never in the worker\'s tab; if the route or parent screen is unavailable, the request is refused without remembering a user refusal. A get may carry one marker: extendMinutes extends the grant the auditor already made for that destination, and addHosts raises the destinations the auditor may admit after they are used up; either way the reason is the explanation the auditor checks against this session\'s record, and a get without a marker never gives it the reason. A dialog that decides an effect waits at most 300 seconds: after that the request is refused, and the effect is left unused and unresolved. "read <directory>" opens one directory outside the session\'s own for reading, from the next command on, until the returned expiry or the end of the session: without asking inside the path ceiling of the configuration (readOnly, maxReadOnly and maxReadWrite; a host-command worker has only readOnly), and otherwise by the user\'s decision in a dialog, never the auditor\'s. An entry that appeared beside the working directory since the session started can be closed even inside readOnly: ask for that entry itself, or for the directory that holds it when it is a file. HOME itself, pi\'s own state, credentials and denyRead are refused without asking. A subagent cannot open a directory. A get, a send or a read that ran out of time is held, so the user may still allow it later; a message then says so. (The dialog that offers a way to continue after an auditor failure is not a decision about an effect. It has a 300-second timeout for workers and no deadline otherwise.) A refused request must not be repeated, and a destination the user refused is refused again without asking. "define <name>" with a definition adds a host operation to the dictionary every project shares: the auditor reviews the definition alone (never the reason), and the user decides when the auditor is unsure or disabled. A definition the user or the auditor refused is refused again without asking for the rest of the session, under any name. A name already in the dictionary is never replaced. A subagent cannot define. "run <name>" with args runs that operation on the host, outside the sandbox, in this session\'s working directory: the auditor checks it against the instructions the user typed (never the conversation or the reason) and it runs without asking when they ask for it; otherwise the user decides in a dialog, or it is refused where nobody can be asked. The result quotes the instruction it relied on and returns the last 16 KiB of the output.' + dictionaryText(options.operations),
     promptGuidelines: ['Use hiraishi_request for a destination only when a command was refused for one outside the allow list, and ask for one host at a time. Ask for "get <host>" to read and "send <host>" for anything that changes the remote: the auditor decides a get without seeing the conversation or the reason, and the user on this session\'s screen (the parent session\'s screen for a host-command worker) alone decides a send. When a grant the auditor made is about to expire in the middle of long work, ask for the same get with extendMinutes and say what you will keep using it for; when the auditor\'s destinations are all used, ask with addHosts and say what they are for, which hosts and how many. Neither marker opens a destination the rules refuse. Ask for "read <directory>" only when the task needs files outside the working directory, for the narrowest directory that holds them, and use the absolute path in the result. Do not repeat a refused request; a destination or a directory the user refused stays refused for the session. Ask for "define <name>" with a definition only to add a host operation that every project can use. Ask for "run <name>" to do what the user asked for on the host, such as a commit or a push, with the operation from the dictionary that does it; do not run one the user did not ask for.'],
     async execute(id, input, signal, _onUpdate, ctx) {
       if (!owns(pi.getAllTools().find(tool => tool.name === REQUEST_TOOL))) throw new Error('Hiraishi request tool was replaced; execution refused');
@@ -889,10 +874,7 @@ export function installRequest(pi: ExtensionAPI, options: {
           // and a later instruction is judged afresh.
           const instructionKey = (current: InstructionSet) => JSON.stringify(current);
           const runKey = JSON.stringify([reviewed.sha256, cwd, args, instructionKey(held)]);
-          // The parents' write roots too: a host command child cannot write them, but the sandbox that started it could.
-          const writable = [...new Set([judge.cwd, session.cwd, ...judge.config.readWrite, ...judge.config.maxReadWrite, ...session.config.readWrite,
-            ...judge.config.parentWriteRoots ?? [], ...session.config.parentWriteRoots ?? []])]
-            .map(root => { try { return canonicalPath(root); } catch { return resolve(root); } });
+          const reach = sandboxReach(session.config, session.cwd);
 
           // Only the reviewed copy runs, and only while it is still the dictionary's: a revoke during the decision stops it.
           // Nothing is awaited between the last check and the start.
@@ -931,11 +913,11 @@ export function installRequest(pi: ExtensionAPI, options: {
                 ]);
               }
             }
-            const path = hostPath(writable);
+            const path = hostPath(pathEntries(), reach);
             // With an empty PATH, bash looks a bare command up in the working directory, which the sandbox can write.
             if (!path.kept.length)
-              return done('denied', `No PATH entry is left once the directories the sandbox can write are left out, so ${name} cannot find its programs. Nothing ran.`, 'no-path', 'rules', 'rules');
-            if (path.dropped) note += ` ${path.dropped} PATH entr${path.dropped === 1 ? 'y was' : 'ies were'} left out because the sandbox can write there or ${path.dropped === 1 ? 'it is' : 'they are'} not absolute or not usable.`;
+              return done('denied', `${noHostPath(path.dropped)} Nothing ran.`, 'no-path', 'rules', 'rules');
+            if (path.dropped.length) note += ` ${path.dropped.length} PATH entr${path.dropped.length === 1 ? 'y was' : 'ies were'} left out because an agent can write there or ${path.dropped.length === 1 ? 'it is' : 'they are'} relative.`;
             let ran: ScriptRun;
             try { ran = await options.run!(reviewed.script, { name, cwd, env: runEnvironment(reviewed, args, path.kept), timeout: reviewed.timeoutSeconds }, signal); }
             catch (error) { ran = { output: '', truncated: false, exitCode: null, timedOut: false, aborted: false, error: (error as Error).message }; }
@@ -952,18 +934,14 @@ export function installRequest(pi: ExtensionAPI, options: {
                 });
               } catch (error) { note += ` This directory could not be recorded as checked (${(error as Error).message}), so the next run here is checked as a first use again.`; }
             }
-            const outcome: RunOutcome = ran.error !== undefined ? 'error' : ran.aborted ? 'cancelled' : ran.timedOut ? 'timeout' : ran.exitCode === 0 ? 'complete' : 'failed';
-            const how = outcome === 'error' ? `could not be started (${ran.error})`
-              : outcome === 'cancelled' ? 'was stopped before it finished; what it did before that may have taken effect, so check before asking for it again'
-              : outcome === 'timeout' ? `was stopped after its limit of ${reviewed.timeoutSeconds} seconds`
-              : ran.signal ? `was ended by the signal ${ran.signal}` : `ended with exit code ${ran.exitCode ?? 'none'}`;
+            const outcome = runOutcome(ran);
             const basis = instruction !== undefined
               ? options.fromParent?.()
                 ? ` The instruction it follows, typed by the user in the session that started this one: "${recordText(instruction, 300)}".`
                 : ` The user's instruction it follows: "${recordText(instruction, 300)}".`
               : ' The user allowed this one run in a dialog; that is not an instruction, and it covers no other run.';
             const output = ran.output ? `\n\nOutput${ran.truncated ? ` (the last ${RUN_OUTPUT_BYTES / 1024} KiB)` : ''}:\n${ran.output}` : '\n\nNo output.';
-            return done('granted', `${name} ran in ${cwd} and ${how}.${basis}${note}${output}`, decider, stage, decider,
+            return done('granted', `${name} ran in ${cwd} and ${runEnding(ran, reviewed.timeoutSeconds)}.${basis}${note}${output}`, decider, stage, decider,
               { outcome, ...(ran.exitCode !== null ? { exitCode: ran.exitCode } : {}), ...(ran.signal ? { signal: ran.signal } : {}), ...(instruction !== undefined ? { instruction } : {}) });
           };
 

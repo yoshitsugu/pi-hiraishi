@@ -1,8 +1,8 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, mkdirSync, realpathSync, rmSync, symlinkSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { validateConfig } from './policy.ts';
-import { routeRunnerMessage, SandboxSession } from './session.ts';
+import { routeRunnerMessage, SandboxSession, startFailure } from './session.ts';
 import { attachRefusalNotes, createOperations } from './tools.ts';
 import { createBashToolDefinition } from '@earendil-works/pi-coding-agent';
 import type { DenialCount } from './protocol.ts';
@@ -33,6 +33,20 @@ test('a session refuses a cwd that does not resolve to itself', async () => {
     await assert.rejects(linked.start(), /does not resolve to itself/);
     assert.equal(linked.status, 'failed');
   } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test('a session does not start with a socat that an agent can replace, and names what a missing program was not looked up in', async () => {
+  const root = realpathSync(mkdtempSync('/tmp/hiraishi-session-'));
+  try {
+    for (const dir of ['project', 'tools']) mkdirSync(`${root}/${dir}`);
+    writeFileSync(`${root}/tools/socat`, '#!/bin/sh\n', { mode: 0o755 });
+    const session = new SandboxSession(`${root}/project`, `${root}/config.json`, validateConfig({ maxReadWrite: [`${root}/tools`], socatPath: `${root}/tools/socat` }));
+    await assert.rejects(session.start(), error => (error as Error).message.includes(`socatPath ${root}/tools/socat goes through ${root}/tools, which an agent can write`));
+    await session.stop();
+  } finally { rmSync(root, { recursive: true, force: true }); }
+  assert.match(startFailure('ripgrep (rg) not found', ['/w/bin']), /^ripgrep \(rg\) not found\. PATH was used without "\/w\/bin".*installed outside/);
+  assert.equal(startFailure('ripgrep (rg) not found', []), 'ripgrep (rg) not found');
+  assert.equal(startFailure('Grant overlaps', ['/w/bin']), 'Grant overlaps');
 });
 
 test('the files a session keeps for itself are never opened, whatever holds them', () => {

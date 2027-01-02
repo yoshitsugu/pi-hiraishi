@@ -5,7 +5,7 @@ import {
   createReadToolDefinition, createWriteToolDefinition, createEditToolDefinition, createBashToolDefinition, getAgentDir,
   type ExtensionAPI, type ExtensionContext, type ExtensionToolContext, type ToolDefinition,
 } from '@earendil-works/pi-coding-agent';
-import { canonicalPath, ceilingOf, ceilingViolations, configuredNetwork, isNetworkMode, loadConfig, mergeGrants, NETWORK_DENIAL_GUIDANCE, ObsoleteSettingError, parseGrants, restrictGrants, isLoadedFrom, startedByCaller, within, type Config, type FileConfig, type NetworkMode, type ParentRoute } from './policy.ts';
+import { canonicalPath, ceilingOf, ceilingViolations, configuredNetwork, isNetworkMode, loadConfig, mergeGrants, NETWORK_DENIAL_GUIDANCE, ObsoleteSettingError, parseGrants, restrictGrants, sandboxReach, isLoadedFrom, startedByCaller, within, type Config, type FileConfig, type NetworkMode, type ParentRoute } from './policy.ts';
 import { SandboxSession } from './session.ts';
 import { attachRefusalNotes, createOperations } from './tools.ts';
 import { installSubagent } from './subagent.ts';
@@ -389,7 +389,7 @@ export default function hiraishi(pi: ExtensionAPI) {
         ceiling: ceilingNow(parent),
         protectedNames: parent.config.protectedNames,
         writable: [parent.cwd, ...parent.config.readWrite], denyRead: parent.config.denyRead,
-        inheritedWriteRoots: parent.config.parentWriteRoots ?? [],
+        reach: sandboxReach(parent.config, parent.cwd),
         deniedHosts: parent.deniedHosts(),
         inheritedHosts: parent.config.deniedHosts ?? [],
         deniedSendHosts: parent.deniedSendHosts(),

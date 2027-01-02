@@ -1,6 +1,6 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import type { ExtensionToolContext } from '@earendil-works/pi-coding-agent';
-import { inheritedRefusals, validateConfig, validateWorkspace, type Config } from './policy.ts';
+import { inheritedRefusals, sandboxReach, validateConfig, validateWorkspace, type Config } from './policy.ts';
 import type { NetworkDenial } from './protocol.ts';
 import { SandboxSession } from './session.ts';
 
@@ -55,6 +55,7 @@ export class SubagentSandboxes {
       // child is built in process, so the transport limit that bounds {grants} does not apply: nothing is dropped.
       deniedHosts: inheritedRefusals(parent.config.deniedHosts ?? [], parent.deniedHosts()),
       deniedSendHosts: parent.deniedSendHosts(),
+      parentWriteRoots: sandboxReach(parent.config, parent.cwd),
       ...(readOnlyWorkspace ? { readOnlyWorkspace: true as const } : {}),
     };
     const child = this.create(parent, config, cwd);

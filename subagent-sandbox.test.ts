@@ -75,13 +75,13 @@ test('a child inherits the parent destinations and the destinations the parent r
   assert.deepEqual(h.created[0]!.config.deniedSendHosts, ['send.example']);
 });
 
-test('separate children retain denies but do not inherit parent grants or leak scope', async () => {
+test('separate children retain denies and know what the parent can write, but do not inherit its grants or leak scope', async () => {
   const h = harness();
   const first = await h.sandboxes.open(h.parent, h.ctx, defaults, new AbortController().signal);
   const grants = { networkMode: 'http-get' as const, readOnly: ['/other'], readWrite: [] };
   const second = await h.sandboxes.open(h.parent, h.ctx, grants, new AbortController().signal);
-  assert.deepEqual(h.created[0]!.config, { ...defaults, networkMode: defaults.networkMode, maxNetworkMode: defaults.networkMode, networkAllow: [], networkDeny: [], deniedHosts: [], deniedSendHosts: [], maxReadOnly: [], maxReadWrite: [], denyRead: ['/project/.env'], protectedNames: ['.git', '.pi'], socatPath: '/custom/socat' });
-  assert.deepEqual(h.created[1]!.config, { ...grants, maxNetworkMode: grants.networkMode, networkAllow: [], networkDeny: [], deniedHosts: [], deniedSendHosts: [], maxReadOnly: [], maxReadWrite: [], denyRead: ['/project/.env'], protectedNames: ['.git', '.pi'], socatPath: '/custom/socat' });
+  assert.deepEqual(h.created[0]!.config, { ...defaults, networkMode: defaults.networkMode, maxNetworkMode: defaults.networkMode, networkAllow: [], networkDeny: [], deniedHosts: [], deniedSendHosts: [], maxReadOnly: [], maxReadWrite: [], parentWriteRoots: ['/cache', '/project'], denyRead: ['/project/.env'], protectedNames: ['.git', '.pi'], socatPath: '/custom/socat' });
+  assert.deepEqual(h.created[1]!.config, { ...grants, maxNetworkMode: grants.networkMode, networkAllow: [], networkDeny: [], deniedHosts: [], deniedSendHosts: [], maxReadOnly: [], maxReadWrite: [], parentWriteRoots: ['/cache', '/project'], denyRead: ['/project/.env'], protectedNames: ['.git', '.pi'], socatPath: '/custom/socat' });
   await Promise.all([first.executeTool('read', {}), second.executeTool('read', {})]);
   assert.deepEqual(h.observed, [h.created[0], h.created[1], h.created[0], h.created[1]]);
   assert.equal(h.sandboxes.current(h.parent), h.parent);

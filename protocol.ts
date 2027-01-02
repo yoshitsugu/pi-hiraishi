@@ -2,10 +2,12 @@ import type { Config, NetworkGrant, NetworkMode, NetworkRefusal, SandboxPathSets
 export interface RunnerInit {
   cwd: string; configPath: string; config: Config; mode: NetworkMode; runtimeRoot: string; srtRoot: string;
   paths: SandboxPathSets; temp: string; home: string; agentDir: string; delegated?: boolean;
+  /** PATH for the commands in the sandbox. The runner's own PATH is narrower. */
+  path: string;
 }
 export type FileOperation = 'read' | 'sample' | 'write' | 'mkdir' | 'access-read' | 'access-edit';
 export type FileRequest = { op: FileOperation; path: string; content?: string };
-/** `reads` are the directories opened for this one request: real paths, checked by the host just before it was sent. */
+/** `reads` are what `readOnly` and the read grants open for this one request: real paths, checked by the host just before it was sent. */
 export type Request = { id: number; op: 'bash'; command: string; timeout?: number; reads?: string[] } |
   ({ id: number; reads?: string[] } & FileRequest) |
   { id: number; op: 'cancel'; target: number } | { id: number; op: 'shutdown' };

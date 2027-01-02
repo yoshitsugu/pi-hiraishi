@@ -4,7 +4,7 @@ import { homedir, tmpdir } from 'node:os';
 import { dirname, isAbsolute, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { once } from 'node:events';
-import { grantKey, linkHomeGrants, networkRank, networkRefusalReport, normalizeHost, openReads, readDenialActions, readVerdict, sandboxPaths, srtPackageRoot, within, type Config, type NetworkGrant, type NetworkMode, type ReadGrant, type ReadQuery, type ReadVerdict, type SessionNetwork } from './policy.ts';
+import { droppedPathNote, grantKey, hostPath, isRealPath, linkHomeGrants, networkRank, networkRefusalReport, normalizeHost, openReads, pathEntries, readDenialActions, readVerdict, reachedAt, sandboxPaths, sandboxReach, srtPackageRoot, within, type Config, type NetworkGrant, type NetworkMode, type ReadGrant, type ReadQuery, type ReadVerdict, type SessionNetwork } from './policy.ts';
 import type { Admitter } from './decision.ts';
 import type { DenialCount, DenyMessage, FileRequest, GrantMessage, NetworkDenial, NetworkUse, Request, Response, RunnerInit } from './protocol.ts';
 
@@ -68,6 +68,10 @@ export function routeRunnerMessage(message: RunnerNotification, state: RunnerMes
   }
   pending.resolve(shared.length ? { ...message, unattributed: shared } : message);
 }
+/** Why the runner could not start the sandbox, with the PATH entries it did not get when a program is missing. */
+export const startFailure = (error: string, dropped: readonly string[]): string =>
+  dropped.length && /not found|not installed/.test(error) ? `${error}. ${droppedPathNote(dropped)}` : error;
+
 export class SandboxSession {
   private runner?: ChildProcess;
   private pending = new Map<number, Pending>();
@@ -87,6 +91,8 @@ export class SandboxSession {
   private reads = new Map<string, ReadGrant>();
   private deniedReads = new Set<string>();
   private writable: readonly string[] = [];
+  /** What the configuration's `readOnly` opens, as listed when the runner started. */
+  private readOnly: readonly string[] = [];
   /** Host files the sandbox may never read, besides what the policy hides itself: the session log. */
   privateFiles: readonly string[] = [];
   /** Whether the user stopped the session: its read grants then open nothing, and count again after an on. */
@@ -226,7 +232,7 @@ export class SandboxSession {
     return {
       config: this.config, cwd: this.cwd, configPath: this.configPath, agentDir: this.agentDir,
       privatePaths: [...(this.directory ? [this.directory] : []), ...this.privateFiles],
-      writable: this.writable, grants: [...this.reads.values()], denied: [...this.deniedReads], now,
+      writable: this.writable, opened: this.readOnly.filter(isRealPath), grants: [...this.reads.values()], denied: [...this.deniedReads], now,
     };
   }
   /** What the rules say of reading a directory now, with this session's grants and refusals. */
@@ -241,20 +247,21 @@ export class SandboxSession {
   /** The read grants still in force. */
   activeReads(now = Date.now()): ReadGrant[] { return [...this.reads.values()].filter(grant => grant.expiresAt > now); }
   /**
-   * What the next command may read besides the session's own roots, and what to tell the agent about grants that ended.
+   * What the next command may read besides the writable roots, and what to tell the agent about grants that ended.
    * `told` drops those once the agent has read it.
    */
-  private startReads(): { reads: string[]; ended: string; told: () => void } {
+  private startReads(): { reads: readonly string[]; ended: string; told: () => void } {
     const now = Date.now();
-    if (this.stopped()) return { reads: [], ended: this.activeReads(now).length ? '[Hiraishi: the user stopped everything with /hiraishi off, so the read grants open nothing until /hiraishi on.]' : '', told: () => {} };
-    const { binds, closed } = openReads(this.readQuery(now));
+    const query = this.readQuery(now), configured = query.opened;
+    if (this.stopped()) return { reads: configured, ended: this.activeReads(now).length ? '[Hiraishi: the user stopped everything with /hiraishi off, so the read grants open nothing until /hiraishi on.]' : '', told: () => {} };
+    const { binds, closed } = openReads(query);
     const lines = [
       ...[...this.reads.values()].filter(grant => grant.expiresAt <= now).map(({ path }) => ({ path, why: 'the read grant for it has expired. Ask hiraishi_request for it again if it is still needed.' })),
       ...closed.map(({ path, code }) => ({ path, why: `the read grant for it was dropped: ${readDenialActions[code]}` })),
     ];
     const rows = lines.map(({ path }) => this.reads.get(path));
     return {
-      reads: binds, ended: lines.map(({ path, why }) => `[Hiraishi: ${JSON.stringify(path)}: ${why}]`).join('\n'),
+      reads: [...configured, ...binds], ended: lines.map(({ path, why }) => `[Hiraishi: ${JSON.stringify(path)}: ${why}]`).join('\n'),
       told: () => { for (const row of rows) if (row && this.reads.get(row.path) === row) this.reads.delete(row.path); },
     };
   }
@@ -289,18 +296,30 @@ export class SandboxSession {
   private async launch(mode: NetworkMode) {
     const resolved = realpathSync(this.cwd);
     if (resolved !== this.cwd) throw new Error(`Working directory does not resolve to itself: ${this.cwd} (resolves to ${resolved})`);
-    this.directory = mkdtempSync(join(tmpdir(), 'hiraishi-'));
+    this.directory = realpathSync(mkdtempSync(join(tmpdir(), 'hiraishi-')));
     const temp = join(this.directory, 'work'); const home = join(this.directory, 'home'); const runtime = join(this.directory, 'runtime');
     for (const p of [temp, home, runtime]) mkdirSync(p, { mode: 0o700 });
+    const lookup = [dirname(process.execPath), '/usr/bin', '/bin', ...pathEntries()];
+    // SRT finds bwrap, socat and ripgrep through this PATH and runs them outside the sandbox.
+    const reach = sandboxReach(this.config, this.cwd);
+    const host = hostPath(lookup, reach);
+    const socat = this.config.socatPath && reachedAt(this.config.socatPath, reach);
+    if (socat) throw new Error(`socatPath ${this.config.socatPath} goes through ${socat}, which an agent can write (the working directory, readWrite, maxReadWrite, or the same of the session that started this one), so an agent may have replaced it. Use a socat outside those directories`);
+    // A program found in the sandbox gains nothing there, so its commands lose only what they can write themselves.
+    const inside = [...new Set(lookup.filter(isAbsolute))].filter(entry => {
+      try { const path = realpathSync(entry); return ![this.cwd, ...this.config.readWrite].some(root => within(path, root)); } catch { return false; }
+    });
     const env: NodeJS.ProcessEnv = {
-      PATH: [...new Set([dirname(process.execPath), '/usr/bin', '/bin', ...(process.env.PATH ?? '').split(':').filter(isAbsolute)])].filter(p => {
-        try { const path = realpathSync(p); return ![this.cwd, ...this.config.readWrite].some(root => within(path, realpathSync(root))); } catch { return false; }
-      }).join(':'),
+      PATH: host.kept.join(':'),
       HOME: homedir(), TMPDIR: runtime, CLAUDE_CODE_TMPDIR: temp, LANG: 'C.UTF-8', TERM: 'xterm-256color',
+      // SRT starts bwrap through a bash whose stdin is a socket. At shell level 1 bash takes that for a remote shell and
+      // reads the user's startup files, which would decide the PATH above and what the sandbox's commands see.
+      SHLVL: '1',
     };
     const init: Omit<RunnerInit, 'paths'> = {
       cwd: this.cwd, configPath: this.configPath, config: this.config, mode, runtimeRoot, srtRoot: srtPackageRoot,
       temp, home, agentDir: this.agentDir, delegated: this.delegated,
+      path: inside.join(':'),
     };
     // The session boundary, HOME and writable-ancestor checks in sandboxPaths run before SRT is forked. The result is
     // handed to the runner unchanged, so the runner's SRT policy is built from these binds.
@@ -309,6 +328,7 @@ export class SandboxSession {
       srtRoot: init.srtRoot, runtimeRoot: init.runtimeRoot, configPath: init.configPath,
     });
     this.writable = paths.binds.write;
+    this.readOnly = paths.readOnly;
     linkHomeGrants([...this.config.readOnly, ...this.config.readWrite], home);
     const child = fork(join(runtimeRoot, 'runner.ts'), [], { cwd: this.cwd, env, execArgv: [], detached: true, stdio: ['ignore', 'pipe', 'pipe', 'ipc'] });
     this.runner = child;
@@ -338,7 +358,9 @@ export class SandboxSession {
         const message = raw as Response;
         if (message.type === 'spawned') { this.processes.set(message.id, message.pid); return; }
         if (message.type === 'reaped') { this.processes.delete(message.id); return; }
-        if (message.type === 'fatal') { const error = new Error(message.error); this.fatal(error); finish(error); return; }
+        if (message.type === 'fatal') {
+          const error = new Error(startFailure(message.error, host.dropped)); this.fatal(error); finish(error); return;
+        }
         // Before the session is published as ready: a request can only be sent after this, so the runner's table and
         // this grant list agree at every point a request exists.
         if (message.type === 'ready') { this.sendNetworkState(child); finish(); return; }
