@@ -16,7 +16,7 @@
 
 ## インストール
 
-必要なもの：Linux（x86-64またはARM64）、Node.js 22.19以上、pi 1.11.x、bubblewrap、socat、ripgrep。ユーザー名前空間を使える環境で動作します。SRTは0.0.81に固定しています。
+必要なもの：Linux（x86-64またはARM64）、Node.js 22.19以上、pi 1.12.x、bubblewrap、socat、ripgrep。ユーザー名前空間を使える環境で動作します。SRTは0.0.81に固定しています。
 
 ```sh
 pi install git:github.com/yoshitsugu/pi-hiraishi

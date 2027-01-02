@@ -15,7 +15,7 @@ Filesystem and HTTP isolation for pi, powered by [Anthropic Sandbox Runtime](htt
 
 ## Install
 
-Requires Linux (x86-64 or ARM64), Node.js 22.19+, pi 1.11.x, bubblewrap, socat and ripgrep, with working user namespaces. SRT is pinned to 0.0.81.
+Requires Linux (x86-64 or ARM64), Node.js 22.19+, pi 1.12.x, bubblewrap, socat and ripgrep, with working user namespaces. SRT is pinned to 0.0.81.
 
 ```sh
 pi install git:github.com/yoshitsugu/pi-hiraishi
